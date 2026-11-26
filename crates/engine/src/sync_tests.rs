@@ -254,15 +254,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
         let confirmed = d.sync_confirmed().expect("confirmed");
         assert_same(&normalized(&confirmed), &first, &format!("seed {seed}: client {i} confirmed differs"));
         assert_same(&normalized(&d.wb), &first, &format!("seed {seed}: client {i} local differs from confirmed"));
-        // The incremental calculation can leave a stale circular-reference error when an edit
-        // breaks the cycle (a person's own edit does the same): those cells are not compared.
         let (vl, vc) = (values(&d.wb), values(&confirmed));
-        let circ = |v: &Vec<(usize, CellRef, Value)>| {
-            v.iter().filter(|x| matches!(x.2, Value::Error(gridcraft_core::CellError::Circ))).map(|x| (x.0, x.1)).collect::<Vec<_>>()
-        };
-        let skip: Vec<_> = circ(&vl).into_iter().chain(circ(&vc)).collect();
-        let keep = |v: Vec<(usize, CellRef, Value)>| v.into_iter().filter(|x| !skip.contains(&(x.0, x.1))).collect::<Vec<_>>();
-        let (vl, vc) = (keep(vl), keep(vc));
         if vl != vc {
             let only_l: Vec<_> = vl.iter().filter(|x| !vc.contains(x)).collect();
             let only_c: Vec<_> = vc.iter().filter(|x| !vl.contains(x)).collect();
@@ -339,11 +331,13 @@ fn objects(room: &mut Room, i: usize) -> String {
     let sh = d.wb.active().expect("sheet");
     let r = |x: &gridcraft_core::RangeRef| x.a1();
     format!(
-        "merge {:?} cf {:?} val {:?} filter {:?}",
+        "merge {:?} cf {:?} val {:?} filter {:?} notes {:?} links {:?}",
         sh.merges.iter().map(r).collect::<Vec<_>>(),
         sh.cond_formats.iter().flat_map(|c| c.ranges.iter().map(r)).collect::<Vec<_>>(),
         sh.validations.iter().flat_map(|c| c.ranges.iter().map(r)).collect::<Vec<_>>(),
         sh.autofilter.as_ref().map(|f| r(&f.range)),
+        sh.comments.keys().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+        sh.hyperlinks.keys().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
     )
 }
 
@@ -430,7 +424,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(21) {
+    match rng.below(24) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -475,6 +469,8 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         )),
         19 => drop(c.s.execute("data.validation", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet, "type": "whole", "operator": "between", "formula1": "1", "formula2": "9"}))),
         20 => drop(c.s.execute("insert.chart", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet}))),
+        21 => drop(c.s.execute("review.newNote", json!({"cell": cell(rng), "sheet": sheet, "text": format!("n{}", rng.below(100))}))),
+        22 => drop(c.s.execute("insert.link", json!({"cell": cell(rng), "sheet": sheet, "target": format!("https://e.com/{}", rng.below(100))}))),
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }

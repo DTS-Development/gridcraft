@@ -855,6 +855,7 @@ impl DocState {
         let mut result = Ok(());
         let mut changed = false;
         let mut list_touched = false;
+        let mut structural = false;
         for entry in incoming {
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
@@ -871,6 +872,8 @@ impl DocState {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
+            structural |=
+                got.local.iter().chain(&got.confirmed).any(|o| o.is_list() || matches!(o, Op::Lines { .. } | Op::Prop { p: SheetProp::Name(_), .. }));
         }
         if list_touched {
             // Two people adding after the same sheet: the order is the confirmed one with my
@@ -916,6 +919,12 @@ impl DocState {
                         changed = true;
                     }
                 }
+            }
+            // Which sheet a name pointed at changed along the way, so a value worked out
+            // in between can be stale although the formula is the server's: all are worked out again.
+            if structural {
+                self.calc.recalc_all(Arc::make_mut(&mut self.wb));
+                changed = true;
             }
         }
         if changed {

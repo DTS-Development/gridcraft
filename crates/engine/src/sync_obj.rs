@@ -35,9 +35,11 @@ pub enum ObjKind {
     Sparkline,
     Slicer,
     Filter,
+    Comment,
+    Link,
 }
 
-pub const ALL: [ObjKind; 10] = [
+pub const ALL: [ObjKind; 12] = [
     ObjKind::Merge,
     ObjKind::CondFormat,
     ObjKind::Validation,
@@ -48,6 +50,8 @@ pub const ALL: [ObjKind; 10] = [
     ObjKind::Sparkline,
     ObjKind::Slicer,
     ObjKind::Filter,
+    ObjKind::Comment,
+    ObjKind::Link,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +85,8 @@ impl ObjKind {
             ObjKind::Sparkline => a.sparklines == b.sparklines,
             ObjKind::Slicer => a.slicers == b.slicers,
             ObjKind::Filter => a.autofilter == b.autofilter,
+            ObjKind::Comment => a.comments == b.comments,
+            ObjKind::Link => a.hyperlinks == b.hyperlinks,
         }
     }
 
@@ -99,6 +105,8 @@ impl ObjKind {
             ObjKind::Sparkline => json(&sh.sparklines),
             ObjKind::Slicer => json(&sh.slicers),
             ObjKind::Filter => json(sh.autofilter.as_slice()),
+            ObjKind::Comment => at_items(&sh.comments),
+            ObjKind::Link => at_items(&sh.hyperlinks),
         }
     }
 
@@ -117,6 +125,8 @@ impl ObjKind {
             ObjKind::Sparkline => sh.sparklines = parse(items),
             ObjKind::Slicer => sh.slicers = parse(items),
             ObjKind::Filter => sh.autofilter = parse(items).into_iter().next(),
+            ObjKind::Comment => sh.comments = at_map(items),
+            ObjKind::Link => sh.hyperlinks = at_map(items),
         }
     }
 
@@ -133,7 +143,14 @@ impl ObjKind {
             ObjKind::Sparkline => dst.sparklines = src.sparklines.clone(),
             ObjKind::Slicer => dst.slicers = src.slicers.clone(),
             ObjKind::Filter => dst.autofilter = src.autofilter.clone(),
+            ObjKind::Comment => dst.comments = src.comments.clone(),
+            ObjKind::Link => dst.hyperlinks = src.hyperlinks.clone(),
         }
+    }
+
+    /// Objects of these kinds are one per cell: a second one at the cell is the same object.
+    fn at_keyed(self) -> bool {
+        matches!(self, ObjKind::Comment | ObjKind::Link)
     }
 
     /// Objects of these kinds carry an `id` of their own: a change to one is a change of the
@@ -141,6 +158,18 @@ impl ObjKind {
     fn has_id(self) -> bool {
         matches!(self, ObjKind::Table | ObjKind::Chart | ObjKind::Image | ObjKind::Shape | ObjKind::Slicer)
     }
+}
+
+/// The objects of a per-cell map, as `{"at": cell, "v": value}`.
+fn at_items<T: Serialize>(m: &std::collections::BTreeMap<gridcraft_core::CellRef, T>) -> Vec<Json> {
+    m.iter().filter_map(|(at, v)| Some(serde_json::json!({"at": serde_json::to_value(at).ok()?, "v": serde_json::to_value(v).ok()?}))).collect()
+}
+
+fn at_map<T: serde::de::DeserializeOwned>(items: Vec<Json>) -> std::collections::BTreeMap<gridcraft_core::CellRef, T> {
+    items
+        .into_iter()
+        .filter_map(|i| Some((serde_json::from_value(i.get("at")?.clone()).ok()?, serde_json::from_value(i.get("v")?.clone()).ok()?)))
+        .collect()
 }
 
 /// The key an object a document starts with has: the same on every client.
@@ -256,8 +285,12 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
         ObjEdit::Put { item, props: None } => {
             let mut item = item.clone();
             from_wire(kind, &mut item, wb);
-            match at {
-                Some(p) => items[p] = item,
+            let same_cell = if kind.at_keyed() { items.iter().position(|x| x.get("at") == item.get("at")) } else { None };
+            match at.or(same_cell) {
+                Some(p) => {
+                    items[p] = item;
+                    ks[p] = key;
+                }
                 // A merged area that is there already is the same area.
                 None if kind == ObjKind::Merge && items.contains(&item) => return false,
                 None => {
@@ -321,7 +354,9 @@ pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>,
             if new_keys[j].is_some() {
                 continue;
             }
-            let found = if kind.has_id() {
+            let found = if kind.at_keyed() {
+                (0..olds.len()).find(|i| !used[*i] && olds[*i].get("at") == n.get("at"))
+            } else if kind.has_id() {
                 (0..olds.len()).find(|i| !used[*i] && olds[*i].get("id").is_some() && olds[*i].get("id") == n.get("id"))
             } else if kind == ObjKind::Filter {
                 (0..olds.len()).find(|i| !used[*i])
