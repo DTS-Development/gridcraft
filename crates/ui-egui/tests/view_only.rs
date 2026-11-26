@@ -513,3 +513,19 @@ fn without_cursors_nothing_is_sent_and_the_others_are_ignored() {
     h.run_steps(2);
     assert!(h.state_mut().cursor_message().is_none());
 }
+
+#[test]
+fn keep_view_open_is_refused_over_unsaved_changes() {
+    let (mut h, inbox, _) = harness();
+    host_open(&mut h, &inbox, ViewOptions::default());
+    h.state_mut().session.execute("cell.set", json!({"cell": "B2", "input": "edited"})).unwrap();
+    assert!(h.state().session.active().unwrap().is_dirty());
+    h.state_mut().open_queue.push_back(HostOpen { keep_view: true, ..Default::default() });
+    inbox.lock().unwrap().push(("other.xlsx".into(), xlsx()));
+    h.run_steps(4);
+    let app = h.state();
+    assert_eq!(app.session.documents().len(), 1, "nothing was opened or closed");
+    assert!(app.session.active().unwrap().is_dirty(), "the edit is still there");
+    assert!(app.open_queue.is_empty());
+    assert!(app.message.as_ref().is_some_and(|m| m.1.contains("unsaved")));
+}

@@ -20,8 +20,8 @@
 //!   file GridCraft would otherwise download: Save and Save As (an .xlsx workbook) and Export
 //!   as PDF. The parent stores it and reports failures itself.
 //! - `gridcraft:dirty` (to the parent): `{ dirty }` whenever unsaved changes appear or go away.
-//! - `gridcraft:edited` (to the parent): `{ rev }` after a pass in which the workbook has unsaved changes and its revision moved; only for a workbook opened with `live: true`. `dirty` only flips, so this is how the parent sees that editing goes on.
-//! - `gridcraft:open` also takes `live` (send `edited`, default false) and `keepView` (the workbook replaces the open ones in place: its sheet, cell, zoom and scroll are put back on the new one as far as it has the places, default false).
+//! - `gridcraft:edited` (to the parent): `{ rev }` after every pass in which the workbook has unsaved changes and its revision moved (sent as it happens, the parent spaces them out); only for a workbook opened with `live: true`. `dirty` only flips, so this is how the parent sees that editing goes on.
+//! - `gridcraft:open` also takes `live` (send `edited`, default false) and `keepView` (the workbook replaces the open ones in place: its sheet, cell, zoom and scroll are put back on the new one as far as it has the places, default false; refused, with the open ones left as they are, while one of them has unsaved changes).
 //! - `gridcraft:open` also takes `cursors` (default false): the editor then sends where it is and draws where the others are. Without it nothing is sent and the others' places are ignored.
 //! - `gridcraft:collab-cursor` (to the parent, with `cursors`): `{ region, pos? }`, the open sheet `sheet:<index>` (0-based) and the selected range `{ r1, c1, r2, c2 }` (0-based, `r1 <= r2`, `c1 <= c2`; the one cell while it is being edited), only when it changed. `region: null` clears it (no workbook open). Read-only workbooks send it too.
 //! - `gridcraft:collab-cursors` (from the parent, with `cursors`): `{ cursors: [{ conn, user, name, color, role, region, pos? }] }`, the other connections, replacing the last list. Each one with a `sheet:<index>` region and a readable `pos` is drawn on the grid (an outline, a light fill and a name tag in its colour) and its sheet tab gets a dot; others are skipped. The list is dropped when a workbook is opened.
@@ -212,7 +212,7 @@ impl Bridge {
         }
     }
 
-    /// With `live`, the parent also hears that editing goes on (`dirty` only flips): the revision of the
+    /// With `live`, the parent also hears that editing goes on (`dirty` only flips; the parent, not this side, spaces the events out): the revision of the
     /// active workbook, when it has unsaved changes and the revision (or the workbook) moved.
     fn report_edited(&self, app: &SheetApp) {
         let Some(d) = app.session.active().filter(|d| self.live.get() && d.is_dirty()) else { return };

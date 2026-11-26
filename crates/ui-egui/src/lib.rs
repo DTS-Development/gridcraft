@@ -52,13 +52,16 @@ pub use control::{ControlRequest, ControlResponse};
 pub struct HostOpen {
     pub overrides: Vec<(String, bool)>,
     pub view: gridcraft_engine::ViewOptions,
-    /// `keepView`: the file replaces the open workbook in place; the sheet, cell, zoom and scroll it
+    /// `keepView`: the file replaces the open workbooks in place (refused while one has unsaved changes); the sheet, cell, zoom and scroll it
     /// was showing carry over to the new one (see [`KeptView`]).
     pub keep_view: bool,
     /// `cursors`: this editor sends its place (sheet and selected range) and draws the others'
     /// (see [`remote_cursors`]).
     pub cursors: bool,
 }
+
+/// The reason a `keepView` open is refused while a workbook has unsaved changes.
+pub const KEEP_VIEW_UNSAVED: &str = "The workbook has unsaved changes, so it can't be replaced in place. Save or close it first.";
 
 /// What was on screen in the workbook a `keepView` open replaces: the sheet and cell, and per sheet the
 /// zoom and scroll. A sheet the new workbook lacks is skipped.
@@ -1430,6 +1433,13 @@ impl SheetApp {
             // (it may sit behind a password prompt: the options wait for the open that succeeds).
             let mut keep_view = false;
             let opened = self.open_queue.pop_front();
+            // `keepView` replaces the open workbooks: never over unsaved changes. The open is
+            // refused and the workbooks stay as they were (the options and the others' places too).
+            if opened.as_ref().is_some_and(|o| o.keep_view) && self.session.documents().iter().any(|d| d.is_dirty()) {
+                self.message = Some(("GridCraft".into(), KEEP_VIEW_UNSAVED.into()));
+                self.after_engine();
+                continue;
+            }
             // The others' places of the workbook this replaces mean nothing in the new one.
             self.remote.opened(opened.as_ref().is_some_and(|o| o.cursors));
             let policy_before = opened.map(|o| {
