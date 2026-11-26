@@ -2908,7 +2908,16 @@ fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             // way to write comments or notes.
             let (read_only, chrome) = (app.session.read_only(), app.session.active().is_none_or(|d| d.view.chrome));
             items.retain(|(_, id)| if read_only { *id == "edit.copy" } else { chrome || !matches!(*id, "ui:newComment" | "ui:newNote") });
+            // Host lock: an item the policy switched off is left out (a `ui:` item by the command its dialog runs).
+            items.retain(|(_, id)| !app.policy_hidden(context_command(id)));
             items.dedup_by(|a, b| a.0 == "-" && b.0 == "-");
+            // No separator is left leading or trailing by the items taken out.
+            if items.first().is_some_and(|(l, _)| *l == "-") {
+                items.remove(0);
+            }
+            if items.last().is_some_and(|(l, _)| *l == "-") {
+                items.pop();
+            }
             let lang = crate::i18n::current(ui.ctx());
             for (label, id) in items {
                 if label == "-" {
@@ -3211,6 +3220,23 @@ fn header_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool) {
 /// The context-menu entry for Insert Copied Cells / Insert Cut Cells, when the clipboard holds a
 /// copy or cut of this app: whole rows or columns insert at once, a block asks which way to shift
 /// (Insert Paste). A cut block can only be pasted, so it gets no entry.
+/// The command a cell menu item runs (its own id, or the command its `ui:` dialog confirms with).
+fn context_command(id: &str) -> &str {
+    match id {
+        "ui:pasteSpecial" => "edit.pasteSpecial",
+        "ui:insertCells" => "home.insertCells",
+        "ui:deleteCells" => "home.deleteCells",
+        "ui:insertPaste" => "home.insertCopiedCells",
+        "ui:filterValue" => "data.filterBy",
+        "ui:newComment" => "review.newComment",
+        "ui:newNote" => "review.newNote",
+        "ui:formatCells" => "home.formatCells",
+        "ui:defineName" => "formulas.defineName",
+        "ui:insertLink" => "insert.link",
+        other => other,
+    }
+}
+
 fn insert_copied_item(app: &SheetApp) -> Option<(&'static str, &'static str)> {
     let clip = app.session.clipboard.as_ref()?;
     let lines = clip.selected.is_full_rows() != clip.selected.is_full_cols();

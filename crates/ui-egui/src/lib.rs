@@ -361,6 +361,8 @@ pub struct SheetApp {
     pub ribbon_dimmed: Vec<String>,
     /// Every control of the ribbon drawn in the last frame of a read-only document, and whether it is washed out.
     pub ribbon_controls: Vec<(egui::Rect, bool)>,
+    /// The separators between the groups of the last ribbon drawn (a group the policy emptied leaves none).
+    pub ribbon_separators: Vec<egui::Rect>,
     /// The last ribbon drawn was wider than its card (some controls are scrolled out of sight).
     pub ribbon_overflow: bool,
     /// A host open waiting behind a password prompt: the policy to put back if the prompt is cancelled
@@ -429,6 +431,7 @@ impl SheetApp {
             open_queue: Default::default(),
             ribbon_dimmed: Vec::new(),
             ribbon_controls: Vec::new(),
+            ribbon_separators: Vec::new(),
             ribbon_overflow: false,
             password_restore: None,
             control_rx: None,
@@ -474,10 +477,22 @@ impl SheetApp {
     /// Whether a host-locked app leaves out the menu entry `id`: `dialog:<name>` for a dialog it never
     /// opens ([`DIALOGS_LOCKED`]), else a command graded locked.
     pub fn entry_hidden(&self, id: &str) -> bool {
+        self.policy_hidden(id)
+            || self.host_locked()
+                && match id.strip_prefix("dialog:") {
+                    Some(name) => DIALOGS_LOCKED.contains(&name),
+                    None => host_lock::grade(id) == Some(gridcraft_engine::hostlock::Grade::Locked),
+                }
+    }
+
+    /// Did the host's policy switch off the command (or dialog) `id`? Its control is left out of
+    /// the ribbon, the menus and the cell menu, not drawn dimmed. A shortcut or script that
+    /// reaches it is still refused by [`Self::run`]. Always false outside the host lock.
+    pub fn policy_hidden(&self, id: &str) -> bool {
         self.host_locked()
             && match id.strip_prefix("dialog:") {
-                Some(name) => DIALOGS_LOCKED.contains(&name),
-                None => host_lock::grade(id) == Some(gridcraft_engine::hostlock::Grade::Locked),
+                Some(name) => dialog_switch(name, &Json::Null).is_some_and(|c| !self.allowed(c)),
+                None => host_lock::grade(id).is_some() && !self.allowed(id),
             }
     }
 
