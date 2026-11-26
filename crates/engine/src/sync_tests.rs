@@ -7,6 +7,8 @@ use serde_json::json;
 
 use craft_collab_ot::client::{Batch, Entry};
 
+use std::sync::Arc;
+
 use crate::sync::{Op, diff};
 use crate::{DocState, Session};
 
@@ -174,6 +176,12 @@ fn normalized(wb: &Workbook) -> String {
         }
         for at in sh.hyperlinks.keys() {
             out.push(format!("  link {at:?}"));
+        }
+        for e in &sh.edit_ranges {
+            out.push(format!("  editrange {} {:?}", e.title, e.ranges.iter().map(|r| r.a1()).collect::<Vec<_>>()));
+        }
+        for (at, p) in &sh.cell_pictures {
+            out.push(format!("  picture {at:?} {}", p.alt));
         }
     }
     out.join("\n")
@@ -373,6 +381,30 @@ fn object_ranges_follow_concurrent_line_edits() {
 }
 
 #[test]
+fn a_copied_sheet_follows_a_concurrent_rename_of_its_source() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("cell.set", json!({"cell": "A1", "input": "5"})).expect("set");
+        room.clients[0].s.execute("cell.set", json!({"cell": "B1", "input": "=Sheet1!A1*2"})).expect("set");
+        assert_converged(&mut room, 0);
+        // One client copies the sheet while the other renames it.
+        room.clients[0].s.execute("sheet.move", json!({"sheet": "Sheet1", "to": 1, "copy": true})).expect("copy");
+        room.clients[1].s.execute("sheet.rename", json!({"sheet": "Sheet1", "name": "Renamed"})).expect("rename");
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let d = room.clients[1].doc();
+        let text = format!("{:?}", values(&d.wb));
+        assert!(!text.contains("Error"), "{text}");
+        assert!(
+            d.wb.sheets.len() == 2
+                && d.wb.sheets.iter().all(|s| s.cells.get(CellRef::parse("B1").expect("ref")).map(|c| c.value.clone()) == Some(Value::Number(10.0)))
+        );
+        assert!(d.wb.sheets.iter().any(|s| s.name == "Renamed"));
+    }
+}
+
+#[test]
 fn styles_travel_resolved_not_as_local_ids() {
     let mut room = Room::new(2);
     // Different style tables: client 1 interns an unrelated style first.
@@ -432,7 +464,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(24) {
+    match rng.below(26) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -479,6 +511,31 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         20 => drop(c.s.execute("insert.chart", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet}))),
         21 => drop(c.s.execute("review.newNote", json!({"cell": cell(rng), "sheet": sheet, "text": format!("n{}", rng.below(100))}))),
         22 => drop(c.s.execute("insert.link", json!({"cell": cell(rng), "sheet": sheet, "target": format!("https://e.com/{}", rng.below(100))}))),
+        // Parts of a sheet only the editor's own screens change: the workbook is edited directly.
+        23 | 24 => {
+            let (a, b) = (CellRef::parse(&cell(rng)).expect("ref"), CellRef::parse(&cell(rng)).expect("ref"));
+            let tag = rng.below(100);
+            let d = c.doc();
+            if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
+                {
+                    sh.edit_ranges.retain(|e| e.title != format!("e{}", tag % 3));
+                    sh.edit_ranges.push(gridcraft_model::EditRange {
+                        title: format!("e{}", tag % 3),
+                        ranges: vec![gridcraft_core::RangeRef::new(a, b)],
+                        password: None,
+                        security_descriptor: None,
+                    });
+                }
+            }
+        }
+        25 => {
+            let at = CellRef::parse(&cell(rng)).expect("ref");
+            let tag = rng.below(4) as u8;
+            let d = c.doc();
+            if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
+                sh.cell_pictures.insert(at, Arc::new(gridcraft_model::CellPicture { data: vec![tag, 1, 2], mime: "image/png".into(), alt: format!("p{tag}") }));
+            }
+        }
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }
@@ -506,4 +563,34 @@ fn random_structural_edits_converge() {
         }
         assert_converged(&mut room, seed);
     }
+}
+
+/// Timing of a remote row insert into a big sheet next to the same insert done locally. Run with
+/// `cargo test --release -p gridcraft-engine --lib big_sheet_timing -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn big_sheet_timing() {
+    let rows = 100_000usize;
+    let mut s = Session::new();
+    s.new_workbook();
+    let values: Vec<serde_json::Value> = (0..rows).map(|r| json!([r, format!("=A{}*2", r + 1), format!("=SUM(A{}:B{})", r.max(1), r + 1)])).collect();
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).expect("fill");
+    let wb = (*s.doc().expect("doc").wb).clone();
+    let mut room = Room { server: Server::default(), clients: Vec::new() };
+    for k in 0..2 {
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb.clone(), None, "t".into()));
+        s.active_mut().expect("doc").sync_enable(&[1], 1000 * (k + 1), 0, 0).expect("enable");
+        room.clients.push(Client { s, seen: 0 });
+    }
+    #[allow(clippy::disallowed_methods)]
+    let t = std::time::Instant::now();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "50:50"})).expect("insert");
+    let local = t.elapsed();
+    room.flush(0);
+    #[allow(clippy::disallowed_methods)]
+    let t = std::time::Instant::now();
+    room.deliver(1, usize::MAX);
+    let remote = t.elapsed();
+    eprintln!("100k rows: local insert {local:?}, remote insert {remote:?}");
 }

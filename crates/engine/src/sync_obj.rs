@@ -37,9 +37,11 @@ pub enum ObjKind {
     Filter,
     Comment,
     Link,
+    EditRange,
+    Picture,
 }
 
-pub const ALL: [ObjKind; 12] = [
+pub const ALL: [ObjKind; 14] = [
     ObjKind::Merge,
     ObjKind::CondFormat,
     ObjKind::Validation,
@@ -52,6 +54,8 @@ pub const ALL: [ObjKind; 12] = [
     ObjKind::Filter,
     ObjKind::Comment,
     ObjKind::Link,
+    ObjKind::EditRange,
+    ObjKind::Picture,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +91,8 @@ impl ObjKind {
             ObjKind::Filter => a.autofilter == b.autofilter,
             ObjKind::Comment => a.comments == b.comments,
             ObjKind::Link => a.hyperlinks == b.hyperlinks,
+            ObjKind::EditRange => a.edit_ranges == b.edit_ranges,
+            ObjKind::Picture => a.cell_pictures == b.cell_pictures,
         }
     }
 
@@ -107,6 +113,8 @@ impl ObjKind {
             ObjKind::Filter => json(sh.autofilter.as_slice()),
             ObjKind::Comment => at_items(&sh.comments),
             ObjKind::Link => at_items(&sh.hyperlinks),
+            ObjKind::EditRange => json(&sh.edit_ranges),
+            ObjKind::Picture => at_items(&sh.cell_pictures),
         }
     }
 
@@ -127,6 +135,8 @@ impl ObjKind {
             ObjKind::Filter => sh.autofilter = parse(items).into_iter().next(),
             ObjKind::Comment => sh.comments = at_map(items),
             ObjKind::Link => sh.hyperlinks = at_map(items),
+            ObjKind::EditRange => sh.edit_ranges = parse(items),
+            ObjKind::Picture => sh.cell_pictures = at_map(items),
         }
     }
 
@@ -145,12 +155,14 @@ impl ObjKind {
             ObjKind::Filter => dst.autofilter = src.autofilter.clone(),
             ObjKind::Comment => dst.comments = src.comments.clone(),
             ObjKind::Link => dst.hyperlinks = src.hyperlinks.clone(),
+            ObjKind::EditRange => dst.edit_ranges = src.edit_ranges.clone(),
+            ObjKind::Picture => dst.cell_pictures = src.cell_pictures.clone(),
         }
     }
 
     /// Objects of these kinds are one per cell: a second one at the cell is the same object.
     pub fn at_keyed(self) -> bool {
-        matches!(self, ObjKind::Comment | ObjKind::Link)
+        matches!(self, ObjKind::Comment | ObjKind::Link | ObjKind::Picture)
     }
 
     /// Objects of these kinds carry an `id` of their own: a change to one is a change of the

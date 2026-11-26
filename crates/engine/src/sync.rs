@@ -508,12 +508,12 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
                             let style = wb.styles.intern(w.style.clone());
                             let value = if formula.is_some() { Value::Empty } else { w.value.clone() };
                             if let Some(sh) = wb.sheet_mut(si) {
-                                sh.set_cell(at, Cell { value, formula, style });
+                                sh.cells.set(at, Cell { value, formula, style });
                             }
                         }
                         None => {
                             if let Some(sh) = wb.sheet_mut(si) {
-                                sh.remove_cell(at);
+                                sh.cells.remove(at);
                             }
                         }
                     }
@@ -624,7 +624,7 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
-fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collections::HashSet<u64>) -> bool {
+fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collections::HashSet<u64>, calc: bool) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
@@ -721,10 +721,13 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
     } else {
         wb.active_sheet = wb.active_sheet.min(wb.sheets.len().saturating_sub(1));
     }
+    // The confirmed model keeps no values (the saved copy is worked out when it is made).
     if structural {
-        d.calc.recalc_all(wb);
+        if calc {
+            d.calc.recalc_all(wb);
+        }
         d.sheet_selections.clear();
-    } else {
+    } else if calc {
         d.calc.cells_changed(wb, &t.cells);
     }
     for (si, row) in t.rows {
@@ -886,14 +889,14 @@ impl DocState {
                 continue;
             }
             let none = std::collections::HashSet::new();
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, &none);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, &none, false);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
-            if apply_to_doc(self, &got.local, &mut st.keys, &own) {
+            if apply_to_doc(self, &got.local, &mut st.keys, &own, true) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
@@ -925,7 +928,7 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, &std::collections::HashSet::new()) {
+            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, &std::collections::HashSet::new(), true) {
                 changed = true;
                 st.healed.push(format!("ops {ops:?}"));
             }
