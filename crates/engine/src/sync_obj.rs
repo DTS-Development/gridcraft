@@ -423,8 +423,14 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
 
 /// The ops that turn `o`'s objects into `sh`'s, and the keys of `sh`'s objects. `keys` holds
 /// `o`'s on the way in.
-/// An object's own `id` rewritten to the one its key gives: (sheet, kind, old id, new id).
-pub type Renum = (SheetId, ObjKind, u64, u64);
+/// What a diff changes in the objects' own list: an `id` rewritten to the one its key gives
+/// (sheet, kind, old id, new id), or the order.
+#[derive(Debug, Clone)]
+pub enum Renum {
+    Id(SheetId, ObjKind, u64, u64),
+    /// The list in this order: the objects kept, then the new ones (where the others put them).
+    Order(SheetId, ObjKind, Vec<usize>),
+}
 
 /// The `id` a new object gets: the same on every client (the key is the room's), clear of the
 /// small numbers a document's own commands hand out.
@@ -522,7 +528,7 @@ pub fn diff(
                     {
                         let new = id_of_key(k);
                         item["id"] = Json::from(new);
-                        renum.push((sid, kind, old, new));
+                        renum.push(Renum::Id(sid, kind, old, new));
                     }
                     add_far(sh, kind, &mut item);
                     ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None } });
@@ -531,6 +537,12 @@ pub fn diff(
             };
             final_keys.push(key);
         }
+        // Others add what is new at the end of their list: so does the list here.
+        let order: Vec<usize> = (0..news.len()).filter(|j| new_keys[*j].is_some()).chain((0..news.len()).filter(|j| new_keys[*j].is_none())).collect();
+        if order.iter().enumerate().any(|(a, b)| a != *b) && !kind.at_keyed() {
+            final_keys = order.iter().map(|j| final_keys[*j]).collect();
+            renum.push(Renum::Order(sid, kind, order));
+        }
         keys.insert((sid, kind), final_keys);
     }
     ops
@@ -538,11 +550,24 @@ pub fn diff(
 
 /// Gives the new objects of `wb` the ids [`diff`] chose for them.
 pub fn renumber(wb: &mut Workbook, renum: &[Renum]) {
-    for (sid, kind, old, new) in renum {
+    for fix in renum {
+        let (sid, kind) = match fix {
+            Renum::Id(s, k, ..) | Renum::Order(s, k, _) => (s, k),
+        };
         let Some(si) = wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
         let mut items = kind.items(&wb.sheets[si]);
-        let Some(it) = items.iter_mut().find(|i| i.get("id").and_then(Json::as_u64) == Some(*old)) else { continue };
-        it["id"] = Json::from(*new);
+        match fix {
+            Renum::Id(_, _, old, new) => {
+                let Some(it) = items.iter_mut().find(|i| i.get("id").and_then(Json::as_u64) == Some(*old)) else { continue };
+                it["id"] = Json::from(*new);
+            }
+            Renum::Order(_, _, order) => {
+                if order.len() != items.len() {
+                    continue;
+                }
+                items = order.iter().filter_map(|j| items.get(*j).cloned()).collect();
+            }
+        }
         if let Some(sh) = wb.sheet_mut(si) {
             kind.set_items(sh, items);
         }
