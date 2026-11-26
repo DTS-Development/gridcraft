@@ -597,6 +597,57 @@ fn big_sheet_timing() {
 
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
 /// columns) leaves the objects the same everywhere without the resync having to change anything.
+/// One client makes two line edits in a row, the other one: every combination (rows only).
+/// Fails by design for now (284 cases): without line ids a range cannot know that an insert fell
+/// inside it when its start line was deleted by the other side (see sim-impl-grid.md).
+#[test]
+#[ignore]
+fn every_two_line_edits_against_one_converge_with_the_objects() {
+    let edit = |ins: bool, a: u32, n: u32| -> (&'static str, serde_json::Value) {
+        let cmd = if ins { "home.insertRows" } else { "home.deleteRows" };
+        (cmd, json!({ "rows": format!("{}:{}", a + 1, a + n) }))
+    };
+    let mut ops: Vec<(bool, u32, u32)> = Vec::new();
+    for ins in [true, false] {
+        for a in 0..6u32 {
+            for n in 1..=2u32 {
+                ops.push((ins, a, n));
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for &o1 in &ops {
+        for &o2 in &ops {
+            for &b in &ops {
+                for first in [0usize, 1] {
+                    let mut room = Room::new(2);
+                    let run = |room: &mut Room, i: usize, o: (bool, u32, u32)| {
+                        let (c, p) = edit(o.0, o.1, o.2);
+                        room.clients[i].s.execute(c, p).is_ok()
+                    };
+                    if !(run(&mut room, 0, o1) && run(&mut room, 0, o2) && run(&mut room, 1, b)) {
+                        continue;
+                    }
+                    room.flush(first);
+                    room.flush(1 - first);
+                    room.settle();
+                    let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).collect();
+                    let same = normalized(&room.clients[0].doc().sync_confirmed().expect("c"))
+                        == normalized(&room.clients[1].doc().sync_confirmed().expect("c"))
+                        && normalized(&room.clients[0].doc().wb) == normalized(&room.clients[1].doc().wb);
+                    if !healed.is_empty() || !same {
+                        failures.push(format!(
+                            "a {o1:?} then {o2:?}, b {b:?}, first {first}: healed {}",
+                            healed.iter().map(|h| h.chars().take(500).collect::<String>()).collect::<Vec<_>>().join(" ; ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
+}
+
 #[test]
 fn every_pair_of_line_edits_converges_with_the_objects() {
     let edit = |ins: bool, rows: bool, a: u32, n: u32| -> (&'static str, serde_json::Value) {
