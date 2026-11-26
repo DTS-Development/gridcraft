@@ -687,10 +687,10 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
                     if *insert {
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
                     } else {
-                        crate::cmd::sheet::delete_lines_core(cx, si, axis, *at, *count)?;
+                        crate::cmd::sheet::delete_lines_keeping(cx, si, axis, *at, *count, holes)?;
                         if let Some(stash) = &stash {
-                            crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, held)?;
-                            restore_holes(cx, si, axis, *at, *count, held, stash);
+                            crate::cmd::sheet::insert_lines_with(cx, si, axis, *at, held, false)?;
+                            restore_holes(cx, si, axis, *at, *count, holes, stash);
                         }
                     }
                     // The names of new table columns come with the author's ops (a name made up
@@ -1116,16 +1116,15 @@ fn stash_holes(wb: &Workbook, si: usize, rows: bool, at: u32, holes: &[(u32, u32
 
 /// Puts the stashed lines back at `at` (after the span `count` was deleted and `held` lines
 /// inserted); their formulas are moved the way the span's delete and the insert move them.
-fn restore_holes(cx: &mut crate::cmd::Ctx, si: usize, axis: Axis, at: u32, count: u32, held: u32, stash: &Stash) {
+fn restore_holes(cx: &mut crate::cmd::Ctx, si: usize, axis: Axis, at: u32, count: u32, holes: &[(u32, u32)], stash: &Stash) {
     let rows = axis == Axis::Rows;
     let name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
-    let (del, ins) = (Edit::Delete { axis, at, count }, Edit::Insert { axis, at, count: held });
+    let edit = Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() };
     let Some(sh) = cx.wb.sheet_mut(si) else { return };
     for (k, other, cell) in &stash.cells {
         let mut cell = cell.clone();
         if let Some(e) = cell.formula.as_ref().and_then(|f| f.expr()) {
-            let e = gridcraft_formula::adjust::adjust(e, &name, &name, &del);
-            let e = gridcraft_formula::adjust::adjust(e, &name, &name, &ins);
+            let e = gridcraft_formula::adjust::adjust(e, &name, &name, &edit);
             cell.formula = Some(Arc::new(gridcraft_model::Formula::from_expr(e)));
         }
         let at = at + k;

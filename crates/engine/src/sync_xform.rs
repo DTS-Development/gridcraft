@@ -112,7 +112,8 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                 // that stand in it are put in again at its start.
                 let held: u32 = holes.iter().map(|h| h.1).sum();
                 let mut item = item.clone();
-                sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, false);
+                let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
+                sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
                 let moved = sync_obj::shift_item(*kind, &item, rows, at, count, false)
                     .and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true));
                 return moved
@@ -120,6 +121,28 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     .into_iter()
                     .collect();
             }
+        }
+    }
+    if !holes.is_empty() {
+        if let Op::Cells { s: xs, items } = x {
+            let axis = if rows { Axis::Rows } else { Axis::Cols };
+            let keep = Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() };
+            let mut out = Vec::with_capacity(items.len());
+            for (r, c, cell) in items {
+                let cell = cell.as_ref().map(|w| {
+                    let mut w = w.clone();
+                    if let Some(f) = &w.formula {
+                        w.formula = Some(adjust_formula(f, *xs, s, &keep));
+                    }
+                    w
+                });
+                let pos = |v: u32| if *xs == s { gridcraft_formula::adjust::map_index_keep(v, at, count, holes) } else { Some(v) };
+                let (r2, c2) = if rows { (pos(*r), Some(*c)) } else { (Some(*r), pos(*c)) };
+                if let (Some(r), Some(c)) = (r2, c2) {
+                    out.push((r, c, cell));
+                }
+            }
+            return if out.is_empty() { vec![] } else { vec![Op::Cells { s: *xs, items: out }] };
         }
     }
     if !holes.is_empty() && !matches!(x, Op::Lines { s: xs, rows: xr, .. } if *xs == s && *xr == rows) {

@@ -83,6 +83,11 @@ pub enum Edit {
     Insert { axis: Axis, at: u32, count: u32 },
     /// Delete `count` rows/cols starting at `at`.
     Delete { axis: Axis, at: u32, count: u32 },
+    /// Delete `count` rows/cols starting at `at`, except the lines in `keep` (runs of offsets
+    /// into the span): those stand at `at` afterwards, and a reference to one follows it. What
+    /// is left of a range that ended in the span ends before them, as if they were inserted
+    /// after the delete.
+    DeleteKeep { axis: Axis, at: u32, count: u32, keep: Vec<(u32, u32)> },
     /// Cut-paste of a block: references into `from` now point into the block at `to` (top-left).
     Move { from: RangeRef, to_row: u32, to_col: u32 },
     /// Insert Cells shifting down (`Rows`) or right (`Cols`): the cells of `range` and those
@@ -168,10 +173,64 @@ fn map_span(lo: u32, hi: u32, at: u32, count: u32, insert: bool, max: u32) -> Op
     }
 }
 
+/// Where line `v` goes when the span `at..at+count` is deleted but for the runs `keep` (offsets
+/// into the span), which stand at `at`.
+pub fn map_index_keep(v: u32, at: u32, count: u32, keep: &[(u32, u32)]) -> Option<u32> {
+    let held: u32 = keep.iter().map(|k| k.1).sum();
+    if v < at {
+        Some(v)
+    } else if v >= at.saturating_add(count) {
+        Some(v - count + held)
+    } else {
+        kept_rank(v - at, keep).map(|r| at + r)
+    }
+}
+
+/// The number of kept lines before offset `o` when `o` is itself kept.
+fn kept_rank(o: u32, keep: &[(u32, u32)]) -> Option<u32> {
+    let mut before = 0;
+    for &(off, len) in keep {
+        if o >= off && o < off + len {
+            return Some(before + o - off);
+        }
+        before += len;
+    }
+    None
+}
+
+/// [`map_span`] for a delete that keeps lines.
+fn map_span_keep(lo: u32, hi: u32, at: u32, count: u32, keep: &[(u32, u32)]) -> Option<(u32, u32)> {
+    let held: u32 = keep.iter().map(|k| k.1).sum();
+    let end = at.saturating_add(count);
+    let lo2 = if lo < at {
+        lo as i64
+    } else if lo >= end {
+        (lo - count + held) as i64
+    } else {
+        kept_rank(lo - at, keep).map_or((at + held) as i64, |r| (at + r) as i64)
+    };
+    let hi2 = if hi < at {
+        hi as i64
+    } else if hi >= end {
+        (hi - count + held) as i64
+    } else {
+        kept_rank(hi - at, keep).map_or(at as i64 - 1, |r| (at + r) as i64)
+    };
+    if hi2 < lo2 { None } else { Some((lo2 as u32, hi2 as u32)) }
+}
+
 fn adjust_ref(r: &Reference, edit: &Edit) -> Option<Reference> {
     match edit {
-        Edit::Insert { axis, at, count } | Edit::Delete { axis, at, count } => {
+        Edit::Insert { axis, at, count } | Edit::Delete { axis, at, count } | Edit::DeleteKeep { axis, at, count, .. } => {
             let insert = matches!(edit, Edit::Insert { .. });
+            let keep: &[(u32, u32)] = if let Edit::DeleteKeep { keep, .. } = edit { keep } else { &[] };
+            let is_keep = matches!(edit, Edit::DeleteKeep { .. });
+            let map_index = |v: u32, at: u32, count: u32, insert: bool, max: u32| {
+                if is_keep { map_index_keep(v, at, count, keep) } else { map_index(v, at, count, insert, max) }
+            };
+            let map_span = |lo: u32, hi: u32, at: u32, count: u32, insert: bool, max: u32| {
+                if is_keep { map_span_keep(lo, hi, at, count, keep) } else { map_span(lo, hi, at, count, insert, max) }
+            };
             let kind = match (&r.kind, axis) {
                 (RefKind::Cell(a), Axis::Rows) => RefKind::Cell(Anchor { row: map_index(a.row, *at, *count, insert, MAX_ROWS)?, ..*a }),
                 (RefKind::Cell(a), Axis::Cols) => RefKind::Cell(Anchor { col: map_index(a.col, *at, *count, insert, MAX_COLS)?, ..*a }),

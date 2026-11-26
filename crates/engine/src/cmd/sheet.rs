@@ -249,6 +249,12 @@ fn cancel_copy_mode(s: &mut Session) {
 
 /// The workbook change of inserting lines; the replay of another client's insert runs it too.
 pub(crate) fn insert_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+    insert_lines_with(cx, sheet, axis, at, count, true)
+}
+
+/// [`insert_lines_core`]; `formulas` false leaves the formulas as they are (the caller has
+/// already moved them).
+pub(crate) fn insert_lines_with(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32, formulas: bool) -> Result<()> {
     let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
     cx.protection_checked = true;
     {
@@ -269,7 +275,9 @@ pub(crate) fn insert_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32,
             }
         }
     }
-    rewrite(&mut cx.wb, &name, &Edit::Insert { axis, at, count });
+    if formulas {
+        rewrite(&mut cx.wb, &name, &Edit::Insert { axis, at, count });
+    }
     cx.structural = true;
     Ok(())
 }
@@ -334,6 +342,12 @@ fn delete_areas(s: &Session, p: &Json, axis: Axis) -> Result<Vec<(u32, u32)>> {
 
 /// The workbook change of deleting one block of lines (see [`insert_lines_core`]).
 pub(crate) fn delete_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+    delete_lines_keeping(cx, sheet, axis, at, count, &[])
+}
+
+/// [`delete_lines_core`] with the formulas moved as [`Edit::DeleteKeep`] says for `keep` (the
+/// caller puts those lines back).
+pub(crate) fn delete_lines_keeping(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32, keep: &[(u32, u32)]) -> Result<()> {
     let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
     cx.protection_checked = true;
     {
@@ -349,7 +363,11 @@ pub(crate) fn delete_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32,
         }
         shift_sheet_features(sh, axis, at, count, false);
     }
-    rewrite(&mut cx.wb, &name, &Edit::Delete { axis, at, count });
+    if keep.is_empty() {
+        rewrite(&mut cx.wb, &name, &Edit::Delete { axis, at, count });
+    } else {
+        rewrite(&mut cx.wb, &name, &Edit::DeleteKeep { axis, at, count, keep: keep.to_vec() });
+    }
     cx.structural = true;
     Ok(())
 }

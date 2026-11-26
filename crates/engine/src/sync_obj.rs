@@ -328,8 +328,13 @@ pub fn shift_item(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, i
 /// Formulas of an object on sheet `host` after a line edit of sheet `target` (room ids).
 pub fn adjust_texts(kind: ObjKind, item: &mut Json, host: SheetId, target: SheetId, rows: bool, at: u32, count: u32, insert: bool) {
     let (_, edit) = axis_edit(rows, at, count, insert);
+    adjust_texts_by(kind, item, host, target, &edit);
+}
+
+/// [`adjust_texts`] for any edit.
+pub fn adjust_texts_by(kind: ObjKind, item: &mut Json, host: SheetId, target: SheetId, edit: &Edit) {
     map_texts(kind, item, &|t| match gridcraft_formula::parse(t) {
-        Ok(e) => gridcraft_formula::print(&gridcraft_formula::adjust::adjust(e, &host_name(host), &host_name(target), &edit)),
+        Ok(e) => gridcraft_formula::print(&gridcraft_formula::adjust::adjust(e, &host_name(host), &host_name(target), edit)),
         Err(_) => t.to_string(),
     });
 }
