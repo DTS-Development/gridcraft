@@ -22,6 +22,7 @@ pub mod pivot_calc;
 pub mod sample;
 pub mod selection;
 pub mod sync;
+mod sync_xform;
 pub mod tables;
 
 use std::sync::Arc;
@@ -403,6 +404,10 @@ impl Session {
         if let Err(why) = (spec.enabled)(self) {
             return Err(EngineError::Disabled(id.to_string(), why));
         }
+        // Simultaneous editing: what was edited before this command is found (and sent) before it.
+        if let Some(d) = self.active_mut() {
+            d.sync_collect();
+        }
         let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
@@ -443,6 +448,12 @@ impl Session {
             }
             // The workbook changed either way: caches keyed by the revision must see it.
             d.revision += 1;
+        }
+        // A structural command reports its ops; they go out right after what came before.
+        if result.is_ok()
+            && let Some(d) = self.active_mut()
+        {
+            d.sync_collect();
         }
         result
     }

@@ -247,6 +247,33 @@ fn cancel_copy_mode(s: &mut Session) {
     }
 }
 
+/// The workbook change of inserting lines; the replay of another client's insert runs it too.
+pub(crate) fn insert_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+    let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
+    cx.protection_checked = true;
+    {
+        let sh = cx.sheet_mut(sheet)?;
+        match axis {
+            Axis::Rows => sh.cells.shift_rows(at, count as i64),
+            Axis::Cols => sh.cells.shift_cols(at, count as i64),
+        }
+        shift_sheet_features(sh, axis, at, count, true);
+        // New lines take the format of the line before (Excel's "Format Same As Above").
+        if at > 0 {
+            let prev = if axis == Axis::Rows { sh.rows.get(&(at - 1)).copied() } else { sh.cols.get(&(at - 1)).copied() };
+            if let Some(info) = prev {
+                for i in at..at + count {
+                    let map = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
+                    map.insert(i, gridcraft_model::LineInfo { hidden: false, outline: 0, collapsed: false, ..info });
+                }
+            }
+        }
+    }
+    rewrite(&mut cx.wb, &name, &Edit::Insert { axis, at, count });
+    cx.structural = true;
+    Ok(())
+}
+
 fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let (at, count) = lines(s, p, axis)?;
     let limit = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
@@ -264,30 +291,10 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
         }
     }
     let out = edit(s, |cx| {
-        let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
-        cx.protection_checked = true;
-        {
-            let sh = cx.sheet_mut(sheet)?;
-            match axis {
-                Axis::Rows => sh.cells.shift_rows(at, count as i64),
-                Axis::Cols => sh.cells.shift_cols(at, count as i64),
-            }
-            shift_sheet_features(sh, axis, at, count, true);
-            // New lines take the format of the line before (Excel's "Format Same As Above").
-            if at > 0 {
-                let prev = if axis == Axis::Rows { sh.rows.get(&(at - 1)).copied() } else { sh.cols.get(&(at - 1)).copied() };
-                if let Some(info) = prev {
-                    for i in at..at + count {
-                        let map = if axis == Axis::Rows { &mut sh.rows } else { &mut sh.cols };
-                        map.insert(i, gridcraft_model::LineInfo { hidden: false, outline: 0, collapsed: false, ..info });
-                    }
-                }
-            }
-        }
-        rewrite(&mut cx.wb, &name, &Edit::Insert { axis, at, count });
-        cx.structural = true;
+        insert_lines_core(cx, sheet, axis, at, count)?;
         Ok(Json::Null)
     })?;
+    s.sync_log_lines(sheet, axis, at, count, true);
     cancel_copy_mode(s);
     Ok(out)
 }
@@ -325,6 +332,28 @@ fn delete_areas(s: &Session, p: &Json, axis: Axis) -> Result<Vec<(u32, u32)>> {
     Ok(merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect())
 }
 
+/// The workbook change of deleting one block of lines (see [`insert_lines_core`]).
+pub(crate) fn delete_lines_core(cx: &mut Ctx, sheet: usize, axis: Axis, at: u32, count: u32) -> Result<()> {
+    let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
+    cx.protection_checked = true;
+    {
+        let sh = cx.sheet_mut(sheet)?;
+        let block = match axis {
+            Axis::Rows => RangeRef::rows(at, (at + count - 1).min(MAX_ROWS - 1)),
+            Axis::Cols => RangeRef::cols(at, (at + count - 1).min(MAX_COLS - 1)),
+        };
+        sh.take_cells(block);
+        match axis {
+            Axis::Rows => sh.cells.shift_rows(at + count, -(count as i64)),
+            Axis::Cols => sh.cells.shift_cols(at + count, -(count as i64)),
+        }
+        shift_sheet_features(sh, axis, at, count, false);
+    }
+    rewrite(&mut cx.wb, &name, &Edit::Delete { axis, at, count });
+    cx.structural = true;
+    Ok(())
+}
+
 fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let areas = delete_areas(s, p, axis)?;
     for &(at, count) in &areas {
@@ -332,28 +361,15 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     }
     let sheet = target_sheet(s, p)?;
     let out = edit(s, |cx| {
-        let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
-        cx.protection_checked = true;
         // Last area first, so the earlier ones keep their positions.
-        for (at, count) in areas {
-            {
-                let sh = cx.sheet_mut(sheet)?;
-                let block = match axis {
-                    Axis::Rows => RangeRef::rows(at, (at + count - 1).min(MAX_ROWS - 1)),
-                    Axis::Cols => RangeRef::cols(at, (at + count - 1).min(MAX_COLS - 1)),
-                };
-                sh.take_cells(block);
-                match axis {
-                    Axis::Rows => sh.cells.shift_rows(at + count, -(count as i64)),
-                    Axis::Cols => sh.cells.shift_cols(at + count, -(count as i64)),
-                }
-                shift_sheet_features(sh, axis, at, count, false);
-            }
-            rewrite(&mut cx.wb, &name, &Edit::Delete { axis, at, count });
+        for &(at, count) in &areas {
+            delete_lines_core(cx, sheet, axis, at, count)?;
         }
-        cx.structural = true;
         Ok(Json::Null)
     })?;
+    for &(at, count) in &areas {
+        s.sync_log_lines(sheet, axis, at, count, false);
+    }
     cancel_copy_mode(s);
     Ok(out)
 }
@@ -826,6 +842,8 @@ fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         let Some(src) = cx.wb.sheets.get(i).cloned() else { return Err(bad("sheet.move", "no such sheet")) };
         if copy {
             let mut sh = (*src).clone();
+            // A copy is a new sheet: the room gives it its own id.
+            sh.sync_id = 0;
             let base = sh.name.clone();
             // `Name (2)`: the name is shortened so the suffix fits in Excel's 31 characters.
             let name = (2..)
