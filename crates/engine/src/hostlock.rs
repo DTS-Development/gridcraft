@@ -971,7 +971,7 @@ mod tests {
 
     #[test]
     fn locked_commands_are_not_listed() {
-        let mut s = locked();
+        let s = locked();
         let ids = |s: &Session| s.commands().iter().map(|c| c.id).collect::<Vec<_>>();
         let listed = ids(&s);
         assert!(!listed.contains(&"file.print") && !listed.contains(&"file.open") && !listed.contains(&"file.close"));
