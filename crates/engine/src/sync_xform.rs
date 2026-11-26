@@ -107,20 +107,19 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], x_later: bool) -> Vec<Op> {
     if !holes.is_empty() {
         if let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } = x {
+            // An object sees it as the replay does: the whole span goes, then the lines that
+            // stand in it are put in again at its start.
+            let held: u32 = holes.iter().map(|h| h.1).sum();
+            let mut item = item.clone();
+            let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
+            sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
             if *xs == s {
-                // An object sees it as the replay does: the whole span goes, then the lines
-                // that stand in it are put in again at its start.
-                let held: u32 = holes.iter().map(|h| h.1).sum();
-                let mut item = item.clone();
-                let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
-                sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
-                let moved = sync_obj::shift_item(*kind, &item, rows, at, count, false)
-                    .and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true));
-                return moved
-                    .map(|item| Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } })
-                    .into_iter()
-                    .collect();
+                match sync_obj::shift_item(*kind, &item, rows, at, count, false).and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true)) {
+                    Some(moved) => item = moved,
+                    None => return vec![],
+                }
             }
+            return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } }];
         }
     }
     if !holes.is_empty() {
