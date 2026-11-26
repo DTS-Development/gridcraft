@@ -5,7 +5,9 @@ use gridcraft_core::{CellRef, Value};
 use gridcraft_model::Workbook;
 use serde_json::json;
 
-use crate::sync::{Incoming, Op, Outgoing, diff};
+use craft_collab_ot::client::{Batch, Entry};
+
+use crate::sync::{Op, diff};
 use crate::{DocState, Session};
 
 /// xorshift: the same seed always makes the same run.
@@ -60,30 +62,25 @@ impl Room {
             .map(|k| {
                 let mut s = Session::new();
                 s.add_document(DocState::new(wb.clone(), None, "t".into()));
-                s.active_mut().expect("doc").sync_enable(&ids, 1000 * (k as u64 + 1), 0).expect("enable");
+                s.active_mut().expect("doc").sync_enable(&ids, 1000 * (k as u64 + 1), 0, 0).expect("enable");
                 Client { s, seen: 0 }
             })
             .collect();
         Room { server: Server::default(), clients }
     }
-    fn submit(&mut self, from: usize, out: Vec<Outgoing>) {
+    fn submit(&mut self, from: usize, out: Vec<Batch<Op>>) {
         for o in out {
-            self.server.log.push((from, o.seq, o.base_rev, o.ops));
+            self.server.log.push((from, o.seq, o.base, o.ops));
         }
     }
     /// Gives client `i` up to `max` of the entries it has not seen.
     fn deliver(&mut self, i: usize, max: usize) {
         let start = self.clients[i].seen;
         let end = start.saturating_add(max).min(self.server.log.len());
-        let incoming: Vec<Incoming> = self.server.log[start..end]
+        let incoming: Vec<Entry<Op>> = self.server.log[start..end]
             .iter()
             .enumerate()
-            .map(|(k, (from, seq, base, ops))| Incoming {
-                rev: (start + k + 1) as u64,
-                base_rev: *base,
-                own_seq: (*from == i).then_some(*seq),
-                ops: ops.clone(),
-            })
+            .map(|(k, (from, _seq, base, ops))| Entry { rev: (start + k + 1) as u64, base: *base, own: *from == i, ops: ops.clone() })
             .collect();
         self.clients[i].seen = end;
         let out = self.clients[i].doc().sync_apply(&incoming).expect("apply");
@@ -180,10 +177,16 @@ fn random_edit(rng: &mut Rng, c: &mut Client) {
 
 fn label(op: &Op) -> String {
     match op {
-        Op::Cell { s, r, c, cell } => format!(
-            "cell {s}:{r},{c} {}",
-            cell.as_ref().map_or("-".into(), |w| w.formula.as_ref().map_or(format!("{:?}", w.value), |f| format!("={}", f.text)))
-        ),
+        Op::Cells { s, items } => items
+            .iter()
+            .map(|(r, c, cell)| {
+                format!(
+                    "cell {s}:{r},{c} {}",
+                    cell.as_ref().map_or("-".into(), |w| w.formula.as_ref().map_or(format!("{:?}", w.value), |f| format!("={}", f.text)))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
         Op::SheetAdd { id, after, .. } => format!("SheetAdd {id} after {after:?}"),
         other => format!("{other:?}").chars().take(90).collect(),
     }
@@ -219,7 +222,14 @@ fn assert_converged(room: &mut Room, seed: u64) {
         if vl != vc {
             let only_l: Vec<_> = vl.iter().filter(|x| !vc.contains(x)).collect();
             let only_c: Vec<_> = vc.iter().filter(|x| !vl.contains(x)).collect();
-            panic!("seed {seed}: client {i} calculated values differ\n local only {only_l:?}\n confirmed only {only_c:?}");
+            let text = |wb: &Workbook, x: &(usize, CellRef, Value)| {
+                wb.sheets.get(x.0).and_then(|sh| sh.cells.get(x.1)).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()))
+            };
+            let names: Vec<_> = d.wb.sheets.iter().map(|s| format!("{}:{}", s.sync_id, s.name)).collect();
+            let forms: Vec<_> = only_l.iter().map(|x| (x.0, x.1, text(&d.wb, x), text(&confirmed, x))).collect();
+            panic!(
+                "seed {seed}: client {i} calculated values differ\n local only {only_l:?}\n confirmed only {only_c:?}\n formulas {forms:?}\n sheets {names:?}"
+            );
         }
     }
 }
@@ -231,7 +241,7 @@ fn an_edit_makes_one_op_however_many_formulas_depend_on_it() {
     let rows: Vec<serde_json::Value> = (1..=1000).map(|i| json!([format!("=A1*{i}")])).collect();
     s.execute("range.setValues", json!({"range": "B1", "values": rows})).expect("fill");
     let d = s.active_mut().expect("doc");
-    d.sync_enable(&[1], 1000, 0).expect("enable");
+    d.sync_enable(&[1], 1000, 0, 0).expect("enable");
     assert!(d.sync_take_local().is_empty());
     s.execute("cell.set", json!({"cell": "A1", "input": "5"})).expect("set");
     let out = s.active_mut().expect("doc").sync_take_local();
@@ -244,7 +254,7 @@ fn viewing_makes_no_ops_and_keeps_a_clean_document_clean() {
     let mut s = Session::new();
     s.new_workbook();
     let d = s.active_mut().expect("doc");
-    d.sync_enable(&[1], 1000, 0).expect("enable");
+    d.sync_enable(&[1], 1000, 0, 0).expect("enable");
     assert!(!d.is_dirty());
     s.execute("view.zoom", json!({"percent": 150})).ok();
     s.execute("selection.set", json!({"range": "C3"})).expect("select");
@@ -339,7 +349,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(14) {
+    match rng.below(17) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -367,8 +377,14 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             drop(c.s.execute("sheet.move", json!({"sheet": sheet, "to": rng.below(n), "copy": rng.below(2) == 0})));
             unique_names(rng, c);
         }
-        // No renames here: a rename racing with formulas that point at the sheet by name is a
-        // known limit (see sim-impl-grid.md), tested apart from the fuzz.
+        // A rename races with formulas that point at the sheet by name.
+        13 | 14 => drop(c.s.execute("sheet.rename", json!({"sheet": sheet, "name": format!("R{}", rng.below(1_000_000))}))),
+        15 | 16 => {
+            let target = c.doc().wb.sheets.get(rng.below(n) as usize).map(|s| s.name.clone());
+            if let Some(t) = target {
+                drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("='{t}'!{}+1", cell(rng))})));
+            }
+        }
         12 => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(9))}))),
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };

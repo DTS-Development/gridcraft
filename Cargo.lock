@@ -743,6 +743,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-collab-ot"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-print"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d27646a5f7c8b4fc85d9dd3213b8c88b58e0088d#d27646a5f7c8b4fc85d9dd3213b8c88b58e0088d"
@@ -1565,6 +1573,7 @@ dependencies = [
 name = "gridcraft-engine"
 version = "0.8.0"
 dependencies = [
+ "craft-collab-ot",
  "gridcraft-calc",
  "gridcraft-chart",
  "gridcraft-core",

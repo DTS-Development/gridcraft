@@ -2,15 +2,19 @@
 //!
 //! The server orders every change; a client applies the ordered stream. Three kinds of op:
 //!
-//! * **Registers** (cell, row, column, sheet property): what an edit changed is found afterwards
+//! * **Registers** (cells, row, column, sheet property): what an edit changed is found afterwards
 //!   by comparing the workbook with the one last synced (so every edit path counts, not only
 //!   [`crate::Session::execute`]): one op per changed key holding the *resolved* new content (a
 //!   `Style`, not a workbook-local `StyleId`; no calculated values, which every client derives
-//!   itself). The last op in server order wins. A client keeps its own unconfirmed ops on top: a
-//!   remote op on a key it has an unconfirmed op on is applied to the confirmed model only.
+//!   itself). The last op in server order wins. The ordered stream is run by
+//!   [`craft_collab_ot::client::SyncClient`] (shared with the other crafts): an op is transformed
+//!   over the entries its author had not seen and over my unconfirmed ops, and the transform
+//!   (`sync_xform.rs`) drops the register writes that lose to a later one.
 //! * **Lines** (insert/delete rows or columns): the command is replayed by every client (the
 //!   formulas of the whole workbook are rewritten by the same code), and the unconfirmed local ops
 //!   are transformed over it (and it over them): see `sync_xform.rs`.
+//! * **Sheet names in formulas** travel as room ids (`'#12'!A1`), so a rename never races with a
+//!   formula written meanwhile: the receiver turns the ids back into the names it has.
 //! * **Sheet list** (add, delete, move): by sheet id and an anchor sheet, never by index. The
 //!   order is rebuilt from the confirmed order plus the unconfirmed sheet ops, so two people
 //!   adding after the same sheet end in the same order. A sheet's own cells follow as registers.
@@ -21,8 +25,10 @@
 //! conditional formats…), defined names, and an undo that leaves other people's cells alone;
 //! snapshot undo restores whole workbooks, so a document in sync mode must not offer it.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+
+use craft_collab_ot::client::{Batch, Entry, SyncClient};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::Axis;
@@ -86,7 +92,7 @@ pub enum SheetProp {
 }
 
 impl SheetProp {
-    fn slot(&self) -> u8 {
+    pub(crate) fn slot(&self) -> u8 {
         match self {
             SheetProp::Name(_) => 0,
             SheetProp::Freeze(_) => 1,
@@ -136,12 +142,11 @@ impl SheetProp {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k")]
 pub enum Op {
-    /// `cell: None` clears the cell.
-    Cell {
+    /// Cell writes of one sheet, one entry per cell (row, column, content; `None` clears it).
+    /// Formulas name sheets by id (see [`to_wire_text`]).
+    Cells {
         s: SheetId,
-        r: u32,
-        c: u32,
-        cell: Option<WireCell>,
+        items: Vec<(u32, u32, Option<WireCell>)>,
     },
     /// `line: None` resets the row to its default.
     Row {
@@ -182,82 +187,112 @@ pub enum Op {
     },
 }
 
-/// What a register op writes: two ops with the same key are in conflict, the later one wins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Key {
-    Cell(SheetId, u32, u32),
-    Row(SheetId, u32),
-    Col(SheetId, u32),
-    Prop(SheetId, u8),
-}
-
 impl Op {
-    /// The register an op writes, `None` for structure.
-    pub fn key(&self) -> Option<Key> {
-        match self {
-            Op::Cell { s, r, c, .. } => Some(Key::Cell(*s, *r, *c)),
-            Op::Row { s, i, .. } => Some(Key::Row(*s, *i)),
-            Op::Col { s, i, .. } => Some(Key::Col(*s, *i)),
-            Op::Prop { s, p } => Some(Key::Prop(*s, p.slot())),
-            _ => None,
-        }
-    }
     fn is_list(&self) -> bool {
         matches!(self, Op::SheetAdd { .. } | Op::SheetDelete { .. } | Op::SheetMove { .. })
     }
 }
 
-/// One entry of the ordered stream. `rev` is its place in the order, `base_rev` the last entry
-/// its author had applied when it sent it (the entries between are what it did not know of).
-/// `own_seq` is set when the entry is this client's own batch coming back (its ops are then the
-/// local, already transformed ones; `ops` is ignored).
-#[derive(Clone, Debug)]
-pub struct Incoming {
-    pub rev: u64,
-    pub base_rev: u64,
-    pub own_seq: Option<u64>,
-    pub ops: Vec<Op>,
+/// The name a sheet id has inside a wire formula (a name no sheet can be given by hand: a
+/// leading `#` is allowed in a sheet name, but a formula the receiver reads back only treats it
+/// as an id when it is all digits).
+pub(crate) fn host_name(id: SheetId) -> String {
+    format!("#{id}")
 }
-
-/// A batch to send. At most one is on its way at a time: the next goes out when this one is
-/// ordered back, so the server never has to know what an author had seen of its own batches.
-#[derive(Clone, Debug)]
-pub struct Outgoing {
-    pub seq: u64,
-    pub base_rev: u64,
-    pub ops: Vec<Op>,
-}
-
-/// How many ordered entries a client keeps to transform late arrivals over (an author that is
-/// further behind than this must start again from a saved copy).
-pub const HISTORY: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct SyncState {
+    /// The ordered-stream client: unconfirmed batches and the transform material.
+    pub(crate) client: SyncClient<Op>,
     /// The server's state as of the last entry applied: what a saved copy is made from.
     confirmed: Box<DocState>,
     /// The local workbook as of the last diff: the base of the next one.
     last: Arc<Workbook>,
-    /// The batch on its way, and the ops made since (sent when the first comes back).
-    inflight: Option<Outgoing>,
-    buffer: Vec<Op>,
-    next_seq: u64,
-    /// The rev of the last entry applied.
-    applied_rev: u64,
-    /// The ordered entries as they apply to the confirmed state, newest last.
-    history: VecDeque<(u64, Vec<Op>)>,
     /// Structural ops the commands that just ran report (see [`DocState::sync_log_lines`]).
     struct_log: Vec<Op>,
     /// The next sheet id this client may hand out (its leased range).
     next_id: u64,
-    /// Names of deleted sheets: an entry still on its way may hold formulas that point at one.
-    graveyard: HashMap<SheetId, String>,
 }
 
 // ------------------------------------------------------------------ wire conversion
 
-fn wire_cell(wb: &Workbook, c: &Cell) -> WireCell {
-    let formula = c.formula.as_ref().map(|f| WireFormula { text: f.text.clone(), array: f.array });
+/// Sheet names (lower case) to room ids.
+type Ids = HashMap<String, SheetId>;
+
+fn ids_of(wb: &Workbook) -> Ids {
+    wb.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.name.to_lowercase(), s.sync_id)).collect()
+}
+
+fn map_sheet_names(e: gridcraft_formula::Expr, f: &dyn Fn(&str) -> Option<String>) -> gridcraft_formula::Expr {
+    use gridcraft_formula::{Expr, SheetSel};
+    e.map(&mut |x| match x {
+        Expr::Ref(mut r) => {
+            match &mut r.sheet {
+                SheetSel::Named(n) => {
+                    if let Some(m) = f(n) {
+                        *n = m;
+                    }
+                }
+                SheetSel::Span(a, b) => {
+                    for n in [a, b] {
+                        if let Some(m) = f(n) {
+                            *n = m;
+                        }
+                    }
+                }
+                SheetSel::Current => {}
+            }
+            Expr::Ref(r)
+        }
+        other => other,
+    })
+}
+
+/// A formula as it travels: the sheets it names become `#id`.
+pub(crate) fn to_wire_text(text: &str, ids: &Ids) -> String {
+    let Ok(e) = gridcraft_formula::parse(text) else { return text.to_string() };
+    let changed = std::cell::Cell::new(false);
+    let e = map_sheet_names(e, &|n| {
+        ids.get(&n.to_lowercase()).map(|id| {
+            changed.set(true);
+            host_name(*id)
+        })
+    });
+    if changed.get() { gridcraft_formula::print(&e) } else { text.to_string() }
+}
+
+/// The inverse: ids become the names `wb` gives those sheets now. An id no sheet has any more
+/// (deleted) turns the reference into `#REF!`, as deleting the sheet does.
+pub(crate) fn from_wire_text(text: &str, wb: &Workbook) -> String {
+    if !text.contains('#') {
+        return text.to_string();
+    }
+    let Ok(e) = gridcraft_formula::parse(text) else { return text.to_string() };
+    let names: HashMap<SheetId, &str> = wb.sheets.iter().map(|s| (s.sync_id, s.name.as_str())).collect();
+    let gone = std::cell::RefCell::new(Vec::<String>::new());
+    let changed = std::cell::Cell::new(false);
+    let mut e = map_sheet_names(e, &|n| {
+        let id: SheetId = n.strip_prefix('#')?.parse().ok()?;
+        changed.set(true);
+        match names.get(&id) {
+            Some(name) => Some((*name).to_string()),
+            None => {
+                gone.borrow_mut().push(n.to_string());
+                None
+            }
+        }
+    });
+    if !changed.get() {
+        return text.to_string();
+    }
+    for n in gone.into_inner() {
+        e = gridcraft_formula::adjust::delete_sheet(e, &n, &[]);
+    }
+    gridcraft_formula::print(&e)
+}
+
+fn wire_cell(wb: &Workbook, ids: &Ids, c: &Cell) -> WireCell {
+    let formula = c.formula.as_ref().map(|f| WireFormula { text: to_wire_text(&f.text, ids), array: f.array });
     let value = if formula.is_some() { Value::Empty } else { c.value.clone() };
     WireCell { value, formula, style: wb.styles.get(c.style).clone() }
 }
@@ -277,9 +312,10 @@ fn wire_line(wb: &Workbook, l: &LineInfo, row: bool) -> Option<WireLine> {
     (line != default).then_some(line)
 }
 
-fn cell_same(a_wb: &Workbook, a: &Cell, b_wb: &Workbook, b: &Cell) -> bool {
+fn cell_same(a_wb: &Workbook, a_ids: &Ids, a: &Cell, b_wb: &Workbook, b_ids: &Ids, b: &Cell) -> bool {
     let content = match (&a.formula, &b.formula) {
-        (Some(x), Some(y)) => x.text == y.text && x.array == y.array,
+        // A renamed sheet changes the text of the formulas that name it, not what they say.
+        (Some(x), Some(y)) => x.array == y.array && (x.text == y.text || to_wire_text(&x.text, a_ids) == to_wire_text(&y.text, b_ids)),
         (None, None) => a.value == b.value,
         _ => false,
     };
@@ -312,15 +348,21 @@ pub(crate) fn order_apply(order: &mut Vec<SheetId>, op: &Op) {
     }
 }
 
-fn diff_sheet(old: &Workbook, o: &Sheet, new: &Workbook, sh: &Sheet, ops: &mut Vec<Op>) {
+fn diff_sheet(old: &Workbook, old_ids: &Ids, o: &Sheet, new: &Workbook, new_ids: &Ids, sh: &Sheet, ops: &mut Vec<Op>) {
     let id = sh.sync_id;
     for (a, b) in SheetProp::read(o).into_iter().zip(SheetProp::read(sh)) {
         if a != b {
             ops.push(Op::Prop { s: id, p: b });
         }
     }
-    for at in o.cells.diff_with(&sh.cells, &|a, b| cell_same(old, a, new, b)) {
-        ops.push(Op::Cell { s: id, r: at.row, c: at.col, cell: sh.cells.get(at).map(|c| wire_cell(new, c)) });
+    let items: Vec<_> = o
+        .cells
+        .diff_with(&sh.cells, &|a, b| cell_same(old, old_ids, a, new, new_ids, b))
+        .into_iter()
+        .map(|at| (at.row, at.col, sh.cells.get(at).map(|c| wire_cell(new, new_ids, c))))
+        .collect();
+    if !items.is_empty() {
+        ops.push(Op::Cells { s: id, items });
     }
     for (is_row, om, nm) in [(true, &o.rows, &sh.rows), (false, &o.cols, &sh.cols)] {
         let keys: BTreeSet<u32> = om.keys().chain(nm.keys()).copied().collect();
@@ -372,17 +414,18 @@ pub fn diff(old: &Workbook, new: &Workbook) -> Vec<Op> {
             ops.push(op);
         }
     }
+    let (old_ids_map, new_ids_map) = (ids_of(old), ids_of(new));
     let olds: HashMap<SheetId, &Arc<Sheet>> = old.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.sync_id, s)).collect();
     for sh in new.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK) {
         match olds.get(&sh.sync_id) {
             Some(o) if Arc::ptr_eq(o, sh) => {}
-            Some(o) => diff_sheet(old, o, new, sh, &mut ops),
+            Some(o) => diff_sheet(old, &old_ids_map, o, new, &new_ids_map, sh, &mut ops),
             None => {
                 let mut empty = Sheet::new(sh.name.clone());
                 empty.sync_id = sh.sync_id;
                 // The name travels with the shell; a new sheet's other settings too.
                 empty.name = sh.name.clone();
-                diff_sheet(old, &empty, new, sh, &mut ops);
+                diff_sheet(old, &old_ids_map, &empty, new, &new_ids_map, sh, &mut ops);
             }
         }
     }
@@ -413,32 +456,35 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
     let index: HashMap<SheetId, usize> = wb.sheets.iter().enumerate().filter(|(_, s)| s.sync_id != 0).map(|(i, s)| (s.sync_id, i)).collect();
     for op in ops {
         match op {
-            Op::Cell { s, r, c, cell } => {
-                let (Some(&si), at) = (index.get(s), CellRef::new(*r, *c)) else { continue };
-                if !at.is_valid() {
-                    continue;
-                }
-                match cell {
-                    Some(w) => {
-                        let formula = w.formula.as_ref().map(|f| {
-                            let mut p = Formula::new(&f.text);
-                            p.array = f.array;
-                            Arc::new(p)
-                        });
-                        let style = wb.styles.intern(w.style.clone());
-                        let value = if formula.is_some() { Value::Empty } else { w.value.clone() };
-                        if let Some(sh) = wb.sheet_mut(si) {
-                            sh.set_cell(at, Cell { value, formula, style });
+            Op::Cells { s, items } => {
+                let Some(&si) = index.get(s) else { continue };
+                for (r, c, cell) in items {
+                    let at = CellRef::new(*r, *c);
+                    if !at.is_valid() {
+                        continue;
+                    }
+                    match cell {
+                        Some(w) => {
+                            let formula = w.formula.as_ref().map(|f| {
+                                let mut p = Formula::new(&from_wire_text(&f.text, wb));
+                                p.array = f.array;
+                                Arc::new(p)
+                            });
+                            let style = wb.styles.intern(w.style.clone());
+                            let value = if formula.is_some() { Value::Empty } else { w.value.clone() };
+                            if let Some(sh) = wb.sheet_mut(si) {
+                                sh.set_cell(at, Cell { value, formula, style });
+                            }
+                        }
+                        None => {
+                            if let Some(sh) = wb.sheet_mut(si) {
+                                sh.remove_cell(at);
+                            }
                         }
                     }
-                    None => {
-                        if let Some(sh) = wb.sheet_mut(si) {
-                            sh.remove_cell(at);
-                        }
-                    }
+                    t.cells.push((si, at));
+                    t.rows.push((si, at.row));
                 }
-                t.cells.push((si, at));
-                t.rows.push((si, at.row));
             }
             Op::Row { s, i, line } | Op::Col { s, i, line } => {
                 let is_row = matches!(op, Op::Row { .. });
@@ -540,9 +586,9 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
     wb.sheets.sort_by_key(|s| order.iter().position(|x| *x == s.sync_id).unwrap_or(usize::MAX));
 }
 
-/// Applies `ops` to a document: register ops except those flagged in `skip` (parallel to `ops`); `Lines` and the sheet
-/// list through the same code the commands use. One calculation for the whole slice.
-fn apply_to_doc(d: &mut DocState, ops: &[Op], skip: &[bool]) -> bool {
+/// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
+/// the same code the commands use. One calculation for the whole slice.
+fn apply_to_doc(d: &mut DocState, ops: &[Op]) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
@@ -552,12 +598,23 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], skip: &[bool]) -> bool {
             apply_registers(Arc::make_mut(&mut d.wb), run.drain(..), t);
         }
     };
-    for (n, op) in ops.iter().enumerate() {
+    for op in ops {
         match op {
-            Op::Cell { .. } | Op::Row { .. } | Op::Col { .. } | Op::Prop { .. } => {
-                if skip.get(n).copied().unwrap_or(false) {
-                    continue;
+            Op::Cells { .. } | Op::Row { .. } | Op::Col { .. } => {
+                run.push(op);
+                changed = true;
+            }
+            Op::Prop { s, p: SheetProp::Name(name) } => {
+                flush(d, &mut run, &mut t);
+                let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
+                let r = crate::cmd::commit(d, |cx| crate::cmd::sheet::rename_sheet_core(cx, si, name));
+                if let Err(e) = r {
+                    log::warn!("sync: a replayed rename failed: {e}");
                 }
+                structural = true;
+                changed = true;
+            }
+            Op::Prop { .. } => {
                 run.push(op);
                 changed = true;
             }
@@ -623,9 +680,10 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], skip: &[bool]) -> bool {
 
 impl DocState {
     /// Starts simultaneous editing: gives the sheets their room ids (one per sheet, in order) and
-    /// makes the current workbook the confirmed state as of `rev`. `id_base` is the first id this
+    /// makes the current workbook the confirmed state as of `rev`. `last_seq` is the last batch
+    /// number the server confirmed from this client (welcome). `id_base` is the first id this
     /// client may give a sheet it creates. Errors when the count doesn't match.
-    pub fn sync_enable(&mut self, ids: &[SheetId], id_base: SheetId, rev: u64) -> Result<(), String> {
+    pub fn sync_enable(&mut self, ids: &[SheetId], id_base: SheetId, rev: u64, last_seq: u64) -> Result<(), String> {
         if ids.len() != self.wb.sheets.len() || ids.contains(&0) {
             return Err(format!("sheet id count mismatch: {} ids for {} sheets", ids.len(), self.wb.sheets.len()));
         }
@@ -644,16 +702,11 @@ impl DocState {
         }
         let confirmed = Box::new(DocState { sync: None, ..self.clone() });
         self.sync = Some(Box::new(SyncState {
+            client: SyncClient::new(rev, last_seq),
             confirmed,
             last: self.wb.clone(),
-            inflight: None,
-            buffer: Vec::new(),
-            next_seq: 1,
-            applied_rev: rev,
-            history: VecDeque::new(),
             struct_log: Vec::new(),
             next_id: id_base.max(1),
-            graveyard: HashMap::new(),
         }));
         Ok(())
     }
@@ -673,22 +726,12 @@ impl DocState {
         }
     }
 
-    fn queue(st: &mut SyncState, ops: Vec<Op>) {
-        st.buffer.extend(ops);
-    }
-
     /// Finds what the local edits changed since the last call. The result is a batch to send when
     /// none is on its way (else it waits, and goes out when the one on its way is ordered back).
-    pub fn sync_take_local(&mut self) -> Vec<Outgoing> {
+    pub fn sync_take_local(&mut self) -> Vec<Batch<Op>> {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return Vec::new() };
-        if st.inflight.is_none() && !st.buffer.is_empty() {
-            let out = Outgoing { seq: st.next_seq, base_rev: st.applied_rev, ops: std::mem::take(&mut st.buffer) };
-            st.next_seq += 1;
-            st.inflight = Some(out.clone());
-            return vec![out];
-        }
-        Vec::new()
+        st.client.next_send().into_iter().collect()
     }
 
     /// [`sync_take_local`](Self::sync_take_local) without sending: the diff of what runs before
@@ -698,7 +741,7 @@ impl DocState {
         if !st.struct_log.is_empty() {
             // A structural command ran: its effect is exactly these ops, not a diff.
             let ops = std::mem::take(&mut st.struct_log);
-            Self::queue(st, ops);
+            st.client.local_edit(ops);
             st.last = self.wb.clone();
             return;
         }
@@ -716,19 +759,16 @@ impl DocState {
         if !Arc::ptr_eq(&st.last, &self.wb) {
             let ops = diff(&st.last, &self.wb);
             st.last = self.wb.clone();
-            if !ops.is_empty() {
-                Self::queue(st, ops);
-            }
+            st.client.local_edit(ops);
         }
     }
 
-    /// Applies entries of the ordered stream. Local edits are diffed first, so none is lost
-    /// under a remote op. An entry from someone else is first transformed over the entries it
-    /// did not know of (the ones after its `base_rev`), which gives it its place in the order
-    /// the same way on every client; then over my unconfirmed ops (and they over it) before it
-    /// is applied to the local workbook. The calculation runs once per run of ops. A document
-    /// that was unchanged stays unchanged. Returns the batch to send next, if any.
-    pub fn sync_apply(&mut self, incoming: &[Incoming]) -> Result<Vec<Outgoing>, String> {
+    /// Applies entries of the ordered stream (see [`SyncClient::receive`]): each goes to the
+    /// confirmed model as the server ordered it and to the local one moved behind my unconfirmed
+    /// edits. Local edits are diffed first, so none is lost under a remote op. The calculation
+    /// runs once per entry. A document that was unchanged stays unchanged. Returns the batch to
+    /// send next, if any.
+    pub fn sync_apply(&mut self, incoming: &[Entry<Op>]) -> Result<Vec<Batch<Op>>, String> {
         self.sync_collect();
         let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
         let clean = !self.is_dirty();
@@ -736,106 +776,28 @@ impl DocState {
         let mut changed = false;
         let mut list_touched = false;
         for entry in incoming {
-            if entry.rev <= st.applied_rev {
-                continue; // a replay
-            }
-            let canonical: Vec<Op> = match entry.own_seq {
-                Some(seq) => {
-                    let Some(done) = st.inflight.take_if(|o| o.seq == seq) else {
-                        result = Err(format!("batch {seq} came back out of order"));
-                        break;
-                    };
-                    done.ops
-                }
-                None => {
-                    let mut names: HashMap<SheetId, String> = st.graveyard.clone();
-                    names.extend(st.confirmed.wb.sheets.iter().map(|s| (s.sync_id, s.name.clone())));
-                    // Sheets my unconfirmed ops add or rename: formulas of mine may be on them.
-                    for op in st.inflight.iter().flat_map(|o| o.ops.iter()).chain(st.buffer.iter()) {
-                        note_name(&mut names, op);
-                    }
-                    for op in &entry.ops {
-                        note_name(&mut names, op);
-                    }
-                    // The entries its author had not seen.
-                    let first = st.history.iter().position(|(r, _)| *r > entry.base_rev);
-                    if st.history.front().is_some_and(|(r, _)| *r > entry.base_rev + 1) {
-                        result = Err(format!("rev {} is based on rev {}, older than the history kept", entry.rev, entry.base_rev));
-                        break;
-                    }
-                    let unseen: Vec<Op> = first.map(|i| st.history.iter().skip(i).flat_map(|(_, o)| o.iter().cloned()).collect()).unwrap_or_default();
-                    let (_, mine) = crate::sync_xform::transform_seq(unseen, entry.ops.clone(), &names);
-                    // Over my unconfirmed ops: it lands after them, they after it. One remote op at
-                    // a time, so each is compared with my pending ops in its own coordinates (a
-                    // row inserted earlier in the same entry moves what comes after it).
-                    let mut remote: Vec<Op> = Vec::new();
-                    let mut skip: Vec<bool> = Vec::new();
-                    let mut keys = pending_key_set(&st);
-                    let pend_struct = st
-                        .inflight
-                        .iter()
-                        .flat_map(|o| o.ops.iter())
-                        .chain(st.buffer.iter())
-                        .any(|o| matches!(o, Op::Lines { .. } | Op::SheetDelete { .. }));
-                    for op in &mine {
-                        // Sheets this very entry adds or renames have names the formulas after
-                        // them in it may point at.
-                        note_name(&mut names, op);
-                        let moves_pending = matches!(op, Op::Lines { .. } | Op::SheetDelete { .. });
-                        let transform = moves_pending || pend_struct;
-                        // With no line edit on either side the registers are the same on both
-                        // (a set lookup); otherwise the transformation settles who wins (it also
-                        // moves the register to where the other side's edits put it).
-                        let skipped = !transform && op.key().is_some_and(|k| keys.contains(&k));
-                        let mut piece = vec![op.clone()];
-                        if transform {
-                            let mut batches: Vec<&mut Vec<Op>> = Vec::new();
-                            if let Some(inf) = st.inflight.as_mut() {
-                                batches.push(&mut inf.ops);
-                            }
-                            batches.push(&mut st.buffer);
-                            for batch in batches {
-                                let (p2, b2) = crate::sync_xform::transform_seq(piece, std::mem::take(batch), &names);
-                                piece = p2;
-                                *batch = b2;
-                            }
-                        }
-                        skip.extend(std::iter::repeat_n(skipped, piece.len()));
-                        remote.extend(piece);
-                        if moves_pending {
-                            keys = pending_key_set(&st);
-                        }
-                    }
-                    if apply_to_doc(self, &remote, &skip) {
-                        changed = true;
-                    }
-                    list_touched |= remote.iter().any(Op::is_list);
-                    mine
+            let got = match st.client.receive(entry) {
+                Ok(g) => g,
+                Err(e) => {
+                    result = Err(e.to_string());
+                    break;
                 }
             };
-            for op in &canonical {
-                if let Op::SheetDelete { id } = op
-                    && let Some(sh) = st.confirmed.wb.sheets.iter().find(|s| s.sync_id == *id)
-                {
-                    st.graveyard.insert(*id, sh.name.clone());
-                }
+            if got.old {
+                continue;
             }
-            apply_to_doc(&mut st.confirmed, &canonical, &[]);
-            if entry.own_seq.is_some() {
-                list_touched |= canonical.iter().any(Op::is_list);
+            apply_to_doc(&mut st.confirmed, &got.confirmed);
+            if apply_to_doc(self, &got.local) {
+                changed = true;
             }
-            st.applied_rev = entry.rev;
-            st.history.push_back((entry.rev, canonical));
-            while st.history.len() > HISTORY {
-                st.history.pop_front();
-            }
+            list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
         }
         if list_touched {
             // Two people adding after the same sheet: the order is the confirmed one with my
             // unconfirmed sheet ops replayed on it (and after my own batch is confirmed, it
             // is the confirmed one).
             let mut order = sheet_ids(&st.confirmed.wb);
-            for op in st.inflight.iter().flat_map(|o| o.ops.iter()).chain(st.buffer.iter()).filter(|o| o.is_list()) {
+            for op in st.client.pending().iter().filter(|o| o.is_list()) {
                 order_apply(&mut order, op);
             }
             let active_id = self.wb.sheets.get(self.wb.active_sheet).map(|s| s.sync_id);
@@ -845,15 +807,17 @@ impl DocState {
                 if let Some(i) = active_id.and_then(|id| wb.sheets.iter().position(|s| s.sync_id == id)) {
                     wb.active_sheet = i;
                 }
+                // Cell dependencies are kept by sheet position.
+                self.calc.recalc_all(wb);
                 changed = true;
             }
         }
-        if result.is_ok() && st.inflight.is_none() && st.buffer.is_empty() && !incoming.is_empty() {
+        if result.is_ok() && !st.client.has_pending() && !incoming.is_empty() {
             // Nothing of mine is on its way: the workbook is what the server has. Edits that were
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &[]) {
+            if !ops.is_empty() && apply_to_doc(self, &ops) {
                 changed = true;
             }
         }
@@ -880,33 +844,13 @@ impl DocState {
 
     /// Batches not yet ordered back (the one on its way, and what waits behind it).
     pub fn sync_pending(&self) -> usize {
-        self.sync.as_ref().map_or(0, |s| usize::from(s.inflight.is_some()) + usize::from(!s.buffer.is_empty()))
+        self.sync.as_ref().map_or(0, |s| s.client.pending().len())
     }
 
     /// The rev of the last entry applied.
     pub fn sync_rev(&self) -> u64 {
-        self.sync.as_ref().map_or(0, |s| s.applied_rev)
+        self.sync.as_ref().map_or(0, |s| s.client.rev())
     }
-}
-
-/// Keeps `names` (sheet id to name) up to date with a sheet added or renamed by `op`.
-fn note_name(names: &mut HashMap<SheetId, String>, op: &Op) {
-    match op {
-        Op::SheetAdd { id, shell, .. } => {
-            if let Some(n) = shell.get("name").and_then(Json::as_str) {
-                names.insert(*id, n.to_string());
-            }
-        }
-        Op::Prop { s, p: SheetProp::Name(n) } => {
-            names.insert(*s, n.clone());
-        }
-        _ => {}
-    }
-}
-
-/// The keys of the registers my unconfirmed ops write.
-fn pending_key_set(st: &SyncState) -> std::collections::HashSet<Key> {
-    st.inflight.iter().flat_map(|o| o.ops.iter()).chain(st.buffer.iter()).filter_map(Op::key).collect()
 }
 
 impl crate::Session {

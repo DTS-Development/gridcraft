@@ -22,6 +22,8 @@ log = { workspace = true }
 gridcraft-xlsx = { workspace = true }
 gridcraft-chart = { workspace = true }
 gridcraft-pdf = { workspace = true }
+# Shared with the other crafts: the ordered-stream client and the transform contract (local path for now).
+craft-collab-ot = { path = "../../../craft-collab-ot" }
 image = { workspace = true }
 
 [dev-dependencies]

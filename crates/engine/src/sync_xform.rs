@@ -1,79 +1,47 @@
 //! Operational transformation of simultaneous-editing ops (see [`crate::sync`]).
 //!
-//! `transform_seq(remote, local, names)` takes the remote ops (ordered first) and the unconfirmed
-//! local ops (ordered after them) that were both made against the same state and returns
-//! `(remote', local')`: `remote'` applies after `local`, `local'` after `remote`, and both reach
-//! the same workbook. Only line inserts/deletes and sheet deletes change other ops; registers and
-//! the rest of the sheet list pass through. A position inside deleted lines drops the op.
+//! The transform of [`crate::sync::Op`] for [`craft_collab_ot`]: `a.transform(b, a_first)` is `a`
+//! as it applies after `b`. Only line inserts/deletes and sheet deletes change other ops;
+//! registers and the rest of the sheet list pass through, except that of two writes of one
+//! register the one ordered first is dropped. A position inside deleted lines drops the op.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
+use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
-use crate::sync::{Op, SheetId, WireCell, WireFormula};
+use crate::sync::{Op, SheetId, WireFormula, host_name};
 
-type Names = HashMap<SheetId, String>;
-
-pub(crate) fn transform_seq(a: Vec<Op>, b: Vec<Op>, names: &Names) -> (Vec<Op>, Vec<Op>) {
-    if a.is_empty() || b.is_empty() {
-        return (a, b);
+/// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
+/// travel with sheet ids in place of names ([`crate::sync`]), so no sheet list is needed here.
+impl Transform for Op {
+    fn transform(&self, other: &Op, a_first: bool) -> Vec<Op> {
+        over(self, other, !a_first)
     }
-    if a.len() == 1 && b.len() == 1 {
-        return pair(&a[0], &b[0], names);
-    }
-    if b.len() > 1 {
-        let mut rest = b;
-        let first = vec![rest.remove(0)];
-        let (a1, first2) = transform_seq(a, first, names);
-        let (a2, rest2) = transform_seq(a1, rest, names);
-        let mut out = first2;
-        out.extend(rest2);
-        return (a2, out);
-    }
-    let mut rest = a;
-    let first = vec![rest.remove(0)];
-    let (first2, b1) = transform_seq(first, b, names);
-    let (rest2, b2) = transform_seq(rest, b1, names);
-    let mut out = first2;
-    out.extend(rest2);
-    (out, b2)
-}
-
-/// `a` was ordered first (the remote one), `b` second (the local one).
-fn pair(a: &Op, b: &Op, names: &Names) -> (Vec<Op>, Vec<Op>) {
-    (over(a, b, false, names), over(b, a, true, names))
 }
 
 /// `x` after `by`. `x_later`: `x` is ordered after `by` (decides a tie of two inserts at one index).
-fn over(x: &Op, by: &Op, x_later: bool, names: &Names) -> Vec<Op> {
+fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
     // Two writes of one register: the one ordered last wins, the other is not applied at all.
-    if !x_later
-        && let (Some(a), Some(b)) = (x.key(), by.key())
-        && a == b
-    {
-        return vec![];
+    if !x_later {
+        match (x, by) {
+            (Op::Row { s, i, .. }, Op::Row { s: s2, i: i2, .. }) | (Op::Col { s, i, .. }, Op::Col { s: s2, i: i2, .. }) if s == s2 && i == i2 => {
+                return vec![];
+            }
+            (Op::Prop { s, p }, Op::Prop { s: s2, p: p2 }) if s == s2 && p.slot() == p2.slot() => return vec![],
+            (Op::Cells { s, items }, Op::Cells { s: s2, items: other }) if s == s2 => {
+                let taken: HashSet<(u32, u32)> = other.iter().map(|(r, c, _)| (*r, *c)).collect();
+                let keep: Vec<_> = items.iter().filter(|(r, c, _)| !taken.contains(&(*r, *c))).cloned().collect();
+                return if keep.is_empty() { vec![] } else { vec![Op::Cells { s: *s, items: keep }] };
+            }
+            _ => {}
+        }
     }
     match by {
-        Op::Lines { s, rows, at, count, insert } => over_lines(x, *s, *rows, *at, *count, *insert, x_later, names),
+        Op::Lines { s, rows, at, count, insert } => over_lines(x, *s, *rows, *at, *count, *insert, x_later),
         Op::SheetDelete { id } => match x {
-            Op::Cell { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } if s == id => vec![],
+            Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } if s == id => vec![],
             Op::SheetMove { id: m, .. } if m == id => vec![],
-            // A formula written meanwhile that points at the deleted sheet gets what the delete
-            // gave the formulas already there.
-            Op::Cell { s, r, c, cell: Some(w) } => {
-                let mut w = w.clone();
-                if let (Some(f), Some(gone)) = (&w.formula, names.get(id)) {
-                    let mut order: Vec<(&SheetId, &String)> = names.iter().collect();
-                    order.sort();
-                    let order: Vec<String> = order.into_iter().map(|(_, n)| n.clone()).collect();
-                    let text = match gridcraft_formula::parse(&f.text) {
-                        Ok(e) => gridcraft_formula::print(&gridcraft_formula::adjust::delete_sheet(e, gone, &order)),
-                        Err(_) => f.text.clone(),
-                    };
-                    w.formula = Some(WireFormula { text, array: f.array });
-                }
-                vec![Op::Cell { s: *s, r: *r, c: *c, cell: Some(w) }]
-            }
             _ => vec![x.clone()],
         },
         _ => vec![x.clone()],
@@ -98,43 +66,40 @@ fn map_line(i: u32, at: u32, n: u32, insert: bool) -> Option<u32> {
     if insert { Some(map_insert(i, at, n)) } else { map_delete(i, at, n) }
 }
 
-/// A formula that lives on sheet `host`, after a line edit on sheet `target`.
-fn adjust_formula(f: &WireFormula, host: &str, target: &str, edit: &Edit) -> WireFormula {
+/// A formula that lives on sheet `host` (a room id), after a line edit on sheet `target`.
+fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) -> WireFormula {
     let text = match gridcraft_formula::parse(&f.text) {
-        Ok(e) => gridcraft_formula::print(&adjust(e, host, target, edit)),
+        Ok(e) => gridcraft_formula::print(&adjust(e, &host_name(host), &host_name(target), edit)),
         Err(_) => f.text.clone(),
     };
     WireFormula { text, array: f.array }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, x_later: bool, names: &Names) -> Vec<Op> {
-    let edit = if insert {
-        Edit::Insert { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count }
-    } else {
-        Edit::Delete { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count }
-    };
+fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, x_later: bool) -> Vec<Op> {
+    let axis = if rows { Axis::Rows } else { Axis::Cols };
+    let edit = if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } };
     match x {
-        Op::Cell { s: xs, r, c, cell } => {
+        Op::Cells { s: xs, items } => {
             // A formula anywhere may point into the sheet that changed.
-            let cell: Option<WireCell> = cell.as_ref().map(|w| {
-                let mut w = w.clone();
-                if let (Some(f), Some(host), Some(target)) = (&w.formula, names.get(xs), names.get(&s)) {
-                    // Two sheets can briefly share a name (both added at once): ids decide whether
-                    // an unqualified reference is on the changed sheet.
-                    let host = if *xs != s && host == target { format!("{host}\u{1}") } else { host.clone() };
-                    w.formula = Some(adjust_formula(f, &host, target, &edit));
+            let mut out = Vec::with_capacity(items.len());
+            for (r, c, cell) in items {
+                let cell = cell.as_ref().map(|w| {
+                    let mut w = w.clone();
+                    if let Some(f) = &w.formula {
+                        w.formula = Some(adjust_formula(f, *xs, s, &edit));
+                    }
+                    w
+                });
+                if *xs != s {
+                    out.push((*r, *c, cell));
+                    continue;
                 }
-                w
-            });
-            if *xs != s {
-                return vec![Op::Cell { s: *xs, r: *r, c: *c, cell }];
+                let (r2, c2) = if rows { (map_line(*r, at, count, insert), Some(*c)) } else { (Some(*r), map_line(*c, at, count, insert)) };
+                if let (Some(r), Some(c)) = (r2, c2) {
+                    out.push((r, c, cell));
+                }
             }
-            let (r2, c2) = if rows { (map_line(*r, at, count, insert), Some(*c)) } else { (Some(*r), map_line(*c, at, count, insert)) };
-            match (r2, c2) {
-                (Some(r), Some(c)) => vec![Op::Cell { s: *xs, r, c, cell }],
-                _ => vec![],
-            }
+            if out.is_empty() { vec![] } else { vec![Op::Cells { s: *xs, items: out }] }
         }
         Op::Row { s: xs, i, line } if *xs == s && rows => {
             map_line(*i, at, count, insert).map(|i| Op::Row { s: *xs, i, line: line.clone() }).into_iter().collect()
@@ -268,8 +233,8 @@ mod tests {
         }
     }
 
-    use super::{Names, transform_seq};
     use crate::sync::{Op, WireCell};
+    use craft_collab_ot::core::transform_seq;
     use gridcraft_core::Value;
     use gridcraft_model::Style;
 
@@ -285,16 +250,18 @@ mod tests {
                     rows.drain(a..(a + n).min(rows.len()));
                 }
             }
-            Op::Cell { r, cell, .. } => {
-                let r = *r as usize;
-                if r < rows.len() {
-                    rows[r] = match cell {
-                        Some(w) => match w.value {
-                            Value::Number(x) => x as u32,
-                            _ => 0,
-                        },
-                        None => 0,
-                    };
+            Op::Cells { items, .. } => {
+                for (r, _, cell) in items {
+                    let r = *r as usize;
+                    if r < rows.len() {
+                        rows[r] = match cell {
+                            Some(w) => match w.value {
+                                Value::Number(x) => x as u32,
+                                _ => 0,
+                            },
+                            None => 0,
+                        };
+                    }
                 }
             }
             _ => {}
@@ -316,11 +283,13 @@ mod tests {
         let mut out = Vec::new();
         for k in 0..(1 + r.below(5)) {
             match r.below(3) {
-                0 if len > 0 => out.push(Op::Cell {
+                0 if len > 0 => out.push(Op::Cells {
                     s: 1,
-                    r: r.below(len as u64) as u32,
-                    c: 0,
-                    cell: Some(WireCell { value: Value::Number((tag + k as u32) as f64), formula: None, style: Style::default() }),
+                    items: vec![(
+                        r.below(len as u64) as u32,
+                        0,
+                        Some(WireCell { value: Value::Number((tag + k as u32) as f64), formula: None, style: Style::default() }),
+                    )],
                 }),
                 1 => {
                     let (at, n) = (r.below(len as u64 + 1) as u32, 1 + r.below(2) as u32);
@@ -342,12 +311,11 @@ mod tests {
     /// Two sequences made from one state converge whichever is ordered first.
     #[test]
     fn sequences_converge_after_transformation() {
-        let names = Names::new();
         let mut r = R(0x9E37_79B9_7F4A_7C15);
         for case in 0..20_000 {
             let a = random_seq(&mut r, 8, 100);
             let b = random_seq(&mut r, 8, 200);
-            let (a2, b2) = transform_seq(a.clone(), b.clone(), &names);
+            let (a2, b2) = transform_seq(&a, &b, true);
             let mut left: Vec<u32> = vec![0; 8];
             for op in a.iter().chain(&b2) {
                 apply(&mut left, op);
