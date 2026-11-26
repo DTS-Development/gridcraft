@@ -51,6 +51,20 @@ fn base() -> Workbook {
     let mut s = Session::new();
     s.new_workbook();
     s.execute("range.setValues", json!({"range": "A1", "values": [[1, 2, 3], [4, 5, 6]]})).expect("seed");
+    // One of each kind of object, so concurrent line edits have ranges to move.
+    s.execute("home.mergeCells", json!({"range": "D3:E4"})).expect("merge");
+    s.execute(
+        "home.conditionalFormat",
+        json!({"range": "B2:C4", "rule": {"type": "cellIs", "operator": "greaterThan", "value": "2", "preset": "lightRedFill"}}),
+    )
+    .expect("cf");
+    s.execute("data.validation", json!({"range": "D2:D5", "type": "whole", "operator": "between", "formula1": "1", "formula2": "9"}))
+        .expect("validation");
+    s.execute("insert.table", json!({"range": "G1:H3", "header": true})).expect("table");
+    s.execute("data.filter", json!({"range": "J1:J4"})).expect("filter");
+    s.execute("insert.chart", json!({"range": "A1:B2"})).expect("chart");
+    s.execute("review.newNote", json!({"cell": "C5", "text": "n"})).expect("note");
+    s.execute("insert.link", json!({"cell": "E2", "target": "https://example.com"})).expect("link");
     (*s.doc().expect("doc").wb).clone()
 }
 
@@ -119,6 +133,11 @@ fn normalized(wb: &Workbook) -> String {
     };
     let mut out = Vec::new();
     for sh in &wb.sheets {
+        // The stand-in sheet of a document with no sheets is local; its content is not synced.
+        if sh.sync_id == crate::sync::FALLBACK {
+            out.push("sheet fallback".to_string());
+            continue;
+        }
         out.push(format!("sheet {} {:?} freeze {:?}", sh.sync_id, sh.name, sh.freeze));
         for (at, c) in sh.cells.iter() {
             let f = c.formula.as_ref().map(|f| format!("={}{:?}", f.text, f.array));
@@ -130,6 +149,31 @@ fn normalized(wb: &Workbook) -> String {
         }
         for (i, l) in &sh.cols {
             out.push(format!("  col {i} {:?} hidden {} outline {}", l.size, l.hidden, l.outline));
+        }
+        for m in &sh.merges {
+            out.push(format!("  merge {}", m.a1()));
+        }
+        for cf in &sh.cond_formats {
+            out.push(format!("  cf {:?}", cf.ranges.iter().map(|r| r.a1()).collect::<Vec<_>>()));
+        }
+        for dv in &sh.validations {
+            out.push(format!("  validation {:?}", dv.ranges.iter().map(|r| r.a1()).collect::<Vec<_>>()));
+        }
+        for t in &sh.tables {
+            out.push(format!("  table {} {} {:?}", t.name, t.range.a1(), t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()));
+        }
+        if let Some(af) = &sh.autofilter {
+            out.push(format!("  autofilter {}", af.range.a1()));
+        }
+        for ch in &sh.charts {
+            let series: Vec<_> = ch.series.iter().map(|x| (x.name.clone(), x.categories.clone(), x.values.clone())).collect();
+            out.push(format!("  chart {} at {:?} {series:?}", ch.id, ch.anchor.cell));
+        }
+        for at in sh.comments.keys() {
+            out.push(format!("  comment {at:?}"));
+        }
+        for at in sh.hyperlinks.keys() {
+            out.push(format!("  link {at:?}"));
         }
     }
     out.join("\n")
@@ -156,7 +200,7 @@ fn assert_same(a: &str, b: &str, what: &str) {
 /// Every cell value, calculated.
 fn values(wb: &Workbook) -> Vec<(usize, CellRef, Value)> {
     let mut v = Vec::new();
-    for (i, sh) in wb.sheets.iter().enumerate() {
+    for (i, sh) in wb.sheets.iter().enumerate().filter(|(_, s)| s.sync_id != crate::sync::FALLBACK) {
         v.extend(sh.cells.iter().map(|(at, c)| (i, at, c.value.clone())));
     }
     v
@@ -289,6 +333,43 @@ fn the_last_ordered_edit_of_a_cell_wins_and_unconfirmed_local_edits_are_kept() {
     assert_eq!(v(&mut room, 0), Value::Text("from1".into()));
 }
 
+/// The objects of `base()` that concurrent line edits must move, read from client `i`.
+fn objects(room: &mut Room, i: usize) -> String {
+    let d = room.clients[i].doc();
+    let sh = d.wb.active().expect("sheet");
+    let r = |x: &gridcraft_core::RangeRef| x.a1();
+    format!(
+        "merge {:?} cf {:?} val {:?} filter {:?}",
+        sh.merges.iter().map(r).collect::<Vec<_>>(),
+        sh.cond_formats.iter().flat_map(|c| c.ranges.iter().map(r)).collect::<Vec<_>>(),
+        sh.validations.iter().flat_map(|c| c.ranges.iter().map(r)).collect::<Vec<_>>(),
+        sh.autofilter.as_ref().map(|f| r(&f.range)),
+    )
+}
+
+#[test]
+fn object_ranges_follow_concurrent_line_edits() {
+    // One client inserts rows above and a column left of the objects while the other deletes a
+    // row inside them; both orders of delivery must leave the ranges moved the same way.
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        let before = objects(&mut room, 0);
+        // A new merge of client 0 is in flight while client 1's line edits come in ahead of it.
+        room.clients[0].s.execute("home.mergeCells", json!({"range": "G6:H7"})).expect("merge");
+        room.clients[0].s.execute("home.insertRows", json!({"rows": "1:2"})).expect("insert");
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "A:A"})).expect("insert");
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let after = objects(&mut room, 0);
+        assert_ne!(before, after, "the objects did not move");
+        assert_eq!(after, objects(&mut room, 1));
+        // Cells D3:E4 were merged; two rows and a column in front, one row deleted before row 4.
+        assert!(after.contains("\"H7:I8\""), "{after}");
+    }
+}
+
 #[test]
 fn styles_travel_resolved_not_as_local_ids() {
     let mut room = Room::new(2);
@@ -349,7 +430,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(17) {
+    match rng.below(21) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -386,6 +467,14 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             }
         }
         12 => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(9))}))),
+        // Objects: ranges that concurrent line edits must move.
+        17 => drop(c.s.execute("home.mergeCells", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet}))),
+        18 => drop(c.s.execute(
+            "home.conditionalFormat",
+            json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet, "rule": {"type": "cellIs", "operator": "greaterThan", "value": "2", "preset": "lightRedFill"}}),
+        )),
+        19 => drop(c.s.execute("data.validation", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet, "type": "whole", "operator": "between", "formula1": "1", "formula2": "9"}))),
+        20 => drop(c.s.execute("insert.chart", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "sheet": sheet}))),
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }

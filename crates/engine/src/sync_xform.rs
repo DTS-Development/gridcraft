@@ -11,6 +11,7 @@ use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
 use crate::sync::{Op, SheetId, WireFormula, host_name};
+use crate::sync_obj::{self, ObjEdit};
 
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
 /// travel with sheet ids in place of names ([`crate::sync`]), so no sheet list is needed here.
@@ -29,6 +30,18 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                 return vec![];
             }
             (Op::Prop { s, p }, Op::Prop { s: s2, p: p2 }) if s == s2 && p.slot() == p2.slot() => return vec![],
+            (
+                Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: Some(mine) } },
+                Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Put { props: Some(theirs), .. } },
+            ) if s == s2 && kind == k2 && key == key2 => {
+                // Of one property the later write wins; other properties of the object both stay.
+                let keep: Vec<String> = mine.iter().filter(|p| !theirs.contains(p)).cloned().collect();
+                return if keep.is_empty() {
+                    vec![]
+                } else {
+                    vec![Op::Obj { s: *s, kind: *kind, key: *key, edit: ObjEdit::Put { item: item.clone(), props: Some(keep) } }]
+                };
+            }
             (Op::Cells { s, items }, Op::Cells { s: s2, items: other }) if s == s2 => {
                 let taken: HashSet<(u32, u32)> = other.iter().map(|(r, c, _)| (*r, *c)).collect();
                 let keep: Vec<_> = items.iter().filter(|(r, c, _)| !taken.contains(&(*r, *c))).cloned().collect();
@@ -37,10 +50,20 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             _ => {}
         }
     }
+    // A change to an object another op has removed is gone with it.
+    if let (Op::Obj { s, kind, key, edit: ObjEdit::Put { props: Some(_), .. } }, Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Del }) = (x, by)
+        && s == s2
+        && kind == k2
+        && key == key2
+    {
+        return vec![];
+    }
     match by {
         Op::Lines { s, rows, at, count, insert } => over_lines(x, *s, *rows, *at, *count, *insert, x_later),
         Op::SheetDelete { id } => match x {
-            Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } if s == id => vec![],
+            Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } if s == id => {
+                vec![]
+            }
             Op::SheetMove { id: m, .. } if m == id => vec![],
             _ => vec![x.clone()],
         },
@@ -100,6 +123,20 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                 }
             }
             if out.is_empty() { vec![] } else { vec![Op::Cells { s: *xs, items: out }] }
+        }
+        Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } => {
+            let mut item = item.clone();
+            if *xs != s {
+                // Only the formulas of a chart or sparkline can point at the sheet that changed.
+                sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
+            } else {
+                sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
+                match sync_obj::shift_item(*kind, &item, rows, at, count, insert) {
+                    Some(moved) => item = moved,
+                    None => return vec![],
+                }
+            }
+            vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } }]
         }
         Op::Row { s: xs, i, line } if *xs == s && rows => {
             map_line(*i, at, count, insert).map(|i| Op::Row { s: *xs, i, line: line.clone() }).into_iter().collect()

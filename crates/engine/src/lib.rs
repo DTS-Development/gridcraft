@@ -22,6 +22,7 @@ pub mod pivot_calc;
 pub mod sample;
 pub mod selection;
 pub mod sync;
+mod sync_obj;
 mod sync_xform;
 pub mod tables;
 

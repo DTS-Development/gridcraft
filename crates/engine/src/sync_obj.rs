@@ -1,0 +1,373 @@
+//! Simultaneous editing of a sheet's objects: merged areas, conditional formats, validations,
+//! tables, charts, images, shapes, sparklines, slicers and the filter.
+//!
+//! An object is a JSON value that lives under a key in its sheet's list of that kind. The key is
+//! a room-wide id: a client gives a new object one from its leased range, and the objects a
+//! document starts with get keys worked out from their place (every client agrees on them).
+//! The keys are kept apart from the model, in [`Keys`], parallel to each list.
+//!
+//! * `Put` with no property list adds the object (a merged area already there is not added twice).
+//! * `Put` with a property list changes those top-level properties of the object that has the
+//!   key: of two writes of one property the later wins, writes of other properties both stay.
+//! * `Del` removes the object; a change to an object that is gone is dropped.
+//!
+//! A line edit moves the ranges of every object the way the command does (`shift_sheet_features`
+//! runs on a one-object sheet), also for an op that is still on its way.
+
+use std::collections::HashMap;
+
+use gridcraft_formula::adjust::{Axis, Edit};
+use gridcraft_model::{Sheet, Workbook};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+
+use crate::sync::{SheetId, from_wire_text, host_name, to_wire_text};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjKind {
+    Merge,
+    CondFormat,
+    Validation,
+    Table,
+    Chart,
+    Image,
+    Shape,
+    Sparkline,
+    Slicer,
+    Filter,
+}
+
+pub const ALL: [ObjKind; 10] = [
+    ObjKind::Merge,
+    ObjKind::CondFormat,
+    ObjKind::Validation,
+    ObjKind::Table,
+    ObjKind::Chart,
+    ObjKind::Image,
+    ObjKind::Shape,
+    ObjKind::Sparkline,
+    ObjKind::Slicer,
+    ObjKind::Filter,
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ObjEdit {
+    /// `props: None` adds the object; `Some` changes those properties of it.
+    Put {
+        item: Json,
+        props: Option<Vec<String>>,
+    },
+    Del,
+}
+
+/// The keys of the objects of every sheet, parallel to the lists.
+pub type Keys = HashMap<(SheetId, ObjKind), Vec<u64>>;
+
+impl ObjKind {
+    fn tag(self) -> u64 {
+        ALL.iter().position(|k| *k == self).unwrap_or(0) as u64
+    }
+
+    /// Whether the list of this kind is the same on both sheets.
+    pub fn same(self, a: &Sheet, b: &Sheet) -> bool {
+        match self {
+            ObjKind::Merge => a.merges == b.merges,
+            ObjKind::CondFormat => a.cond_formats == b.cond_formats,
+            ObjKind::Validation => a.validations == b.validations,
+            ObjKind::Table => a.tables == b.tables,
+            ObjKind::Chart => a.charts == b.charts,
+            ObjKind::Image => a.images == b.images,
+            ObjKind::Shape => a.shapes == b.shapes,
+            ObjKind::Sparkline => a.sparklines == b.sparklines,
+            ObjKind::Slicer => a.slicers == b.slicers,
+            ObjKind::Filter => a.autofilter == b.autofilter,
+        }
+    }
+
+    pub fn items(self, sh: &Sheet) -> Vec<Json> {
+        fn json<T: Serialize>(l: &[T]) -> Vec<Json> {
+            l.iter().filter_map(|x| serde_json::to_value(x).ok()).collect()
+        }
+        match self {
+            ObjKind::Merge => json(&sh.merges),
+            ObjKind::CondFormat => json(&sh.cond_formats),
+            ObjKind::Validation => json(&sh.validations),
+            ObjKind::Table => json(&sh.tables),
+            ObjKind::Chart => json(&sh.charts),
+            ObjKind::Image => json(&sh.images),
+            ObjKind::Shape => json(&sh.shapes),
+            ObjKind::Sparkline => json(&sh.sparklines),
+            ObjKind::Slicer => json(&sh.slicers),
+            ObjKind::Filter => json(sh.autofilter.as_slice()),
+        }
+    }
+
+    pub fn set_items(self, sh: &mut Sheet, items: Vec<Json>) {
+        fn parse<T: serde::de::DeserializeOwned>(items: Vec<Json>) -> Vec<T> {
+            items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
+        }
+        match self {
+            ObjKind::Merge => sh.merges = parse(items),
+            ObjKind::CondFormat => sh.cond_formats = parse(items),
+            ObjKind::Validation => sh.validations = parse(items),
+            ObjKind::Table => sh.tables = parse(items),
+            ObjKind::Chart => sh.charts = parse(items),
+            ObjKind::Image => sh.images = parse(items),
+            ObjKind::Shape => sh.shapes = parse(items),
+            ObjKind::Sparkline => sh.sparklines = parse(items),
+            ObjKind::Slicer => sh.slicers = parse(items),
+            ObjKind::Filter => sh.autofilter = parse(items).into_iter().next(),
+        }
+    }
+
+    /// Makes this kind of list of `dst` a copy of `src`'s.
+    pub fn copy(self, dst: &mut Sheet, src: &Sheet) {
+        match self {
+            ObjKind::Merge => dst.merges = src.merges.clone(),
+            ObjKind::CondFormat => dst.cond_formats = src.cond_formats.clone(),
+            ObjKind::Validation => dst.validations = src.validations.clone(),
+            ObjKind::Table => dst.tables = src.tables.clone(),
+            ObjKind::Chart => dst.charts = src.charts.clone(),
+            ObjKind::Image => dst.images = src.images.clone(),
+            ObjKind::Shape => dst.shapes = src.shapes.clone(),
+            ObjKind::Sparkline => dst.sparklines = src.sparklines.clone(),
+            ObjKind::Slicer => dst.slicers = src.slicers.clone(),
+            ObjKind::Filter => dst.autofilter = src.autofilter.clone(),
+        }
+    }
+
+    /// Objects of these kinds carry an `id` of their own: a change to one is a change of the
+    /// same object, not a new one.
+    fn has_id(self) -> bool {
+        matches!(self, ObjKind::Table | ObjKind::Chart | ObjKind::Image | ObjKind::Shape | ObjKind::Slicer)
+    }
+}
+
+/// The key an object a document starts with has: the same on every client.
+pub fn initial_key(sheet: SheetId, kind: ObjKind, index: usize) -> u64 {
+    // FNV-1a; the top bit keeps these apart from the keys handed out from leased ranges.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in sheet.to_le_bytes().into_iter().chain(kind.tag().to_le_bytes()).chain((index as u64).to_le_bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | (1 << 63)
+}
+
+/// Gives the objects of `sh` their starting keys.
+pub fn assign_initial(keys: &mut Keys, sh: &Sheet) {
+    for kind in ALL {
+        let n = kind.items(sh).len();
+        if n > 0 {
+            keys.insert((sh.sync_id, kind), (0..n).map(|i| initial_key(sh.sync_id, kind, i)).collect());
+        }
+    }
+}
+
+/// The sheet names inside the formulas of an object travel as room ids like a cell's do.
+fn map_texts(kind: ObjKind, item: &mut Json, f: &dyn Fn(&str) -> String) {
+    let fix = |v: &mut Json| {
+        if let Some(t) = v.as_str().map(f) {
+            *v = Json::String(t);
+        }
+    };
+    match kind {
+        ObjKind::Chart => {
+            if let Some(series) = item.get_mut("series").and_then(Json::as_array_mut) {
+                for se in series {
+                    for field in ["values", "categories", "name", "bubble_sizes"] {
+                        if let Some(v) = se.get_mut(field) {
+                            fix(v);
+                        }
+                    }
+                }
+            }
+        }
+        ObjKind::Sparkline => {
+            if let Some(v) = item.get_mut("source") {
+                fix(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn to_wire(kind: ObjKind, item: &mut Json, ids: &HashMap<String, SheetId>) {
+    map_texts(kind, item, &|t| to_wire_text(t, ids));
+}
+
+pub fn from_wire(kind: ObjKind, item: &mut Json, wb: &Workbook) {
+    map_texts(kind, item, &|t| from_wire_text(t, wb));
+}
+
+fn axis_edit(rows: bool, at: u32, count: u32, insert: bool) -> (Axis, Edit) {
+    let axis = if rows { Axis::Rows } else { Axis::Cols };
+    (axis, if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } })
+}
+
+/// `item` after a line edit of its sheet (`None` = gone), moved the way the command moves it.
+pub fn shift_item(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, insert: bool) -> Option<Json> {
+    let mut sh = Sheet::new("");
+    kind.set_items(&mut sh, vec![item.clone()]);
+    if kind.items(&sh).is_empty() {
+        return Some(item.clone());
+    }
+    let (axis, _) = axis_edit(rows, at, count, insert);
+    crate::cmd::sheet::shift_sheet_features(&mut sh, axis, at, count, insert);
+    kind.items(&sh).into_iter().next()
+}
+
+/// Formulas of an object on sheet `host` after a line edit of sheet `target` (room ids).
+pub fn adjust_texts(kind: ObjKind, item: &mut Json, host: SheetId, target: SheetId, rows: bool, at: u32, count: u32, insert: bool) {
+    let (_, edit) = axis_edit(rows, at, count, insert);
+    map_texts(kind, item, &|t| match gridcraft_formula::parse(t) {
+        Ok(e) => gridcraft_formula::print(&gridcraft_formula::adjust::adjust(e, &host_name(host), &host_name(target), &edit)),
+        Err(_) => t.to_string(),
+    });
+}
+
+/// The keys of a sheet's `kind` objects, padded or cut to the list's length (a list changed
+/// outside the sync code would otherwise leave them short).
+pub fn keys_for(keys: &mut Keys, sheet: SheetId, kind: ObjKind, len: usize) -> &mut Vec<u64> {
+    let ks = keys.entry((sheet, kind)).or_default();
+    if ks.len() != len {
+        *ks = (0..len).map(|i| initial_key(sheet, kind, i)).collect();
+    }
+    ks
+}
+
+/// After a line edit: which of the objects (and under which keys) are left.
+pub fn survivors(items: Vec<(u64, Json)>, kind: ObjKind, rows: bool, at: u32, count: u32, insert: bool) -> Vec<(u64, Json)> {
+    items.into_iter().filter_map(|(k, it)| shift_item(kind, &it, rows, at, count, insert).map(|n| (k, n))).collect()
+}
+
+/// Applies an object op to the sheet it names.
+pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit) -> bool {
+    let Some(si) = wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
+    let Some(sh) = wb.sheets.get(si) else { return false };
+    let mut items = kind.items(sh);
+    let ks = keys_for(keys, s, kind, items.len());
+    let at = ks.iter().position(|k| *k == key);
+    match edit {
+        ObjEdit::Del => {
+            let Some(p) = at else { return false };
+            items.remove(p);
+            ks.remove(p);
+        }
+        ObjEdit::Put { item, props: None } => {
+            let mut item = item.clone();
+            from_wire(kind, &mut item, wb);
+            match at {
+                Some(p) => items[p] = item,
+                // A merged area that is there already is the same area.
+                None if kind == ObjKind::Merge && items.contains(&item) => return false,
+                None => {
+                    // The filter is one per sheet.
+                    if kind == ObjKind::Filter {
+                        items.clear();
+                        ks.clear();
+                    }
+                    items.push(item);
+                    ks.push(key);
+                }
+            }
+        }
+        ObjEdit::Put { item, props: Some(props) } => {
+            let Some(p) = at else { return false };
+            let mut item = item.clone();
+            from_wire(kind, &mut item, wb);
+            if let (Some(dst), Some(src)) = (items[p].as_object_mut(), item.as_object()) {
+                for name in props {
+                    match src.get(name) {
+                        Some(v) => {
+                            dst.insert(name.clone(), v.clone());
+                        }
+                        None => {
+                            dst.remove(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(sh) = wb.sheet_mut(si) {
+        kind.set_items(sh, items);
+    }
+    true
+}
+
+/// The ops that turn `o`'s objects into `sh`'s, and the keys of `sh`'s objects. `keys` holds
+/// `o`'s on the way in.
+pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>, keys: &mut Keys, next: &mut u64) -> Vec<crate::sync::Op> {
+    use crate::sync::Op;
+    let mut ops = Vec::new();
+    for kind in ALL {
+        if kind.same(o, sh) {
+            continue;
+        }
+        let olds = kind.items(o);
+        let news = kind.items(sh);
+        let okeys = keys_for(keys, sid, kind, olds.len()).clone();
+        let mut used = vec![false; olds.len()];
+        let mut new_keys: Vec<Option<u64>> = vec![None; news.len()];
+        // Same content: the same object.
+        for (j, n) in news.iter().enumerate() {
+            if let Some(i) = (0..olds.len()).find(|i| !used[*i] && olds[*i] == *n) {
+                used[i] = true;
+                new_keys[j] = Some(okeys[i]);
+            }
+        }
+        // Same id, other content: the object was changed.
+        for (j, n) in news.iter().enumerate() {
+            if new_keys[j].is_some() {
+                continue;
+            }
+            let found = if kind.has_id() {
+                (0..olds.len()).find(|i| !used[*i] && olds[*i].get("id").is_some() && olds[*i].get("id") == n.get("id"))
+            } else if kind == ObjKind::Filter {
+                (0..olds.len()).find(|i| !used[*i])
+            } else {
+                None
+            };
+            if let Some(i) = found {
+                used[i] = true;
+                new_keys[j] = Some(okeys[i]);
+                let changed: Vec<String> = match (olds[i].as_object(), n.as_object()) {
+                    (Some(a), Some(b)) => a
+                        .keys()
+                        .chain(b.keys())
+                        .filter(|k| a.get(*k) != b.get(*k))
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    _ => vec![],
+                };
+                let mut item = n.clone();
+                to_wire(kind, &mut item, ids);
+                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed) } });
+            }
+        }
+        for (i, u) in used.iter().enumerate() {
+            if !u {
+                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Del });
+            }
+        }
+        let mut final_keys = Vec::with_capacity(news.len());
+        for (j, n) in news.iter().enumerate() {
+            let key = match new_keys[j] {
+                Some(k) => k,
+                None => {
+                    let k = *next;
+                    *next += 1;
+                    let mut item = n.clone();
+                    to_wire(kind, &mut item, ids);
+                    ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None } });
+                    k
+                }
+            };
+            final_keys.push(key);
+        }
+        keys.insert((sid, kind), final_keys);
+    }
+    ops
+}

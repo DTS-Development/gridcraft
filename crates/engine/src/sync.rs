@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::DocState;
+use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
 
 /// A sheet's identity in the room.
 pub type SheetId = u64;
@@ -185,6 +186,13 @@ pub enum Op {
         id: SheetId,
         after: Option<SheetId>,
     },
+    /// An object of the sheet (see [`crate::sync_obj`]).
+    Obj {
+        s: SheetId,
+        kind: ObjKind,
+        key: u64,
+        edit: ObjEdit,
+    },
 }
 
 impl Op {
@@ -210,14 +218,17 @@ pub struct SyncState {
     last: Arc<Workbook>,
     /// Structural ops the commands that just ran report (see [`DocState::sync_log_lines`]).
     struct_log: Vec<Op>,
-    /// The next sheet id this client may hand out (its leased range).
+    /// The next id this client may hand out (its leased range), for sheets and objects.
     next_id: u64,
+    /// Keys of the objects of the local workbook and of the confirmed one.
+    keys: Keys,
+    ckeys: Keys,
 }
 
 // ------------------------------------------------------------------ wire conversion
 
 /// Sheet names (lower case) to room ids.
-type Ids = HashMap<String, SheetId>;
+pub(crate) type Ids = HashMap<String, SheetId>;
 
 fn ids_of(wb: &Workbook) -> Ids {
     wb.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.name.to_lowercase(), s.sync_id)).collect()
@@ -384,12 +395,26 @@ fn shell_of(sh: &Sheet) -> Json {
     copy.cells = s.cells;
     copy.rows.clear();
     copy.cols.clear();
+    // The objects follow as ops of their own.
+    for kind in sync_obj::ALL {
+        kind.set_items(&mut copy, Vec::new());
+    }
     serde_json::to_value(&copy).unwrap_or(Json::Null)
 }
 
 /// What changed between `old` and `new`, as ops: sheets added, deleted and moved first, then the
 /// registers of every sheet. Sheets are matched by their sync id (unnumbered sheets are skipped).
 pub fn diff(old: &Workbook, new: &Workbook) -> Vec<Op> {
+    diff_impl(old, new, None)
+}
+
+/// [`diff`], with the sheets' objects too: they are keyed in `keys`, which holds the keys of
+/// `old`'s on the way in and those of `new`'s on the way out.
+fn diff_objects(old: &Workbook, new: &Workbook, keys: &mut Keys, next: &mut u64) -> Vec<Op> {
+    diff_impl(old, new, Some((keys, next)))
+}
+
+fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mut u64)>) -> Vec<Op> {
     let mut ops = Vec::new();
     let (old_ids, new_ids) = (sheet_ids(old), sheet_ids(new));
     for id in old_ids.iter().filter(|i| !new_ids.contains(i)) {
@@ -419,13 +444,21 @@ pub fn diff(old: &Workbook, new: &Workbook) -> Vec<Op> {
     for sh in new.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK) {
         match olds.get(&sh.sync_id) {
             Some(o) if Arc::ptr_eq(o, sh) => {}
-            Some(o) => diff_sheet(old, &old_ids_map, o, new, &new_ids_map, sh, &mut ops),
+            Some(o) => {
+                diff_sheet(old, &old_ids_map, o, new, &new_ids_map, sh, &mut ops);
+                if let Some((keys, next)) = objects.as_mut() {
+                    ops.extend(sync_obj::diff(sh.sync_id, o, sh, &new_ids_map, keys, next));
+                }
+            }
             None => {
                 let mut empty = Sheet::new(sh.name.clone());
                 empty.sync_id = sh.sync_id;
                 // The name travels with the shell; a new sheet's other settings too.
                 empty.name = sh.name.clone();
                 diff_sheet(old, &old_ids_map, &empty, new, &new_ids_map, sh, &mut ops);
+                if let Some((keys, next)) = objects.as_mut() {
+                    ops.extend(sync_obj::diff(sh.sync_id, &empty, sh, &new_ids_map, keys, next));
+                }
             }
         }
     }
@@ -588,7 +621,7 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
-fn apply_to_doc(d: &mut DocState, ops: &[Op]) -> bool {
+fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
@@ -625,6 +658,16 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op]) -> bool {
                 if *count == 0 || *at >= limit || at.checked_add(*count).is_none_or(|e| e > limit) {
                     continue;
                 }
+                // Which objects the edit leaves, under which keys.
+                let left: Vec<(ObjKind, Vec<u64>)> = sync_obj::ALL
+                    .iter()
+                    .map(|kind| {
+                        let items = d.wb.sheets.get(si).map(|sh| kind.items(sh)).unwrap_or_default();
+                        let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
+                        let kept = sync_obj::survivors(ks.into_iter().zip(items).collect(), *kind, *rows, *at, *count, *insert);
+                        (*kind, kept.into_iter().map(|(k, _)| k).collect())
+                    })
+                    .collect();
                 let r = crate::cmd::commit(d, |cx| {
                     if *insert {
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
@@ -637,8 +680,20 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op]) -> bool {
                 if let Err(e) = r {
                     log::warn!("sync: a replayed line edit failed: {e}");
                 }
+                for (kind, ks) in left {
+                    if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == ks.len()) {
+                        keys.insert((*s, kind), ks);
+                    }
+                }
                 structural = true;
                 changed = true;
+            }
+            Op::Obj { s, kind, key, edit } => {
+                flush(d, &mut run, &mut t);
+                if sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit) {
+                    structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter);
+                    changed = true;
+                }
             }
             Op::SheetAdd { .. } | Op::SheetDelete { .. } | Op::SheetMove { .. } => {
                 flush(d, &mut run, &mut t);
@@ -701,12 +756,18 @@ impl DocState {
             self.saved = self.wb.clone();
         }
         let confirmed = Box::new(DocState { sync: None, ..self.clone() });
+        let mut keys = Keys::new();
+        for sh in &self.wb.sheets {
+            sync_obj::assign_initial(&mut keys, sh);
+        }
         self.sync = Some(Box::new(SyncState {
             client: SyncClient::new(rev, last_seq),
             confirmed,
             last: self.wb.clone(),
             struct_log: Vec::new(),
             next_id: id_base.max(1),
+            ckeys: keys.clone(),
+            keys,
         }));
         Ok(())
     }
@@ -741,6 +802,25 @@ impl DocState {
         if !st.struct_log.is_empty() {
             // A structural command ran: its effect is exactly these ops, not a diff.
             let ops = std::mem::take(&mut st.struct_log);
+            // The objects the command left, from those of the last diff.
+            let mut state: HashMap<(SheetId, ObjKind), Vec<(u64, Json)>> = HashMap::new();
+            for op in &ops {
+                let Op::Lines { s, rows, at, count, insert } = op else { continue };
+                for kind in sync_obj::ALL {
+                    let cur = state.entry((*s, kind)).or_insert_with(|| {
+                        let items = st.last.sheets.iter().find(|x| x.sync_id == *s).map(|sh| kind.items(sh)).unwrap_or_default();
+                        let ks = sync_obj::keys_for(&mut st.keys, *s, kind, items.len()).clone();
+                        ks.into_iter().zip(items).collect()
+                    });
+                    *cur = sync_obj::survivors(std::mem::take(cur), kind, *rows, *at, *count, *insert);
+                }
+            }
+            for ((s, kind), v) in state {
+                let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
+                if now == v.len() {
+                    st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
+                }
+            }
             st.client.local_edit(ops);
             st.last = self.wb.clone();
             return;
@@ -757,7 +837,7 @@ impl DocState {
             drop_fallback(Arc::make_mut(&mut self.wb));
         }
         if !Arc::ptr_eq(&st.last, &self.wb) {
-            let ops = diff(&st.last, &self.wb);
+            let ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id);
             st.last = self.wb.clone();
             st.client.local_edit(ops);
         }
@@ -786,8 +866,8 @@ impl DocState {
             if got.old {
                 continue;
             }
-            apply_to_doc(&mut st.confirmed, &got.confirmed);
-            if apply_to_doc(self, &got.local) {
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys);
+            if apply_to_doc(self, &got.local, &mut st.keys) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
@@ -817,8 +897,25 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops) {
+            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys) {
                 changed = true;
+            }
+            // The objects too: each list is the server's.
+            for csh in st.confirmed.wb.sheets.iter() {
+                let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == csh.sync_id) else { continue };
+                for kind in sync_obj::ALL {
+                    if let Some(k) = st.ckeys.get(&(csh.sync_id, kind)) {
+                        st.keys.insert((csh.sync_id, kind), k.clone());
+                    } else {
+                        st.keys.remove(&(csh.sync_id, kind));
+                    }
+                    if !kind.same(&self.wb.sheets[si], csh) {
+                        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                            kind.copy(sh, csh);
+                        }
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
@@ -842,7 +939,7 @@ impl DocState {
         Some(wb)
     }
 
-    /// Batches not yet ordered back (the one on its way, and what waits behind it).
+    /// Ops not yet ordered back (the batch on its way, and what waits behind it).
     pub fn sync_pending(&self) -> usize {
         self.sync.as_ref().map_or(0, |s| s.client.pending().len())
     }
