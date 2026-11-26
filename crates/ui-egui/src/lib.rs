@@ -1440,7 +1440,8 @@ impl SheetApp {
             // `keepView` replaces the open workbooks: never over unsaved changes. The open is
             // refused and the workbooks stay as they were (the options and the others' places too).
             if opened.as_ref().is_some_and(|o| o.keep_view) && self.session.documents().iter().any(|d| d.is_dirty()) {
-                self.message = Some(("GridCraft".into(), KEEP_VIEW_UNSAVED.into()));
+                // The host hears it as `failed`; here one line in the status toast, no dialog.
+                self.toast = Some(("Not opened: unsaved changes. Save or close first.".into(), now_ms()));
                 self.open_refused.push(format!("unsaved-changes: {KEEP_VIEW_UNSAVED}"));
                 self.after_engine();
                 continue;

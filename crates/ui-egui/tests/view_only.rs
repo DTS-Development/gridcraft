@@ -527,7 +527,8 @@ fn keep_view_open_is_refused_over_unsaved_changes() {
     assert_eq!(app.session.documents().len(), 1, "nothing was opened or closed");
     assert!(app.session.active().unwrap().is_dirty(), "the edit is still there");
     assert!(app.open_queue.is_empty());
-    assert!(app.message.as_ref().is_some_and(|m| m.1.contains("unsaved")));
+    assert!(app.message.is_none(), "no dialog");
+    assert!(app.toast.as_ref().is_some_and(|m| m.0.contains("unsaved changes")));
     assert_eq!(app.open_refused.len(), 1);
     assert!(app.open_refused[0].starts_with("unsaved-changes: "), "{:?}", app.open_refused);
 }
