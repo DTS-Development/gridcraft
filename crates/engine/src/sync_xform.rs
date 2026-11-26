@@ -42,6 +42,11 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                     vec![Op::Obj { s: *s, kind: *kind, key: *key, edit: ObjEdit::Put { item: item.clone(), props: Some(keep) } }]
                 };
             }
+            // A note or link put on one cell twice: the later one stays.
+            (
+                Op::Obj { s, kind, edit: ObjEdit::Put { item, props: None }, .. },
+                Op::Obj { s: s2, kind: k2, edit: ObjEdit::Put { item: other, props: None }, .. },
+            ) if s == s2 && kind == k2 && kind.at_keyed() && item.get("at") == other.get("at") => return vec![],
             (Op::Cells { s, items }, Op::Cells { s: s2, items: other }) if s == s2 => {
                 let taken: HashSet<(u32, u32)> = other.iter().map(|(r, c, _)| (*r, *c)).collect();
                 let keep: Vec<_> = items.iter().filter(|(r, c, _)| !taken.contains(&(*r, *c))).cloned().collect();

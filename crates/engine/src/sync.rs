@@ -223,6 +223,8 @@ pub struct SyncState {
     /// Keys of the objects of the local workbook and of the confirmed one.
     keys: Keys,
     ckeys: Keys,
+    /// What the idle resync had to change (it should find nothing: tests check it).
+    healed: Vec<String>,
 }
 
 // ------------------------------------------------------------------ wire conversion
@@ -410,11 +412,11 @@ pub fn diff(old: &Workbook, new: &Workbook) -> Vec<Op> {
 
 /// [`diff`], with the sheets' objects too: they are keyed in `keys`, which holds the keys of
 /// `old`'s on the way in and those of `new`'s on the way out.
-fn diff_objects(old: &Workbook, new: &Workbook, keys: &mut Keys, next: &mut u64) -> Vec<Op> {
-    diff_impl(old, new, Some((keys, next)))
+fn diff_objects(old: &Workbook, new: &Workbook, keys: &mut Keys, next: &mut u64, renum: &mut Vec<sync_obj::Renum>) -> Vec<Op> {
+    diff_impl(old, new, Some((keys, next, renum)))
 }
 
-fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mut u64)>) -> Vec<Op> {
+fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mut u64, &mut Vec<sync_obj::Renum>)>) -> Vec<Op> {
     let mut ops = Vec::new();
     let (old_ids, new_ids) = (sheet_ids(old), sheet_ids(new));
     for id in old_ids.iter().filter(|i| !new_ids.contains(i)) {
@@ -446,8 +448,8 @@ fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mu
             Some(o) if Arc::ptr_eq(o, sh) => {}
             Some(o) => {
                 diff_sheet(old, &old_ids_map, o, new, &new_ids_map, sh, &mut ops);
-                if let Some((keys, next)) = objects.as_mut() {
-                    ops.extend(sync_obj::diff(sh.sync_id, o, sh, &new_ids_map, keys, next));
+                if let Some((keys, next, renum)) = objects.as_mut() {
+                    ops.extend(sync_obj::diff(sh.sync_id, o, sh, &old_ids_map, &new_ids_map, keys, next, renum));
                 }
             }
             None => {
@@ -456,8 +458,8 @@ fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mu
                 // The name travels with the shell; a new sheet's other settings too.
                 empty.name = sh.name.clone();
                 diff_sheet(old, &old_ids_map, &empty, new, &new_ids_map, sh, &mut ops);
-                if let Some((keys, next)) = objects.as_mut() {
-                    ops.extend(sync_obj::diff(sh.sync_id, &empty, sh, &new_ids_map, keys, next));
+                if let Some((keys, next, renum)) = objects.as_mut() {
+                    ops.extend(sync_obj::diff(sh.sync_id, &empty, sh, &old_ids_map, &new_ids_map, keys, next, renum));
                 }
             }
         }
@@ -575,6 +577,7 @@ fn apply_list_op(wb: &mut Workbook, op: &Op) {
                 let name = wb.sheets[at].name.clone();
                 let order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
                 wb.sheets.remove(at);
+                sync_obj::sheet_deleted(wb, &name, &order);
                 for sh in wb.sheets.iter_mut() {
                     let keys: Vec<(CellRef, Arc<gridcraft_model::Formula>)> =
                         sh.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect();
@@ -621,7 +624,7 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
-fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys) -> bool {
+fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collections::HashSet<u64>) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
@@ -690,7 +693,7 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys) -> bool {
             }
             Op::Obj { s, kind, key, edit } => {
                 flush(d, &mut run, &mut t);
-                if sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit) {
+                if sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit, own) {
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter);
                     changed = true;
                 }
@@ -768,6 +771,7 @@ impl DocState {
             next_id: id_base.max(1),
             ckeys: keys.clone(),
             keys,
+            healed: Vec::new(),
         }));
         Ok(())
     }
@@ -837,7 +841,21 @@ impl DocState {
             drop_fallback(Arc::make_mut(&mut self.wb));
         }
         if !Arc::ptr_eq(&st.last, &self.wb) {
-            let ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id);
+            let mut renum = Vec::new();
+            let ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
+            if !renum.is_empty() {
+                sync_obj::renumber(Arc::make_mut(&mut self.wb), &renum);
+            }
+            // My own deletion of a sheet leaves what names it dangling the same way the others'
+            // replay of it does.
+            for op in &ops {
+                if let Op::SheetDelete { id } = op
+                    && let Some(gone) = st.last.sheets.iter().find(|x| x.sync_id == *id)
+                {
+                    let order: Vec<String> = st.last.sheets.iter().map(|x| x.name.clone()).collect();
+                    sync_obj::sheet_deleted(Arc::make_mut(&mut self.wb), &gone.name, &order);
+                }
+            }
             st.last = self.wb.clone();
             st.client.local_edit(ops);
         }
@@ -867,8 +885,15 @@ impl DocState {
             if got.old {
                 continue;
             }
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys);
-            if apply_to_doc(self, &got.local, &mut st.keys) {
+            let none = std::collections::HashSet::new();
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, &none);
+            let own: std::collections::HashSet<u64> = st
+                .client
+                .pending()
+                .iter()
+                .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
+                .collect();
+            if apply_to_doc(self, &got.local, &mut st.keys, &own) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
@@ -900,8 +925,9 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys) {
+            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, &std::collections::HashSet::new()) {
                 changed = true;
+                st.healed.push(format!("ops {ops:?}"));
             }
             // The objects too: each list is the server's.
             for csh in st.confirmed.wb.sheets.iter() {
@@ -913,6 +939,50 @@ impl DocState {
                         st.keys.remove(&(csh.sync_id, kind));
                     }
                     if !kind.same(&self.wb.sheets[si], csh) {
+                        {
+                            let (l, r) = (kind.items(&self.wb.sheets[si]), kind.items(csh));
+                            let why: Vec<String> = (0..l.len().max(r.len()))
+                                .filter(|i| l.get(*i) != r.get(*i))
+                                .map(|i| match (l.get(i), r.get(i)) {
+                                    (Some(a), Some(b)) => {
+                                        fn leaves(path: String, a: &Json, b: &Json, out: &mut Vec<String>) {
+                                            match (a, b) {
+                                                (Json::Object(x), Json::Object(y)) => {
+                                                    for k in x.keys().chain(y.keys()).collect::<std::collections::BTreeSet<_>>() {
+                                                        leaves(
+                                                            format!("{path}.{k}"),
+                                                            x.get(k).unwrap_or(&Json::Null),
+                                                            y.get(k).unwrap_or(&Json::Null),
+                                                            out,
+                                                        );
+                                                    }
+                                                }
+                                                (Json::Array(x), Json::Array(y)) if x.len() == y.len() => {
+                                                    for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                                                        leaves(format!("{path}[{i}]"), p, q, out);
+                                                    }
+                                                }
+                                                _ if a != b => out.push(format!("{path}: {a} vs {b}")),
+                                                _ => {}
+                                            }
+                                        }
+                                        let mut fields = Vec::new();
+                                        leaves(String::new(), a, b, &mut fields);
+                                        format!("#{i} {}", fields.join("; "))
+                                    }
+                                    (Some(a), None) => format!("#{i} only local {a}"),
+                                    (None, Some(b)) => format!("#{i} only server {b}"),
+                                    _ => String::new(),
+                                })
+                                .collect();
+                            st.healed.push(format!(
+                                "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
+                                csh.sync_id,
+                                self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                why.join(" | ")
+                            ));
+                        }
                         if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
                             kind.copy(sh, csh);
                         }
@@ -923,7 +993,12 @@ impl DocState {
             // Which sheet a name pointed at changed along the way, so a value worked out
             // in between can be stale although the formula is the server's: all are worked out again.
             if structural {
+                let before: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
                 self.calc.recalc_all(Arc::make_mut(&mut self.wb));
+                let after: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
+                if before != after {
+                    st.healed.push("values".into());
+                }
                 changed = true;
             }
         }
@@ -949,6 +1024,11 @@ impl DocState {
     }
 
     /// Ops not yet ordered back (the batch on its way, and what waits behind it).
+    /// What the idle resync changed so far (empty when the ops alone made the documents equal).
+    pub fn sync_healed(&self) -> Vec<String> {
+        self.sync.as_ref().map(|s| s.healed.clone()).unwrap_or_default()
+    }
+
     pub fn sync_pending(&self) -> usize {
         self.sync.as_ref().map_or(0, |s| s.client.pending().len())
     }

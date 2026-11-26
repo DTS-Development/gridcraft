@@ -251,6 +251,14 @@ fn assert_converged(room: &mut Room, seed: u64) {
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
         assert_eq!(d.sync_pending(), 0, "seed {seed}: client {i} still has unconfirmed batches");
+        // The resync at an idle moment is a safety net: the ops alone must have made them equal.
+        if std::env::var_os("SYNC_HEAL_REPORT").is_some() {
+            for h in d.sync_healed() {
+                eprintln!("HEAL seed {seed} client {i}: {}", h.chars().take(1500).collect::<String>());
+            }
+        } else if std::env::var_os("SYNC_STRICT").is_some() {
+            assert!(d.sync_healed().is_empty(), "seed {seed}: client {i} was healed by the resync: {:?}", d.sync_healed());
+        }
         let confirmed = d.sync_confirmed().expect("confirmed");
         assert_same(&normalized(&confirmed), &first, &format!("seed {seed}: client {i} confirmed differs"));
         assert_same(&normalized(&d.wb), &first, &format!("seed {seed}: client {i} local differs from confirmed"));

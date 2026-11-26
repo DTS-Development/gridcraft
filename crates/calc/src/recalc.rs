@@ -371,11 +371,14 @@ pub struct Calc {
     /// Cells whose formulas have errors from cycles.
     pub circular: Vec<Key>,
     pub last_recalc_cells: usize,
+    /// Formulas whose last result was `#CIRC!`: a later edit re-evaluates them, as a loop can be
+    /// broken by a change that none of them depends on (a deleted or moved line).
+    circ_cells: HashSet<Key>,
 }
 
 impl Default for Calc {
     fn default() -> Self {
-        Calc { graph: Graph::default(), rng: 0x9E37_79B9_7F4A_7C15, fixed_now: None, circular: vec![], last_recalc_cells: 0 }
+        Calc { graph: Graph::default(), rng: 0x9E37_79B9_7F4A_7C15, fixed_now: None, circular: vec![], last_recalc_cells: 0, circ_cells: HashSet::default() }
     }
 }
 
@@ -864,6 +867,7 @@ impl Calc {
             return;
         }
         let mut seeds: Vec<Key> = changed.to_vec();
+        seeds.extend(self.circ_cells.iter().copied().filter(|k| self.graph.nodes.contains_key(k)));
         let mut emptied: Vec<Key> = Vec::new();
         // Typing into (or clearing) a cell a dynamic array spills over (or would spill over)
         // re-evaluates the anchor, which may now be blocked or unblocked.
@@ -991,6 +995,11 @@ impl Calc {
             let mut freed: Vec<(usize, RangeRef)> = Vec::new();
             for (k, v) in results {
                 let Some(sheet) = wb.sheet_mut(k.0) else { continue };
+                if matches!(v, Value::Error(CellError::Circ)) {
+                    self.circ_cells.insert(k);
+                } else {
+                    self.circ_cells.remove(&k);
+                }
                 if let Some(cell) = sheet.cells.get_mut(k.1)
                     && cell.value != v
                 {

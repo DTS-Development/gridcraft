@@ -149,7 +149,7 @@ impl ObjKind {
     }
 
     /// Objects of these kinds are one per cell: a second one at the cell is the same object.
-    fn at_keyed(self) -> bool {
+    pub fn at_keyed(self) -> bool {
         matches!(self, ObjKind::Comment | ObjKind::Link)
     }
 
@@ -233,8 +233,76 @@ fn axis_edit(rows: bool, at: u32, count: u32, insert: bool) -> (Axis, Edit) {
     (axis, if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } })
 }
 
+fn floats(kind: ObjKind) -> bool {
+    matches!(kind, ObjKind::Chart | ObjKind::Image | ObjKind::Shape)
+}
+
+/// A floating object travels with its far corner as a cell and offset, measured on the sender's
+/// sheet, so that the line edits in flight move two cells and the receiver works the size out
+/// from its own grid (as replaying the edit does).
+pub fn add_far(sh: &Sheet, kind: ObjKind, item: &mut Json) {
+    if !floats(kind) {
+        return;
+    }
+    let Some(a) = item.get("anchor").and_then(|a| serde_json::from_value::<gridcraft_model::Anchor>(a.clone()).ok()) else { return };
+    if a.mode == gridcraft_model::AnchorMode::MoveAndSize {
+        let (c, r, dx, dy) = crate::cmd::sheet::anchor_corner(sh, &a);
+        item["far"] = serde_json::json!({"col": c, "row": r, "dx": dx, "dy": dy});
+    }
+}
+
+/// The reverse: size from the far corner on `sh`'s grid.
+pub fn fit_far(sh: &Sheet, kind: ObjKind, item: &mut Json) {
+    if !floats(kind) {
+        return;
+    }
+    let far = item.as_object_mut().and_then(|o| o.remove("far"));
+    let (Some(far), Some(a)) = (far, item.get("anchor").and_then(|a| serde_json::from_value::<gridcraft_model::Anchor>(a.clone()).ok())) else {
+        return;
+    };
+    let g = |k: &str| far.get(k).and_then(Json::as_f64).unwrap_or(0.0);
+    let x1 = sh.col_left(a.cell.col) + a.dx as f64;
+    let y1 = sh.row_top(a.cell.row) + a.dy as f64;
+    let xn = sh.col_left(g("col") as u32) + g("dx");
+    let yn = sh.row_top(g("row") as u32) + g("dy");
+    item["anchor"]["width"] = Json::from((xn - x1).max(0.0) as f32);
+    item["anchor"]["height"] = Json::from((yn - y1).max(0.0) as f32);
+}
+
+/// A floating object's anchor cell (and far corner) after a line edit; absolute ones stay.
+fn shift_float(item: &Json, rows: bool, at: u32, count: u32, insert: bool) -> Json {
+    let mut item = item.clone();
+    let map_line = |v: u32| -> Option<u32> {
+        if insert {
+            if v >= at { v.checked_add(count) } else { Some(v) }
+        } else if v < at {
+            Some(v)
+        } else if v >= at + count {
+            Some(v - count)
+        } else {
+            None
+        }
+    };
+    let mode = item["anchor"].get("mode").cloned().unwrap_or(Json::Null);
+    if mode == "Absolute" {
+        return item;
+    }
+    let key = if rows { "row" } else { "col" };
+    let main = item["anchor"]["cell"][key].as_u64().unwrap_or(0) as u32;
+    let nmain = map_line(main).unwrap_or(at);
+    item["anchor"]["cell"][key] = Json::from(nmain);
+    if let Some(far) = item.get_mut("far") {
+        let f = far[key].as_u64().unwrap_or(0) as u32;
+        far[key] = Json::from(map_line(f).unwrap_or(nmain));
+    }
+    item
+}
+
 /// `item` after a line edit of its sheet (`None` = gone), moved the way the command moves it.
 pub fn shift_item(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, insert: bool) -> Option<Json> {
+    if floats(kind) && item.get("anchor").is_some() {
+        return Some(shift_float(item, rows, at, count, insert));
+    }
     let mut sh = Sheet::new("");
     kind.set_items(&mut sh, vec![item.clone()]);
     if kind.items(&sh).is_empty() {
@@ -270,7 +338,9 @@ pub fn survivors(items: Vec<(u64, Json)>, kind: ObjKind, rows: bool, at: u32, co
 }
 
 /// Applies an object op to the sheet it names.
-pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit) -> bool {
+/// `own` are the keys of objects this client has added and the server has not ordered yet: an
+/// object another person added goes before them, where the server puts it.
+pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit, own: &std::collections::HashSet<u64>) -> bool {
     let Some(si) = wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
     let Some(sh) = wb.sheets.get(si) else { return false };
     let mut items = kind.items(sh);
@@ -285,6 +355,7 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
         ObjEdit::Put { item, props: None } => {
             let mut item = item.clone();
             from_wire(kind, &mut item, wb);
+            fit_far(sh, kind, &mut item);
             let same_cell = if kind.at_keyed() { items.iter().position(|x| x.get("at") == item.get("at")) } else { None };
             match at.or(same_cell) {
                 Some(p) => {
@@ -299,8 +370,9 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
                         items.clear();
                         ks.clear();
                     }
-                    items.push(item);
-                    ks.push(key);
+                    let at = ks.iter().position(|k| own.contains(k)).unwrap_or(items.len());
+                    items.insert(at, item);
+                    ks.insert(at, key);
                 }
             }
         }
@@ -320,6 +392,7 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
                     }
                 }
             }
+            fit_far(sh, kind, &mut items[p]);
         }
     }
     if let Some(sh) = wb.sheet_mut(si) {
@@ -330,15 +403,39 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
 
 /// The ops that turn `o`'s objects into `sh`'s, and the keys of `sh`'s objects. `keys` holds
 /// `o`'s on the way in.
-pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>, keys: &mut Keys, next: &mut u64) -> Vec<crate::sync::Op> {
+/// An object's own `id` rewritten to the one its key gives: (sheet, kind, old id, new id).
+pub type Renum = (SheetId, ObjKind, u64, u64);
+
+/// The `id` a new object gets: the same on every client (the key is the room's), clear of the
+/// small numbers a document's own commands hand out.
+fn id_of_key(key: u64) -> u64 {
+    0x8000_0000 | (key & 0x7fff_ffff)
+}
+
+pub fn diff(
+    sid: SheetId,
+    o: &Sheet,
+    sh: &Sheet,
+    old_ids: &HashMap<String, SheetId>,
+    ids: &HashMap<String, SheetId>,
+    keys: &mut Keys,
+    next: &mut u64,
+    renum: &mut Vec<Renum>,
+) -> Vec<crate::sync::Op> {
     use crate::sync::Op;
     let mut ops = Vec::new();
     for kind in ALL {
         if kind.same(o, sh) {
             continue;
         }
-        let olds = kind.items(o);
-        let news = kind.items(sh);
+        // Compared as they travel: a renamed sheet is not a change of the formulas that name it.
+        let mut olds = kind.items(o);
+        olds.iter_mut().for_each(|i| to_wire(kind, i, old_ids));
+        let mut news = kind.items(sh);
+        news.iter_mut().for_each(|i| to_wire(kind, i, ids));
+        if olds == news {
+            continue;
+        }
         let okeys = keys_for(keys, sid, kind, olds.len()).clone();
         let mut used = vec![false; olds.len()];
         let mut new_keys: Vec<Option<u64>> = vec![None; news.len()];
@@ -377,8 +474,12 @@ pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>,
                         .collect(),
                     _ => vec![],
                 };
+                let mut changed = changed;
                 let mut item = n.clone();
-                to_wire(kind, &mut item, ids);
+                if changed.iter().any(|c| c == "anchor") {
+                    add_far(sh, kind, &mut item);
+                    changed.push("far".into());
+                }
                 ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed) } });
             }
         }
@@ -395,7 +496,15 @@ pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>,
                     let k = *next;
                     *next += 1;
                     let mut item = n.clone();
-                    to_wire(kind, &mut item, ids);
+                    // Two people adding a chart at once would both take the next number.
+                    if kind.has_id()
+                        && let Some(old) = item.get("id").and_then(Json::as_u64)
+                    {
+                        let new = id_of_key(k);
+                        item["id"] = Json::from(new);
+                        renum.push((sid, kind, old, new));
+                    }
+                    add_far(sh, kind, &mut item);
                     ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None } });
                     k
                 }
@@ -405,4 +514,41 @@ pub fn diff(sid: SheetId, o: &Sheet, sh: &Sheet, ids: &HashMap<String, SheetId>,
         keys.insert((sid, kind), final_keys);
     }
     ops
+}
+
+/// Gives the new objects of `wb` the ids [`diff`] chose for them.
+pub fn renumber(wb: &mut Workbook, renum: &[Renum]) {
+    for (sid, kind, old, new) in renum {
+        let Some(si) = wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
+        let mut items = kind.items(&wb.sheets[si]);
+        let Some(it) = items.iter_mut().find(|i| i.get("id").and_then(Json::as_u64) == Some(*old)) else { continue };
+        it["id"] = Json::from(*new);
+        if let Some(sh) = wb.sheet_mut(si) {
+            kind.set_items(sh, items);
+        }
+    }
+}
+
+/// The formulas of charts and sparklines that name a deleted sheet become `#REF!`, on every
+/// client alike (the sheet's name can differ between them by then).
+pub fn sheet_deleted(wb: &mut Workbook, name: &str, order: &[String]) {
+    let fix = |t: &str| -> String {
+        match gridcraft_formula::parse(t) {
+            Ok(e) => gridcraft_formula::print(&gridcraft_formula::adjust::delete_sheet(e, name, order)),
+            Err(_) => t.to_string(),
+        }
+    };
+    for si in 0..wb.sheets.len() {
+        let Some(sh) = wb.sheet_mut(si) else { continue };
+        for ch in sh.charts.iter_mut() {
+            for se in ch.series.iter_mut() {
+                se.values = fix(&se.values);
+                se.categories = se.categories.as_deref().map(fix);
+                se.name = se.name.as_deref().map(fix);
+            }
+        }
+        for sp in sh.sparklines.iter_mut() {
+            sp.source = fix(&sp.source);
+        }
+    }
 }
