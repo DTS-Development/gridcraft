@@ -240,7 +240,7 @@ fn label(op: &Op) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         Op::SheetAdd { id, after, .. } => format!("SheetAdd {id} after {after:?}"),
-        other => format!("{other:?}").chars().take(90).collect(),
+        other => format!("{other:?}").chars().take(std::env::var("SYNC_LABEL").ok().and_then(|v| v.parse().ok()).unwrap_or(90)).collect(),
     }
 }
 
@@ -593,4 +593,63 @@ fn big_sheet_timing() {
     room.deliver(1, usize::MAX);
     let remote = t.elapsed();
     eprintln!("100k rows: local insert {local:?}, remote insert {remote:?}");
+}
+
+/// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
+/// columns) leaves the objects the same everywhere without the resync having to change anything.
+#[test]
+fn every_pair_of_line_edits_converges_with_the_objects() {
+    let edit = |ins: bool, rows: bool, a: u32, n: u32| -> (&'static str, serde_json::Value) {
+        let (cmd, key) = match (ins, rows) {
+            (true, true) => ("home.insertRows", "rows"),
+            (false, true) => ("home.deleteRows", "rows"),
+            (true, false) => ("home.insertColumns", "cols"),
+            (false, false) => ("home.deleteColumns", "cols"),
+        };
+        let name = |i: u32| if rows { format!("{}", i + 1) } else { ((b'A' + i as u8) as char).to_string() };
+        (cmd, json!({ key: format!("{}:{}", name(a), name(a + n - 1)) }))
+    };
+    let mut failures = Vec::new();
+    for rows in [true, false] {
+        for (ia, ib) in [(true, true), (true, false), (false, true), (false, false)] {
+            for a in 0..8u32 {
+                for na in 1..=3u32 {
+                    for b in 0..8u32 {
+                        for nb in 1..=2u32 {
+                            for first in [0usize, 1] {
+                                let mut room = Room::new(2);
+                                let (c0, p0) = edit(ia, rows, a, na);
+                                let (c1, p1) = edit(ib, rows, b, nb);
+                                if room.clients[0].s.execute(c0, p0).is_err() || room.clients[1].s.execute(c1, p1).is_err() {
+                                    continue;
+                                }
+                                room.flush(first);
+                                room.flush(1 - first);
+                                room.settle();
+                                let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).collect();
+                                let same = normalized(&room.clients[0].doc().sync_confirmed().expect("c"))
+                                    == normalized(&room.clients[1].doc().sync_confirmed().expect("c"))
+                                    && normalized(&room.clients[0].doc().wb) == normalized(&room.clients[1].doc().wb);
+                                if (!healed.is_empty() || !same) && std::env::var_os("SYNC_DUMP_FAIL").is_some() && failures.is_empty() {
+                                    dump(&room);
+                                    for i in 0..2 {
+                                        let d = room.clients[i].doc();
+                                        let show = |wb: &Workbook| wb.sheets[0].tables.iter().map(|t| format!("{:?}..{:?} {:?}", t.range.start, t.range.end, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+                                        eprintln!("c{i} local {:?} confirmed {:?} healed {}", show(&d.wb), show(&d.sync_confirmed().unwrap()), d.sync_healed().len());
+                                    }
+                                }
+                                if !healed.is_empty() || !same {
+                                    failures.push(format!(
+                                        "rows {rows} ins {ia}/{ib} a {a}x{na} b {b}x{nb} first {first}: healed {}",
+                                        healed.iter().map(|h| h.chars().take(700).collect::<String>()).collect::<Vec<_>>().join(" ; ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(400).cloned().collect::<Vec<_>>().join("\n"));
 }

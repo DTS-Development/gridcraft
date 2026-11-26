@@ -31,7 +31,7 @@ use std::sync::Arc;
 use craft_collab_ot::client::{Batch, Entry, SyncClient};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
-use gridcraft_formula::adjust::Axis;
+use gridcraft_formula::adjust::{Axis, Edit};
 use gridcraft_model::{Cell, Color, Formula, LineInfo, Sheet, Style, Visibility, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -164,13 +164,18 @@ pub enum Op {
         s: SheetId,
         p: SheetProp,
     },
-    /// Insert (or delete) `count` rows (or columns) at `at`.
+    /// Insert (or delete) `count` rows (or columns) at `at`. A delete may leave `holes` standing:
+    /// `(offset, len)` runs inside `at..at + count` that were inserted by someone else meanwhile
+    /// and stay (the lines are removed as if the new ones were not there, and the new ones are
+    /// put back at `at`: ranges that ended in the deleted lines end before them).
     Lines {
         s: SheetId,
         rows: bool,
         at: u32,
         count: u32,
         insert: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<(u32, u32)>,
     },
     /// A new sheet after `after` (`None` = first). `shell` is the sheet without its cells, rows
     /// and columns, which follow as registers.
@@ -654,20 +659,27 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
                 run.push(op);
                 changed = true;
             }
-            Op::Lines { s, rows, at, count, insert } => {
+            Op::Lines { s, rows, at, count, insert, holes } => {
                 flush(d, &mut run, &mut t);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let (axis, limit) = if *rows { (Axis::Rows, MAX_ROWS) } else { (Axis::Cols, MAX_COLS) };
                 if *count == 0 || *at >= limit || at.checked_add(*count).is_none_or(|e| e > limit) {
                     continue;
                 }
+                // What a delete with holes does: the whole span goes, and the lines standing in
+                // it come back at its start (so the ranges that ended in it end before them).
+                let held: u32 = holes.iter().map(|h| h.1).sum();
+                let stash = if *insert || holes.is_empty() { None } else { Some(stash_holes(&d.wb, si, *rows, *at, holes)) };
                 // Which objects the edit leaves, under which keys.
                 let left: Vec<(ObjKind, Vec<u64>)> = sync_obj::ALL
                     .iter()
                     .map(|kind| {
                         let items = d.wb.sheets.get(si).map(|sh| kind.items(sh)).unwrap_or_default();
                         let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
-                        let kept = sync_obj::survivors(ks.into_iter().zip(items).collect(), *kind, *rows, *at, *count, *insert);
+                        let mut kept = sync_obj::survivors(ks.into_iter().zip(items).collect(), *kind, *rows, *at, *count, *insert);
+                        if held > 0 {
+                            kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
+                        }
                         (*kind, kept.into_iter().map(|(k, _)| k).collect())
                     })
                     .collect();
@@ -676,8 +688,13 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
                     } else {
                         crate::cmd::sheet::delete_lines_core(cx, si, axis, *at, *count)?;
+                        if let Some(stash) = &stash {
+                            crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, held)?;
+                            restore_holes(cx, si, axis, *at, *count, held, stash);
+                        }
                     }
-                    crate::tables::sync_headers(cx);
+                    // The names of new table columns come with the author's ops (a name made up
+                    // here would depend on the order the edits reached this client in).
                     Ok(())
                 });
                 if let Err(e) = r {
@@ -790,7 +807,7 @@ impl DocState {
         if let Some(st) = self.sync.as_mut()
             && s != 0
         {
-            st.struct_log.push(Op::Lines { s, rows, at, count, insert });
+            st.struct_log.push(Op::Lines { s, rows, at, count, insert, holes: Vec::new() });
         }
     }
 
@@ -809,10 +826,11 @@ impl DocState {
         if !st.struct_log.is_empty() {
             // A structural command ran: its effect is exactly these ops, not a diff.
             let ops = std::mem::take(&mut st.struct_log);
+            let before = st.keys.clone();
             // The objects the command left, from those of the last diff.
             let mut state: HashMap<(SheetId, ObjKind), Vec<(u64, Json)>> = HashMap::new();
             for op in &ops {
-                let Op::Lines { s, rows, at, count, insert } = op else { continue };
+                let Op::Lines { s, rows, at, count, insert, .. } = op else { continue };
                 for kind in sync_obj::ALL {
                     let cur = state.entry((*s, kind)).or_insert_with(|| {
                         let items = st.last.sheets.iter().find(|x| x.sync_id == *s).map(|sh| kind.items(sh)).unwrap_or_default();
@@ -826,6 +844,21 @@ impl DocState {
                 let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
                 if now == v.len() {
                     st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
+                }
+            }
+            let mut ops = ops;
+            if self.wb.sheets.iter().any(|sh| sh.tables.iter().any(|t| t.header_row)) {
+                // The command also renames table columns and writes their header cells, which the
+                // replay does not: what is left after replaying the ops on the old state is sent
+                // as ordinary changes.
+                let mut probe = DocState::new((*st.last).clone(), None, String::new());
+                let mut pk = before;
+                apply_to_doc(&mut probe, &ops, &mut pk, &std::collections::HashSet::new(), false);
+                let mut renum = Vec::new();
+                let extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
+                if !extra.is_empty() && renum.is_empty() {
+                    st.keys = pk;
+                    ops.extend(extra);
                 }
             }
             st.client.local_edit(ops);
@@ -934,6 +967,9 @@ impl DocState {
             }
             // The objects too: each list is the server's.
             for csh in st.confirmed.wb.sheets.iter() {
+                if csh.sync_id == FALLBACK {
+                    continue;
+                }
                 let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == csh.sync_id) else { continue };
                 for kind in sync_obj::ALL {
                     if let Some(k) = st.ckeys.get(&(csh.sync_id, kind)) {
@@ -1047,6 +1083,59 @@ impl crate::Session {
     pub(crate) fn sync_log_lines(&mut self, sheet: usize, axis: Axis, at: u32, count: u32, insert: bool) {
         if let Ok(d) = self.doc_mut() {
             d.sync_log_lines(sheet, axis == Axis::Rows, at, count, insert);
+        }
+    }
+}
+
+/// The cells and line settings of the lines a delete leaves standing, by their place among them.
+struct Stash {
+    cells: Vec<(u32, u32, gridcraft_model::Cell)>,
+    lines: Vec<(u32, gridcraft_model::LineInfo)>,
+}
+
+fn hole_lines(at: u32, holes: &[(u32, u32)]) -> Vec<u32> {
+    holes.iter().flat_map(|(off, len)| (at + off)..(at + off + len)).collect()
+}
+
+fn stash_holes(wb: &Workbook, si: usize, rows: bool, at: u32, holes: &[(u32, u32)]) -> Stash {
+    let mut stash = Stash { cells: Vec::new(), lines: Vec::new() };
+    let Some(sh) = wb.sheets.get(si) else { return stash };
+    for (k, line) in hole_lines(at, holes).into_iter().enumerate() {
+        let k = k as u32;
+        for (c, cell) in sh.cells.iter() {
+            if (if rows { c.row } else { c.col }) == line {
+                stash.cells.push((k, if rows { c.col } else { c.row }, cell.clone()));
+            }
+        }
+        if let Some(l) = if rows { sh.rows.get(&line) } else { sh.cols.get(&line) } {
+            stash.lines.push((k, l.clone()));
+        }
+    }
+    stash
+}
+
+/// Puts the stashed lines back at `at` (after the span `count` was deleted and `held` lines
+/// inserted); their formulas are moved the way the span's delete and the insert move them.
+fn restore_holes(cx: &mut crate::cmd::Ctx, si: usize, axis: Axis, at: u32, count: u32, held: u32, stash: &Stash) {
+    let rows = axis == Axis::Rows;
+    let name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
+    let (del, ins) = (Edit::Delete { axis, at, count }, Edit::Insert { axis, at, count: held });
+    let Some(sh) = cx.wb.sheet_mut(si) else { return };
+    for (k, other, cell) in &stash.cells {
+        let mut cell = cell.clone();
+        if let Some(e) = cell.formula.as_ref().and_then(|f| f.expr()) {
+            let e = gridcraft_formula::adjust::adjust(e, &name, &name, &del);
+            let e = gridcraft_formula::adjust::adjust(e, &name, &name, &ins);
+            cell.formula = Some(Arc::new(gridcraft_model::Formula::from_expr(e)));
+        }
+        let at = at + k;
+        sh.cells.set(if rows { CellRef::new(at, *other) } else { CellRef::new(*other, at) }, cell);
+    }
+    for (k, l) in &stash.lines {
+        if rows {
+            sh.rows.insert(at + k, l.clone());
+        } else {
+            sh.cols.insert(at + k, l.clone());
         }
     }
 }

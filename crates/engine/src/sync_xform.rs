@@ -64,7 +64,7 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
         return vec![];
     }
     match by {
-        Op::Lines { s, rows, at, count, insert } => over_lines(x, *s, *rows, *at, *count, *insert, x_later),
+        Op::Lines { s, rows, at, count, insert, holes } => over_lines(x, *s, *rows, *at, *count, *insert, holes, x_later),
         Op::SheetDelete { id } => match x {
             Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } if s == id => {
                 vec![]
@@ -103,7 +103,33 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
     WireFormula { text, array: f.array }
 }
 
-fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, x_later: bool) -> Vec<Op> {
+#[allow(clippy::too_many_arguments)]
+fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], x_later: bool) -> Vec<Op> {
+    if !holes.is_empty() {
+        if let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } = x {
+            if *xs == s {
+                // An object sees it as the replay does: the whole span goes, then the lines
+                // that stand in it are put in again at its start.
+                let held: u32 = holes.iter().map(|h| h.1).sum();
+                let mut item = item.clone();
+                sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, false);
+                let moved = sync_obj::shift_item(*kind, &item, rows, at, count, false)
+                    .and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true));
+                return moved
+                    .map(|item| Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } })
+                    .into_iter()
+                    .collect();
+            }
+        }
+    }
+    if !holes.is_empty() && !matches!(x, Op::Lines { s: xs, rows: xr, .. } if *xs == s && *xr == rows) {
+        // What other ops see of a delete with holes: the lines it removes, upper run first.
+        let mut cur = vec![x.clone()];
+        for (a, n) in deleted_runs(at, count, holes).into_iter().rev() {
+            cur = cur.iter().flat_map(|o| over_lines(o, s, rows, a, n, false, &[], x_later)).collect();
+        }
+        return cur;
+    }
     let axis = if rows { Axis::Rows } else { Axis::Cols };
     let edit = if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } };
     match x {
@@ -149,107 +175,184 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         Op::Col { s: xs, i, line } if *xs == s && !rows => {
             map_line(*i, at, count, insert).map(|i| Op::Col { s: *xs, i, line: line.clone() }).into_iter().collect()
         }
-        Op::Lines { s: xs, rows: xrows, at: xa, count: xn, insert: xi } if *xs == s && *xrows == rows => {
-            lines_over_lines((*xa, *xn, *xi), (at, count, insert), x_later)
+        Op::Lines { s: xs, rows: xrows, at: xa, count: xn, insert: xi, holes: xh } if *xs == s && *xrows == rows => {
+            lines_over_lines((*xa, *xn, *xi, xh.clone()), (at, count, insert, holes.to_vec()), x_later)
                 .into_iter()
-                .map(|(a, n)| Op::Lines { s: *xs, rows, at: a, count: n, insert: *xi })
+                .map(|(a, n, h)| Op::Lines { s: *xs, rows, at: a, count: n, insert: *xi, holes: h })
                 .collect()
         }
         _ => vec![x.clone()],
     }
 }
 
-/// `x = (at, count, insert)` after `by`, on the same sheet and axis: the pieces `(at, count)` x
-/// becomes (none when everything x deletes is already gone). Pieces of a split delete are in the
-/// order they must be applied (the upper one first, so the lower keeps its position).
-fn lines_over_lines(x: (u32, u32, bool), by: (u32, u32, bool), x_later: bool) -> Vec<(u32, u32)> {
-    let (a, n, x_insert) = x;
-    let (p, m, by_insert) = by;
+/// A line edit: `(at, count, insert, holes)`.
+type LineEdit = (u32, u32, bool, Vec<(u32, u32)>);
+
+/// The runs `(at, len)` a delete removes: its span without the holes.
+fn deleted_runs(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for &(off, len) in holes {
+        if off > from {
+            out.push((at + from, off - from));
+        }
+        from = off + len;
+    }
+    if count > from {
+        out.push((at + from, count - from));
+    }
+    out
+}
+
+/// How many of the lines below `v` the runs remove.
+fn removed_below(runs: &[(u32, u32)], v: u32) -> u32 {
+    runs.iter().map(|&(s, l)| v.saturating_sub(s).min(l)).sum()
+}
+
+/// `x` after `by`, on the same sheet and axis: what x becomes (nothing when everything x deletes
+/// is already gone). An insert that falls into lines a delete removes stays, and the delete
+/// then leaves it standing (a hole) instead of being split around it.
+fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, Vec<(u32, u32)>)> {
+    let (a, n, x_insert, xh) = x;
+    let (p, m, by_insert, bh) = by;
     match (x_insert, by_insert) {
         (true, true) => {
             // Two inserts at one index: the later-ordered one goes first (stays at `a`).
             let a2 = if p < a || (p == a && !x_later) { a + m } else { a };
-            vec![(a2, n)]
+            vec![(a2, n, vec![])]
         }
         (true, false) => {
-            let a2 = if a <= p {
-                a
-            } else if a >= p + m {
-                a - m
-            } else {
-                p
-            };
-            vec![(a2, n)]
+            let runs = deleted_runs(p, m, &bh);
+            vec![(a - removed_below(&runs, a), n, vec![])]
         }
         (false, true) => {
-            if p <= a {
-                vec![(a + m, n)]
-            } else if p >= a + n {
-                vec![(a, n)]
-            } else {
-                // The insert falls inside the lines to delete: delete both sides, not the new lines.
-                let lower = p - a;
-                let upper = a + n - p;
-                vec![(p + m, upper), (a, lower)]
+            if p < a {
+                return vec![(a + m, n, xh)];
             }
+            if p > a + n {
+                return vec![(a, n, xh)];
+            }
+            // New lines inside or touching the span stand as holes in it, and the delete goes
+            // on as if they were put in after it (that is how a client that deleted first sees it).
+            let q = p - a;
+            let mut holes: Vec<(u32, u32)> = Vec::new();
+            for (off, len) in xh {
+                if off + len <= q {
+                    holes.push((off, len));
+                } else if off >= q {
+                    holes.push((off + m, len));
+                } else {
+                    holes.push((off, q - off));
+                    holes.push((q + m, off + len - q));
+                }
+            }
+            holes.push((q, m));
+            vec![(a, n + m, merge_runs(holes))]
         }
         (false, false) => {
-            let end = a + n;
-            let by_end = p + m;
-            let overlap = end.min(by_end).saturating_sub(a.max(p));
-            let left = n - overlap;
-            if left == 0 {
+            let gone = deleted_runs(p, m, &bh);
+            let (lo, hi) = (a - removed_below(&gone, a), a + n - removed_below(&gone, a + n));
+            // The lines this delete still has to remove, where they stand after `by`.
+            let mut left: Vec<(u32, u32)> = Vec::new();
+            for (s, l) in deleted_runs(a, n, &xh) {
+                let mut at = s;
+                let end = s + l;
+                for &(gs, gl) in &gone {
+                    if gs >= end || gs + gl <= at {
+                        continue;
+                    }
+                    if gs > at {
+                        left.push((at, gs - at));
+                    }
+                    at = (gs + gl).min(end).max(at);
+                }
+                if at < end {
+                    left.push((at, end - at));
+                }
+            }
+            let left: Vec<(u32, u32)> = left.into_iter().map(|(s, l)| (s - removed_below(&gone, s), l)).collect();
+            if left.is_empty() {
                 return vec![];
             }
-            let a2 = if a >= by_end {
-                a - m
-            } else if a >= p {
-                p
-            } else {
-                a
-            };
-            vec![(a2, left)]
+            // What stands in the span: everything else.
+            let mut holes = Vec::new();
+            let mut from = lo;
+            for (s, l) in merge_runs(left) {
+                if s > from {
+                    holes.push((from - lo, s - from));
+                }
+                from = s + l;
+            }
+            if hi > from {
+                holes.push((from - lo, hi - from));
+            }
+            vec![(lo, hi - lo, holes)]
         }
     }
+}
+
+/// Runs sorted and joined where they touch.
+fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    runs.retain(|r| r.1 > 0);
+    runs.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (s, l) in runs {
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 >= s => last.1 = (last.0 + last.1).max(s + l) - last.0,
+            _ => out.push((s, l)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::lines_over_lines;
 
-    #[test]
-    fn deletes_that_overlap_remove_only_what_is_left() {
-        // x deletes 2..6, by deleted 4..8: 2..4 is left.
-        assert_eq!(lines_over_lines((2, 4, false), (4, 4, false), true), vec![(2, 2)]);
-        // x inside by: nothing left.
-        assert_eq!(lines_over_lines((5, 2, false), (4, 4, false), true), vec![]);
-        // by before x: x moves up.
-        assert_eq!(lines_over_lines((6, 2, false), (2, 3, false), true), vec![(3, 2)]);
+    fn e(at: u32, n: u32, ins: bool) -> super::LineEdit {
+        (at, n, ins, vec![])
     }
 
     #[test]
-    fn an_insert_inside_a_delete_splits_it() {
-        // x deletes 2..8 (6 lines); by inserts 3 at 5: delete the upper part (now 8..11) first.
-        assert_eq!(lines_over_lines((2, 6, false), (5, 3, true), true), vec![(8, 3), (2, 3)]);
+    fn deletes_that_overlap_remove_only_what_is_left() {
+        // x deletes 2..6, by deleted 4..8: 2..4 is left.
+        assert_eq!(lines_over_lines(e(2, 4, false), e(4, 4, false), true), vec![(2, 2, vec![])]);
+        // x inside by: nothing left.
+        assert!(lines_over_lines(e(5, 2, false), e(4, 4, false), true).is_empty());
+        // by before x: x moves up.
+        assert_eq!(lines_over_lines(e(6, 2, false), e(2, 3, false), true), vec![(3, 2, vec![])]);
+    }
+
+    #[test]
+    fn an_insert_inside_a_delete_leaves_a_hole() {
+        // x deletes 2..8 (6 lines); by inserts 3 at 5: the three new lines stand in the middle.
+        assert_eq!(lines_over_lines(e(2, 6, false), e(5, 3, true), true), vec![(2, 9, vec![(3, 3)])]);
+        // Touching the span counts as inside.
+        assert_eq!(lines_over_lines(e(2, 6, false), e(2, 1, true), true), vec![(2, 7, vec![(0, 1)])]);
+        assert_eq!(lines_over_lines(e(2, 6, false), e(8, 1, true), true), vec![(2, 7, vec![(6, 1)])]);
     }
 
     #[test]
     fn two_inserts_at_one_index_are_ordered() {
-        // The remote one (earlier) ends up after the later one's lines: later stays, earlier moves.
-        assert_eq!(lines_over_lines((4, 2, true), (4, 3, true), true), vec![(4, 2)]);
-        assert_eq!(lines_over_lines((4, 3, true), (4, 2, true), false), vec![(6, 3)]);
+        assert_eq!(lines_over_lines(e(4, 2, true), e(4, 3, true), true), vec![(4, 2, vec![])]);
+        assert_eq!(lines_over_lines(e(4, 3, true), e(4, 2, true), false), vec![(6, 3, vec![])]);
     }
 
-    fn run(mut v: Vec<u32>, op: (u32, u32, bool), tag: u32) -> Vec<u32> {
-        let (a, n, ins) = op;
-        let (a, n) = (a as usize, n as usize);
-        if ins {
-            let at = a.min(v.len());
-            for k in 0..n {
-                v.insert(at + k, tag + k as u32);
+    /// The lines after an edit: a delete removes its span except the holes.
+    fn run(mut v: Vec<u32>, op: &super::LineEdit, tag: u32) -> Vec<u32> {
+        let (a, n, ins, holes) = op;
+        if *ins {
+            let at = (*a as usize).min(v.len());
+            for k in 0..*n {
+                v.insert(at + k as usize, tag + k);
             }
-        } else if a < v.len() {
-            v.drain(a..(a + n).min(v.len()));
+        } else {
+            for (s, l) in super::deleted_runs(*a, *n, holes).into_iter().rev() {
+                let (s, l) = (s as usize, l as usize);
+                if s < v.len() {
+                    v.drain(s..(s + l).min(v.len()));
+                }
+            }
         }
         v
     }
@@ -257,18 +360,17 @@ mod tests {
     /// Whatever the order two line edits reach a client in, the lines end up the same.
     #[test]
     fn line_edits_commute_after_transformation() {
-        let all: Vec<(u32, u32, bool)> = (0..7).flat_map(|a| (1..4).flat_map(move |n| [(a, n, true), (a, n, false)])).collect();
-        for &a in &all {
-            for &b in &all {
+        let all: Vec<super::LineEdit> = (0..7).flat_map(|a| (1..4).flat_map(move |n| [e(a, n, true), e(a, n, false)])).collect();
+        for a in &all {
+            for b in &all {
                 let base: Vec<u32> = (0..10).collect();
-                // a was ordered first: one client applied a then b' (b over a), the other b then a'.
                 let mut left = run(base.clone(), a, 100);
-                for p in super::lines_over_lines(b, a, true) {
-                    left = run(left, (p.0, p.1, b.2), 200);
+                for p in super::lines_over_lines(b.clone(), a.clone(), true) {
+                    left = run(left, &(p.0, p.1, b.2, p.2), 200);
                 }
                 let mut right = run(base, b, 200);
-                for p in super::lines_over_lines(a, b, false) {
-                    right = run(right, (p.0, p.1, a.2), 100);
+                for p in super::lines_over_lines(a.clone(), b.clone(), false) {
+                    right = run(right, &(p.0, p.1, a.2, p.2), 100);
                 }
                 assert_eq!(left, right, "a {a:?} b {b:?}");
             }
@@ -283,13 +385,17 @@ mod tests {
     /// Rows of one sheet, each holding the tag of the cell set in column 0 (0 = none).
     fn apply(rows: &mut Vec<u32>, op: &Op) {
         match op {
-            Op::Lines { at, count, insert, .. } => {
-                let (a, n) = (*at as usize, *count as usize);
+            Op::Lines { at, count, insert, holes, .. } => {
                 if *insert {
-                    let at = a.min(rows.len());
-                    rows.splice(at..at, std::iter::repeat_n(0, n));
-                } else if a < rows.len() {
-                    rows.drain(a..(a + n).min(rows.len()));
+                    let at = (*at as usize).min(rows.len());
+                    rows.splice(at..at, std::iter::repeat_n(0, *count as usize));
+                } else {
+                    for (s, l) in super::deleted_runs(*at, *count, holes).into_iter().rev() {
+                        let (s, l) = (s as usize, l as usize);
+                        if s < rows.len() {
+                            rows.drain(s..(s + l).min(rows.len()));
+                        }
+                    }
                 }
             }
             Op::Cells { items, .. } => {
@@ -335,13 +441,13 @@ mod tests {
                 }),
                 1 => {
                     let (at, n) = (r.below(len as u64 + 1) as u32, 1 + r.below(2) as u32);
-                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: true });
+                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: true, holes: vec![] });
                     len += n;
                 }
                 _ if len > 0 => {
                     let at = r.below(len as u64) as u32;
                     let n = (1 + r.below(2) as u32).min(len - at);
-                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: false });
+                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: false, holes: vec![] });
                     len -= n;
                 }
                 _ => {}

@@ -407,6 +407,14 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
             fit_far(sh, kind, &mut items[p]);
         }
     }
+    if kind.at_keyed() {
+        // These lists are kept in cell order by the model; the keys follow.
+        let cell = |x: &Json| (x["at"]["row"].as_u64().unwrap_or(0), x["at"]["col"].as_u64().unwrap_or(0));
+        let mut both: Vec<(Json, u64)> = items.into_iter().zip(ks.iter().copied()).collect();
+        both.sort_by_key(|(x, _)| cell(x));
+        items = both.iter().map(|(x, _)| x.clone()).collect();
+        *ks = both.iter().map(|(_, k)| *k).collect();
+    }
     if let Some(sh) = wb.sheet_mut(si) {
         kind.set_items(sh, items);
     }
