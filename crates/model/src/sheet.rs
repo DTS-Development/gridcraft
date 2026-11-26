@@ -111,6 +111,10 @@ pub struct Sheet {
     /// tables). Goes away with the sheet; not in JSON.
     #[serde(skip)]
     pub preserved: Option<Arc<crate::preserved::Preserved>>,
+    /// Identity of the sheet in a simultaneous-editing room (0 = none). The room hands the ids
+    /// out; a sheet keeps its id while it moves or is renamed. Not saved in the file or JSON.
+    #[serde(skip)]
+    pub sync_id: u64,
 }
 
 /// Default width of a column (points) and height of a row (points) for the default font.
@@ -164,6 +168,7 @@ impl Sheet {
             view_top_left: CellRef::default(),
             view: SheetViewMode::Normal,
             preserved: None,
+            sync_id: 0,
         }
     }
 

@@ -21,6 +21,7 @@ pub mod pivot;
 pub mod pivot_calc;
 pub mod sample;
 pub mod selection;
+pub mod sync;
 pub mod tables;
 
 use std::sync::Arc;
@@ -121,6 +122,8 @@ pub struct DocState {
     /// The format `path`'s content was recognised as when its extension doesn't name one (an
     /// XLSX called `budget.dat`): Save writes it back in that format.
     pub content_kind: Option<io::FileKind>,
+    /// Simultaneous editing state, when the document is in a room ([`sync`]).
+    pub sync: Option<Box<sync::SyncState>>,
 }
 
 /// What the host's `open` asked for one document. The default is the plain editor.
@@ -164,6 +167,7 @@ impl DocState {
             sheet_selections: vec![],
             unlocked_ranges: vec![],
             content_kind: None,
+            sync: None,
         }
     }
     /// A read-only document is never dirty: viewing it (zoom, sheet switch) swaps the workbook
@@ -480,5 +484,7 @@ pub fn cell(r: u32, c: u32) -> CellRef {
     CellRef::new(r, c)
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

@@ -95,6 +95,40 @@ impl CellStore {
     pub fn row(&self, row: u32, c0: u32, c1: u32) -> impl Iterator<Item = (u32, &Cell)> + '_ {
         self.bands.get(&(row / BAND)).and_then(|b| b.rows.get(&row)).into_iter().flat_map(move |cols| cols.range(c0..=c1).map(|(c, cell)| (*c, cell)))
     }
+    /// The cells at which `self` and `other` differ, judged by `same` (both absent counts as the
+    /// same). Bands shared by pointer are skipped without a look, so the cost follows what was
+    /// edited, not the sheet size.
+    pub fn diff_with(&self, other: &CellStore, same: &dyn Fn(&Cell, &Cell) -> bool) -> Vec<CellRef> {
+        let mut out = Vec::new();
+        let empty = Band::default();
+        let keys: std::collections::BTreeSet<u32> = self.bands.keys().chain(other.bands.keys()).copied().collect();
+        for k in keys {
+            let (a, b) = (self.bands.get(&k), other.bands.get(&k));
+            if let (Some(a), Some(b)) = (a, b)
+                && Arc::ptr_eq(a, b)
+            {
+                continue;
+            }
+            let (a, b) = (a.map_or(&empty, |x| &**x), b.map_or(&empty, |x| &**x));
+            let rows: std::collections::BTreeSet<u32> = a.rows.keys().chain(b.rows.keys()).copied().collect();
+            for r in rows {
+                let (ra, rb) = (a.rows.get(&r), b.rows.get(&r));
+                let cols: std::collections::BTreeSet<u32> = ra.into_iter().flat_map(|m| m.keys()).chain(rb.into_iter().flat_map(|m| m.keys())).copied().collect();
+                for c in cols {
+                    let (ca, cb) = (ra.and_then(|m| m.get(&c)), rb.and_then(|m| m.get(&c)));
+                    let eq = match (ca, cb) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => same(x, y),
+                        _ => false,
+                    };
+                    if !eq {
+                        out.push(CellRef::new(r, c));
+                    }
+                }
+            }
+        }
+        out
+    }
     /// Smallest range containing every stored cell, `None` when empty.
     pub fn used_range(&self) -> Option<RangeRef> {
         let first_band = self.bands.values().next()?;
