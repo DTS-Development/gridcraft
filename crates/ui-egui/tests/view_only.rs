@@ -528,7 +528,8 @@ fn keep_view_open_is_refused_over_unsaved_changes() {
     assert!(app.session.active().unwrap().is_dirty(), "the edit is still there");
     assert!(app.open_queue.is_empty());
     assert!(app.message.is_none(), "no dialog");
-    assert!(app.toast.as_ref().is_some_and(|m| m.0.contains("unsaved changes")));
+    assert!(app.toast.as_ref().is_some_and(|m| m.0 == gridcraft_ui_egui::KEEP_VIEW_TOAST));
+    assert_eq!(gridcraft_ui_egui::i18n::Language::Ko.tr_exact(gridcraft_ui_egui::KEEP_VIEW_TOAST), "열지 않음: 저장하지 않은 변경이 있습니다. 먼저 저장하거나 닫으세요.");
     assert_eq!(app.open_refused.len(), 1);
     assert!(app.open_refused[0].starts_with("unsaved-changes: "), "{:?}", app.open_refused);
 }

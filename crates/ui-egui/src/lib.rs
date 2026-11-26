@@ -60,6 +60,9 @@ pub struct HostOpen {
     pub cursors: bool,
 }
 
+/// The toast of a refused `keepView` open (translated through `tr_exact`; see the Korean catalog).
+pub const KEEP_VIEW_TOAST: &str = "Not opened: unsaved changes. Save or close first.";
+
 /// The reason a `keepView` open is refused while a workbook has unsaved changes.
 /// The host hears it as `unsaved-changes: <this>` (`open_refused`).
 pub const KEEP_VIEW_UNSAVED: &str = "The workbook has unsaved changes, so it can't be replaced in place. Save or close it first.";
@@ -1441,7 +1444,7 @@ impl SheetApp {
             // refused and the workbooks stay as they were (the options and the others' places too).
             if opened.as_ref().is_some_and(|o| o.keep_view) && self.session.documents().iter().any(|d| d.is_dirty()) {
                 // The host hears it as `failed`; here one line in the status toast, no dialog.
-                self.toast = Some(("Not opened: unsaved changes. Save or close first.".into(), now_ms()));
+                self.toast = Some((KEEP_VIEW_TOAST.into(), now_ms()));
                 self.open_refused.push(format!("unsaved-changes: {KEEP_VIEW_UNSAVED}"));
                 self.after_engine();
                 continue;

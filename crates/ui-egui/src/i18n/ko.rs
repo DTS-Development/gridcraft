@@ -1425,6 +1425,8 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Workbook Views" => "통합 문서 보기",
         // File-open warning from the xlsx reader (shown through `tr_exact` in the info bar).
         "no styles part" => "서식 정보가 없어 기본 서식으로 엽니다",
+        // Toast of a `keepView` open refused over unsaved changes (same wording as pdfcraft).
+        "Not opened: unsaved changes. Save or close first." => "열지 않음: 저장하지 않은 변경이 있습니다. 먼저 저장하거나 닫으세요.",
         _ => return None,
     })
 }
