@@ -61,6 +61,7 @@ pub struct HostOpen {
 }
 
 /// The reason a `keepView` open is refused while a workbook has unsaved changes.
+/// The host hears it as `unsaved-changes: <this>` (`open_refused`).
 pub const KEEP_VIEW_UNSAVED: &str = "The workbook has unsaved changes, so it can't be replaced in place. Save or close it first.";
 
 /// What was on screen in the workbook a `keepView` open replaces: the sheet and cell, and per sheet the
@@ -378,6 +379,8 @@ pub struct SheetApp {
     /// The other people of a shared workbook: where they are (the parent's `collab-cursors`) and
     /// what of this editor's place the parent heard. Idle unless the open asked for `cursors`.
     pub remote: remote_cursors::Remote,
+    /// Host opens turned away (the reasons, for the host's `failed` event): `unsaved-changes: ...`.
+    pub open_refused: Vec<String>,
     /// The ribbon controls washed out in the last frame (command ids, or tooltips of unnamed controls): a
     /// read-only document's edit buttons. Empty for an editable document.
     pub ribbon_dimmed: Vec<String>,
@@ -450,6 +453,7 @@ impl SheetApp {
             synthetic: Default::default(),
             open_queue: Default::default(),
             remote: Default::default(),
+            open_refused: vec![],
             ribbon_dimmed: Vec::new(),
             ribbon_controls: Vec::new(),
             ribbon_overflow: false,
@@ -1437,6 +1441,7 @@ impl SheetApp {
             // refused and the workbooks stay as they were (the options and the others' places too).
             if opened.as_ref().is_some_and(|o| o.keep_view) && self.session.documents().iter().any(|d| d.is_dirty()) {
                 self.message = Some(("GridCraft".into(), KEEP_VIEW_UNSAVED.into()));
+                self.open_refused.push(format!("unsaved-changes: {KEEP_VIEW_UNSAVED}"));
                 self.after_engine();
                 continue;
             }

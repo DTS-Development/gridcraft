@@ -528,4 +528,6 @@ fn keep_view_open_is_refused_over_unsaved_changes() {
     assert!(app.session.active().unwrap().is_dirty(), "the edit is still there");
     assert!(app.open_queue.is_empty());
     assert!(app.message.as_ref().is_some_and(|m| m.1.contains("unsaved")));
+    assert_eq!(app.open_refused.len(), 1);
+    assert!(app.open_refused[0].starts_with("unsaved-changes: "), "{:?}", app.open_refused);
 }
