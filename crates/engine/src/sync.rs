@@ -1443,6 +1443,25 @@ impl DocState {
             if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true) {
                 changed = true;
             }
+            // An object of mine that the transform of my unconfirmed add dropped (its cell went with a
+            // line the other side took) is gone here too, as it is in the confirmed model.
+            for si in 0..self.wb.sheets.len() {
+                let s = self.wb.sheets[si].sync_id;
+                for kind in sync_obj::ALL.into_iter().filter(|k| k.at_keyed()) {
+                    let Some(ck) = st.ckeys.get(&(s, kind)) else { continue };
+                    let items = kind.items(&self.wb.sheets[si]);
+                    let ks = sync_obj::keys_for(&mut st.keys, s, kind, items.len()).clone();
+                    if !ks.iter().any(|k| !ck.contains(k) && !own.contains(k)) {
+                        continue;
+                    }
+                    let (kk, ii): (Vec<u64>, Vec<Json>) = ks.into_iter().zip(items).filter(|(k, _)| ck.contains(k) || own.contains(k)).unzip();
+                    if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                        kind.set_items(sh, ii);
+                    }
+                    st.keys.insert((s, kind), kk);
+                    changed = true;
+                }
+            }
             for op in &got.confirmed {
                 if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = op
                     && mine.contains(&(*s, *key))
