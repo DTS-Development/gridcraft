@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::DocState;
+use crate::sync_ids::{self, LineIds};
 use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
 
 /// A sheet's identity in the room.
@@ -176,6 +177,9 @@ pub enum Op {
         insert: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         holes: Vec<(u32, u32)>,
+        /// The ids of the lines (see [`crate::sync_ids`]), as the author saw them.
+        #[serde(default, skip_serializing_if = "LineRef::is_empty")]
+        ids: LineRef,
     },
     /// A new sheet after `after` (`None` = first). `shell` is the sheet without its cells, rows
     /// and columns, which follow as registers.
@@ -198,6 +202,23 @@ pub enum Op {
         key: u64,
         edit: ObjEdit,
     },
+}
+
+/// What a line edit carries of the line ids: an insert the id of its first new line and of the
+/// line the author saw just after it; a delete the runs of ids it removes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineRef {
+    pub base: u64,
+    pub before: u64,
+    /// The line the author saw just before the new ones (0: none).
+    pub after: u64,
+    pub del: Vec<(u64, u32)>,
+}
+
+impl LineRef {
+    fn is_empty(&self) -> bool {
+        self.base == 0 && self.before == 0 && self.after == 0 && self.del.is_empty()
+    }
 }
 
 impl Op {
@@ -228,8 +249,28 @@ pub struct SyncState {
     /// Keys of the objects of the local workbook and of the confirmed one.
     keys: Keys,
     ckeys: Keys,
+    /// The line ids of the local workbook and of the confirmed one.
+    lids: Lids,
+    clids: Lids,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
+}
+
+/// How often the ids and the positions disagreed (the tests assert it stays 0).
+pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The line ids of each sheet's rows (`true`) and columns.
+pub(crate) type Lids = HashMap<(SheetId, bool), LineIds>;
+
+pub(crate) fn lids_for(l: &mut Lids, s: SheetId, rows: bool) -> &mut LineIds {
+    l.entry((s, rows)).or_insert_with(|| LineIds::new(sync_ids::initial_id(s, rows, 0)))
+}
+
+/// The id lease of a line insert: ids `base..` for its lines (one `next_id` per insert).
+pub(crate) fn new_line_base(next_id: &mut u64) -> u64 {
+    let b = (1u64 << 63) | (*next_id << 22);
+    *next_id += 1;
+    b
 }
 
 // ------------------------------------------------------------------ wire conversion
@@ -629,7 +670,14 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
-fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collections::HashSet<u64>, calc: bool) -> bool {
+fn apply_to_doc(
+    d: &mut DocState,
+    ops: &[Op],
+    keys: &mut Keys,
+    mut lids: Option<&mut Lids>,
+    own: &std::collections::HashSet<u64>,
+    calc: bool,
+) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
@@ -659,7 +707,7 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
                 run.push(op);
                 changed = true;
             }
-            Op::Lines { s, rows, at, count, insert, holes } => {
+            Op::Lines { s, rows, at, count, insert, holes, ids: lref } => {
                 flush(d, &mut run, &mut t);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let (axis, limit) = if *rows { (Axis::Rows, MAX_ROWS) } else { (Axis::Cols, MAX_COLS) };
@@ -669,6 +717,31 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
                 // What a delete with holes does: the whole span goes, and the lines standing in
                 // it come back at its start (so the ranges that ended in it end before them).
                 let held: u32 = holes.iter().map(|h| h.1).sum();
+                // The ids: an insert puts its new ids in, a delete marks the ids it names.
+                if let Some(lids) = lids.as_deref_mut() {
+                    if std::env::var_os("SYNC_IDTRACE").is_some() {
+                        eprintln!("apply uid{} s{s} rows{rows} at {at} n {count} ins {insert} ids {lref:?} calc {calc}", d.uid);
+                    }
+                    let l = lids_for(lids, *s, *rows);
+                    if *insert {
+                        if lref.base != 0 {
+                            l.insert((lref.after != 0).then_some(lref.after), Some(lref.before), *at, lref.base, *count);
+                            if l.rank(lref.base) != Some((*at, true)) {
+                                log::warn!("sync: line ids and positions disagree after an insert at {at}");
+                                #[cfg(test)]
+                                eprintln!(
+                                    "MISMATCH uid{} s{s} rows{rows} at {at} n {count} ids {lref:?} rank {:?} list {:?}",
+                                    d.uid,
+                                    l.rank(lref.base),
+                                    l.debug_runs()
+                                );
+                                ID_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        l.delete_ids(&lref.del);
+                    }
+                }
                 let stash = if *insert || holes.is_empty() { None } else { Some(stash_holes(&d.wb, si, *rows, *at, holes)) };
                 // Which objects the edit leaves, under which keys.
                 let left: Vec<(ObjKind, Vec<u64>)> = sync_obj::ALL
@@ -717,6 +790,9 @@ fn apply_to_doc(d: &mut DocState, ops: &[Op], keys: &mut Keys, own: &std::collec
             }
             Op::SheetAdd { .. } | Op::SheetDelete { .. } | Op::SheetMove { .. } => {
                 flush(d, &mut run, &mut t);
+                if let (Op::SheetDelete { id }, Some(l)) = (op, lids.as_deref_mut()) {
+                    l.retain(|(s, _), _| s != id);
+                }
                 apply_list_op(Arc::make_mut(&mut d.wb), op);
                 structural = true;
                 changed = true;
@@ -790,10 +866,23 @@ impl DocState {
             struct_log: Vec::new(),
             next_id: id_base.max(1),
             ckeys: keys.clone(),
+            lids: Lids::new(),
+            clids: Lids::new(),
             keys,
             healed: Vec::new(),
         }));
         Ok(())
+    }
+
+    /// The line ids of the local workbook and of the confirmed one, with the initial lists left
+    /// out (a test compares them across clients).
+    #[cfg(test)]
+    pub(crate) fn sync_line_ids(&self) -> Option<(Lids, Lids)> {
+        let st = self.sync.as_ref()?;
+        let trim = |l: &Lids| -> Lids {
+            l.iter().filter(|((s, r), v)| **v != LineIds::new(sync_ids::initial_id(*s, *r, 0))).map(|(k, v)| (*k, v.clone())).collect()
+        };
+        Some((trim(&st.lids), trim(&st.clids)))
     }
 
     pub fn sync_active(&self) -> bool {
@@ -807,7 +896,19 @@ impl DocState {
         if let Some(st) = self.sync.as_mut()
             && s != 0
         {
-            st.struct_log.push(Op::Lines { s, rows, at, count, insert, holes: Vec::new() });
+            // The ids the edit carries, and the local list with them.
+            let l = lids_for(&mut st.lids, s, rows);
+            let ids = if insert {
+                let (base, before) = (new_line_base(&mut st.next_id), l.id_at(at).unwrap_or(0));
+                let after = if at > 0 { l.id_at(at - 1).unwrap_or(0) } else { 0 };
+                l.insert((after != 0).then_some(after), Some(before), at, base, count);
+                LineRef { base, before, after, del: Vec::new() }
+            } else {
+                let del = l.ids_at(at, count);
+                l.delete_ids(&del);
+                LineRef { base: 0, before: 0, after: 0, del }
+            };
+            st.struct_log.push(Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids });
         }
     }
 
@@ -853,7 +954,7 @@ impl DocState {
                 // as ordinary changes.
                 let mut probe = DocState::new((*st.last).clone(), None, String::new());
                 let mut pk = before;
-                apply_to_doc(&mut probe, &ops, &mut pk, &std::collections::HashSet::new(), false);
+                apply_to_doc(&mut probe, &ops, &mut pk, None, &std::collections::HashSet::new(), false);
                 let mut renum = Vec::new();
                 let extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
                 if !extra.is_empty() && renum.is_empty() {
@@ -885,6 +986,9 @@ impl DocState {
             // My own deletion of a sheet leaves what names it dangling the same way the others'
             // replay of it does.
             for op in &ops {
+                if let Op::SheetDelete { id } = op {
+                    st.lids.retain(|(s, _), _| s != id);
+                }
                 if let Op::SheetDelete { id } = op
                     && let Some(gone) = st.last.sheets.iter().find(|x| x.sync_id == *id)
                 {
@@ -922,14 +1026,14 @@ impl DocState {
                 continue;
             }
             let none = std::collections::HashSet::new();
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, &none, false);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), &none, false);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
-            if apply_to_doc(self, &got.local, &mut st.keys, &own, true) {
+            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), &own, true) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
@@ -961,7 +1065,7 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, &std::collections::HashSet::new(), true) {
+            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, &std::collections::HashSet::new(), true) {
                 changed = true;
                 st.healed.push(format!("ops {ops:?}"));
             }

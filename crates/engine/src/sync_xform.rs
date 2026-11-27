@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
-use crate::sync::{Op, SheetId, WireFormula, host_name};
+use crate::sync::{LineRef, Op, SheetId, WireFormula, host_name};
 use crate::sync_obj::{self, ObjEdit};
 
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
@@ -64,7 +64,7 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
         return vec![];
     }
     match by {
-        Op::Lines { s, rows, at, count, insert, holes } => over_lines(x, *s, *rows, *at, *count, *insert, holes, x_later),
+        Op::Lines { s, rows, at, count, insert, holes, ids } => over_lines(x, *s, *rows, *at, *count, *insert, holes, ids, x_later),
         Op::SheetDelete { id } => match x {
             Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } if s == id => {
                 vec![]
@@ -104,7 +104,7 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], x_later: bool) -> Vec<Op> {
+fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
     if !holes.is_empty()
         && let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } = x
     {
@@ -152,7 +152,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         // What other ops see of a delete with holes: the lines it removes, upper run first.
         let mut cur = vec![x.clone()];
         for (a, n) in deleted_runs(at, count, holes).into_iter().rev() {
-            cur = cur.iter().flat_map(|o| over_lines(o, s, rows, a, n, false, &[], x_later)).collect();
+            cur = cur.iter().flat_map(|o| over_lines(o, s, rows, a, n, false, &[], &LineRef::default(), x_later)).collect();
         }
         return cur;
     }
@@ -201,10 +201,23 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         Op::Col { s: xs, i, line } if *xs == s && !rows => {
             map_line(*i, at, count, insert).map(|i| Op::Col { s: *xs, i, line: line.clone() }).into_iter().collect()
         }
-        Op::Lines { s: xs, rows: xrows, at: xa, count: xn, insert: xi, holes: xh } if *xs == s && *xrows == rows => {
+        Op::Lines { s: xs, rows: xrows, at: xa, count: xn, insert: xi, holes: xh, ids: xids } if *xs == s && *xrows == rows => {
             lines_over_lines((*xa, *xn, *xi, xh.clone()), (at, count, insert, holes.to_vec()), x_later)
                 .into_iter()
-                .map(|(a, n, h)| Op::Lines { s: *xs, rows, at: a, count: n, insert: *xi, holes: h })
+                .map(|(a, n, h)| {
+                    let mut ids = xids.clone();
+                    // Two inserts at one index: the new lines now stand next to the other's, and
+                    // the ids remember on which side (the other may be deleted by the time they
+                    // are put in the list).
+                    if *xi && insert && *xa == at && ids.base != 0 && by_ids.base != 0 {
+                        if a == *xa {
+                            ids.before = by_ids.base;
+                        } else if a == *xa + count {
+                            ids.after = by_ids.base + u64::from(count) - 1;
+                        }
+                    }
+                    Op::Lines { s: *xs, rows, at: a, count: n, insert: *xi, holes: h, ids }
+                })
                 .collect()
         }
         _ => vec![x.clone()],
@@ -467,13 +480,13 @@ mod tests {
                 }),
                 1 => {
                     let (at, n) = (r.below(len as u64 + 1) as u32, 1 + r.below(2) as u32);
-                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: true, holes: vec![] });
+                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: true, holes: vec![], ids: Default::default() });
                     len += n;
                 }
                 _ if len > 0 => {
                     let at = r.below(len as u64) as u32;
                     let n = (1 + r.below(2) as u32).min(len - at);
-                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: false, holes: vec![] });
+                    out.push(Op::Lines { s: 1, rows: true, at, count: n, insert: false, holes: vec![], ids: Default::default() });
                     len -= n;
                 }
                 _ => {}

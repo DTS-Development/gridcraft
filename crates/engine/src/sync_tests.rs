@@ -256,6 +256,8 @@ fn assert_converged(room: &mut Room, seed: u64) {
         dump(room);
     }
     let first = normalized(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
+    let mut ref_ids = None;
+    assert_eq!(crate::sync::ID_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed), 0, "seed {seed}: line ids and positions disagreed");
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
         assert_eq!(d.sync_pending(), 0, "seed {seed}: client {i} still has unconfirmed batches");
@@ -268,6 +270,22 @@ fn assert_converged(room: &mut Room, seed: u64) {
             assert!(d.sync_healed().is_empty(), "seed {seed}: client {i} was healed by the resync: {:?}", d.sync_healed());
         }
         let confirmed = d.sync_confirmed().expect("confirmed");
+        let (lids, clids) = d.sync_line_ids().expect("ids");
+        if lids != clids {
+            let show = |l: &crate::sync::Lids| {
+                let mut v: Vec<_> = l.iter().map(|(k, v)| (*k, v.debug_runs())).collect();
+                v.sort_by_key(|x| x.0);
+                v
+            };
+            let (a, b) = (show(&lids), show(&clids));
+            let diff: Vec<_> = a.iter().filter(|x| !b.contains(x)).collect();
+            let diff2: Vec<_> = b.iter().filter(|x| !a.contains(x)).collect();
+            panic!("seed {seed}: client {i} line ids differ from the confirmed ones\n local only {diff:?}\n confirmed only {diff2:?}");
+        }
+        match &ref_ids {
+            Some(r) => assert_eq!(&clids, r, "seed {seed}: client {i} line ids differ from client 0"),
+            None => ref_ids = Some(clids),
+        }
         assert_same(&normalized(&confirmed), &first, &format!("seed {seed}: client {i} confirmed differs"));
         assert_same(&normalized(&d.wb), &first, &format!("seed {seed}: client {i} local differs from confirmed"));
         let (vl, vc) = (values(&d.wb), values(&confirmed));
@@ -635,9 +653,17 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
                     let same = normalized(&room.clients[0].doc().sync_confirmed().expect("c"))
                         == normalized(&room.clients[1].doc().sync_confirmed().expect("c"))
                         && normalized(&room.clients[0].doc().wb) == normalized(&room.clients[1].doc().wb);
-                    if !healed.is_empty() || !same {
+                    let ids: Vec<_> = (0..2).map(|i| room.clients[i].doc().sync_line_ids().expect("ids")).collect();
+                    let ids_ok = ids[0] == ids[1] && ids[0].0 == ids[0].1;
+                    if !ids_ok && failures.is_empty() {
+                        let show = |l: &crate::sync::Lids| format!("{:?}", l.iter().map(|(k, v)| (k.0, k.1, v.debug_runs())).collect::<Vec<_>>());
+                        for (i, x) in ids.iter().enumerate() {
+                            eprintln!("c{i} local {} confirmed {}", show(&x.0), show(&x.1));
+                        }
+                    }
+                    if !healed.is_empty() || !same || !ids_ok {
                         failures.push(format!(
-                            "a {o1:?} then {o2:?}, b {b:?}, first {first}: healed {}",
+                            "a {o1:?} then {o2:?}, b {b:?}, first {first}: ids {ids_ok} healed {}",
                             healed.iter().map(|h| h.chars().take(500).collect::<String>()).collect::<Vec<_>>().join(" ; ")
                         ));
                     }
@@ -646,6 +672,7 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
         }
     }
     assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
+    assert_eq!(crate::sync::ID_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed), 0, "line ids and positions disagreed");
 }
 
 #[test]
@@ -707,9 +734,11 @@ fn every_pair_of_line_edits_converges_with_the_objects() {
                                         );
                                     }
                                 }
-                                if !healed.is_empty() || !same {
+                                let ids: Vec<_> = (0..2).map(|i| room.clients[i].doc().sync_line_ids().expect("ids")).collect();
+                                let ids_ok = ids[0] == ids[1] && ids[0].0 == ids[0].1;
+                                if !healed.is_empty() || !same || !ids_ok {
                                     failures.push(format!(
-                                        "rows {rows} ins {ia}/{ib} a {a}x{na} b {b}x{nb} first {first}: healed {}",
+                                        "rows {rows} ids {ids_ok} ins {ia}/{ib} a {a}x{na} b {b}x{nb} first {first}: healed {}",
                                         healed.iter().map(|h| h.chars().take(700).collect::<String>()).collect::<Vec<_>>().join(" ; ")
                                     ));
                                 }

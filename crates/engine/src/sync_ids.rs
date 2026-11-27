@@ -41,6 +41,15 @@ impl LineIds {
         self.runs.len()
     }
 
+    /// The runs as `(first id - initial, len, alive)`, for test output.
+    #[cfg(test)]
+    pub fn debug_runs(&self) -> Vec<(i64, u32, bool)> {
+        self.runs
+            .iter()
+            .map(|r| (if r.id >> 63 == 1 { -((r.id >> 22) as i64 & 0xfff) } else { (r.id & 0x1f_ffff) as i64 }, r.len.min(99), r.alive))
+            .collect()
+    }
+
     /// Where the alive line `pos` stands.
     fn spot_of_alive(&self, pos: u32) -> Option<Spot> {
         let mut left = pos;
@@ -99,6 +108,9 @@ impl LineIds {
         if off == 0 {
             return i;
         }
+        if off >= self.runs[i].len {
+            return i + 1;
+        }
         let r = self.runs[i].clone();
         self.runs[i].len = off;
         self.runs.insert(i + 1, Run { id: r.id + u64::from(off), len: r.len - off, alive: r.alive });
@@ -140,22 +152,24 @@ impl LineIds {
         self.compact();
     }
 
-    /// Puts `count` new alive lines (ids from `base`) in. The author saw them just before the line
-    /// `before` (`None`: at the end); `pos` is where they stand among the alive lines now, which
-    /// the ordering of the edits has settled. They go ahead of whichever of the two comes first in
-    /// the list, so they follow any dead lines in front of it.
-    pub fn insert(&mut self, before: Option<u64>, pos: u32, base: u64, count: u32) {
+    /// Puts `count` new alive lines (ids from `base`) in at alive position `pos`, which the
+    /// ordering of the edits has settled. `after` and `before` are the lines the author saw on
+    /// either side. Dead lines can stand between the alive neighbours (the gap): the new lines go
+    /// right behind `after` when it is there, else right in front of `before` when that is there,
+    /// else (concurrent lines already gone) in front of them all, where the position rule puts a
+    /// later edit among lines that are still alive.
+    pub fn insert(&mut self, after: Option<u64>, before: Option<u64>, pos: u32, base: u64, count: u32) {
         if count == 0 {
             return;
         }
-        let by_pos = self.spot_of_alive(pos);
-        let by_id = before.and_then(|id| self.spot_of(id));
-        let spot = match (by_pos, by_id) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => (self.runs.len(), 0),
+        let at = if let Some(spot) = before.and_then(|id| self.spot_of(id)) {
+            self.cut(spot)
+        } else if let Some((k, o)) = after.and_then(|id| self.spot_of(id)) {
+            self.cut((k, o + 1))
+        } else {
+            let spot = self.spot_of_alive(pos).unwrap_or((self.runs.len(), 0));
+            self.cut(spot)
         };
-        let at = if spot.0 >= self.runs.len() { spot.0 } else { self.cut(spot) };
         self.runs.insert(at, Run { id: base, len: count, alive: true });
         self.compact();
     }
@@ -196,14 +210,14 @@ mod tests {
         // The author put a line before row 2 (id 2); someone deleted row 2 first.
         let mut l = ids();
         l.delete_ids(&[(id(2), 1)]);
-        l.insert(Some(id(2)), 2, 100, 1);
+        l.insert(Some(id(1)), Some(id(2)), 2, 100, 1);
         // Row 2 is dead; the new line is in front of it, after row 1.
         assert_eq!(l.id_at(2), Some(100));
         assert_eq!(l.id_at(3), Some(id(3)));
         assert_eq!(l.rank(id(2)), Some((3, false)));
         // The other order: the insert first, then the delete.
         let mut m = ids();
-        m.insert(Some(id(2)), 2, 100, 1);
+        m.insert(Some(id(1)), Some(id(2)), 2, 100, 1);
         m.delete_ids(&[(id(2), 1)]);
         assert_eq!(l, m);
     }
@@ -213,11 +227,11 @@ mod tests {
         // The author put a line before row 3 (id 3), so after row 2; row 2 is deleted.
         let mut l = ids();
         l.delete_ids(&[(id(2), 1)]);
-        l.insert(Some(id(3)), 2, 100, 1);
+        l.insert(Some(id(2)), Some(id(3)), 2, 100, 1);
         assert_eq!(l.rank(id(2)), Some((2, false)));
         assert_eq!(l.id_at(2), Some(100));
         let mut m = ids();
-        m.insert(Some(id(3)), 3, 100, 1);
+        m.insert(Some(id(2)), Some(id(3)), 3, 100, 1);
         m.delete_ids(&[(id(2), 1)]);
         assert_eq!(l, m);
     }
@@ -226,7 +240,7 @@ mod tests {
     fn a_delete_does_not_take_a_line_put_in_the_middle_of_its_span() {
         let mut l = ids();
         let span = l.ids_at(1, 3);
-        l.insert(Some(id(2)), 2, 100, 1);
+        l.insert(Some(id(1)), Some(id(2)), 2, 100, 1);
         l.delete_ids(&span);
         assert_eq!(l.id_at(0), Some(id(0)));
         assert_eq!(l.id_at(1), Some(100));
@@ -236,9 +250,9 @@ mod tests {
     #[test]
     fn two_inserts_in_one_gap_stand_in_the_order_of_their_positions() {
         let mut l = ids();
-        l.insert(Some(id(1)), 1, 100, 1);
+        l.insert(Some(id(0)), Some(id(1)), 1, 100, 1);
         // The second author saw the same gap; the ordering put it after the first.
-        l.insert(Some(id(1)), 2, 200, 1);
+        l.insert(Some(id(0)), Some(id(1)), 2, 200, 1);
         assert_eq!((l.id_at(1), l.id_at(2), l.id_at(3)), (Some(100), Some(200), Some(id(1))));
     }
 
@@ -246,7 +260,7 @@ mod tests {
     fn many_edits_keep_a_few_runs() {
         let mut l = ids();
         for i in 0..1000u32 {
-            l.insert(None, i + 1, 1_000 + u64::from(i), 1);
+            l.insert(None, None, i + 1, 1_000 + u64::from(i), 1);
         }
         l.delete_ids(&l.ids_at(0, 500));
         assert!(l.run_count() < 10, "{}", l.run_count());
