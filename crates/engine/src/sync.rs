@@ -1177,6 +1177,7 @@ impl DocState {
                 }
                 let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == csh.sync_id) else { continue };
                 for kind in sync_obj::ALL {
+                    let local_keys = st.keys.get(&(csh.sync_id, kind)).cloned();
                     if let Some(k) = st.ckeys.get(&(csh.sync_id, kind)) {
                         st.keys.insert((csh.sync_id, kind), k.clone());
                     } else {
@@ -1185,9 +1186,29 @@ impl DocState {
                     if !kind.same(&self.wb.sheets[si], csh) {
                         {
                             let (l, r) = (kind.items(&self.wb.sheets[si]), kind.items(csh));
-                            let why: Vec<String> = (0..l.len().max(r.len()))
-                                .filter(|i| l.get(*i) != r.get(*i))
-                                .map(|i| match (l.get(i), r.get(i)) {
+                            // Pair by object key when both lists carry them (else by position), so a
+                            // shifted list does not look like a field difference.
+                            let ck = st.ckeys.get(&(csh.sync_id, kind));
+                            let pairs: Vec<(String, Option<&Json>, Option<&Json>)> = match (&local_keys, ck) {
+                                (Some(lk), Some(ck)) if lk.len() == l.len() && ck.len() == r.len() => {
+                                    let mut all: Vec<u64> = lk.clone();
+                                    all.extend(ck.iter().filter(|k| !lk.contains(k)));
+                                    all.iter()
+                                        .map(|k| {
+                                            (
+                                                format!("key{k}"),
+                                                lk.iter().position(|x| x == k).and_then(|i| l.get(i)),
+                                                ck.iter().position(|x| x == k).and_then(|i| r.get(i)),
+                                            )
+                                        })
+                                        .collect()
+                                }
+                                _ => (0..l.len().max(r.len())).map(|i| (i.to_string(), l.get(i), r.get(i))).collect(),
+                            };
+                            let why: Vec<String> = pairs
+                                .into_iter()
+                                .filter(|(_, a, b)| a != b)
+                                .map(|(i, a, b)| match (a, b) {
                                     (Some(a), Some(b)) => {
                                         fn leaves(path: String, a: &Json, b: &Json, out: &mut Vec<String>) {
                                             match (a, b) {
