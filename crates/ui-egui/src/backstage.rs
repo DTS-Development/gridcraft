@@ -382,6 +382,7 @@ fn recent_list(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Ou
             t.text_dim,
         );
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let now = crate::now_ms() / 1000.0;
     for path in app.ui.recent.iter().take(limit).cloned().collect::<Vec<_>>() {
         let (name, folder) = split_path(&path);
@@ -399,8 +400,13 @@ fn recent_list(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Ou
         text.text(pos2(rect.left() + 42.0, rect.center().y + 9.0), Align2::LEFT_CENTER, &folder, theme::ui_font(11.5), t.text_dim);
         if modified_w > 0.0 {
             let (words, color) = match known.get(&path) {
+                #[cfg(not(target_arch = "wasm32"))]
                 Some(Modified::At(seconds)) => (age(lang, now - seconds), t.text_dim),
+                #[cfg(not(target_arch = "wasm32"))]
                 Some(Modified::Unknown) => (lang.tr("Not available").to_string(), t.text_disabled),
+                // The web build never learns a time (`ask` has no file system), so there is no answer to show.
+                #[cfg(target_arch = "wasm32")]
+                Some(never) => match *never {},
                 None => (String::new(), t.text_dim),
             };
             p.text(pos2(rect.right() - modified_w, rect.center().y), Align2::LEFT_CENTER, words, theme::ui_font(12.0), color);
@@ -421,8 +427,10 @@ fn recent_list(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Ou
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Modified {
     /// When it was last changed, in seconds since 1970.
+    #[cfg(not(target_arch = "wasm32"))]
     At(f64),
     /// It can't be reached: moved, deleted, or on a drive that is away.
+    #[cfg(not(target_arch = "wasm32"))]
     Unknown,
 }
 
@@ -486,6 +494,7 @@ fn ask(_ctx: egui::Context, _paths: Vec<String>, _found: Arc<Mutex<HashMap<Strin
 /// How long ago, in words. The clock's time zone isn't known here, so the list tells ages rather
 /// than dates, which could be a day out. From two days on the counts are never one, so each
 /// language needs one form of "days", "weeks", "months" and "years".
+#[cfg(not(target_arch = "wasm32"))]
 fn age(lang: Language, seconds: f64) -> String {
     const DAY: f64 = 86_400.0;
     let s = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
@@ -1025,6 +1034,7 @@ fn options(app: &mut SheetApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn ages_are_told_in_words() {
         const DAY: f64 = 86_400.0;
@@ -1067,6 +1077,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_recent_list_learns_when_its_files_were_last_changed() {
         let dir = std::env::temp_dir().join(format!("gridcraft-recent-files-{}", std::process::id()));

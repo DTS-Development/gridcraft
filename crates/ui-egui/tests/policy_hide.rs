@@ -116,3 +116,14 @@ fn keys_and_scripts_that_reach_a_hidden_command_are_still_refused() {
     assert!(h.state_mut().run("home.bold", json!({})).is_err());
     assert!(h.state_mut().run("home.italic", json!({})).is_ok());
 }
+
+#[test]
+fn a_policy_change_is_seen_through_the_memo() {
+    let h = harness(true, &[("insert.pivotTable", false)]);
+    // Asked twice (the second answer comes from the memo), then the parent sends a new policy.
+    assert!(h.state().policy_hidden("insert.pivotTable") && h.state().policy_hidden("insert.pivotTable"));
+    assert!(h.state().switched_off("insert.pivotTable"));
+    h.state().session.set_policy(&[("insert.table".to_string(), false)]);
+    assert!(!h.state().policy_hidden("insert.pivotTable") && !h.state().switched_off("insert.pivotTable"));
+    assert!(h.state().policy_hidden("insert.table") && h.state().switched_off("insert.table"));
+}

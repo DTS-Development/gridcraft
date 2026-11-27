@@ -391,6 +391,10 @@ pub struct SheetApp {
     pub ribbon_controls: Vec<(egui::Rect, bool)>,
     /// The separators between the groups of the last ribbon drawn (a group the policy emptied leaves none).
     pub ribbon_separators: Vec<egui::Rect>,
+    /// What the policy says of each control id, `(hidden, switched off)`, kept until the policy's
+    /// version changes: the ribbon asks for every control every frame, and the answer needs a scan of
+    /// the command lists and the policy's lock.
+    policy_memo: std::cell::RefCell<(u64, std::collections::HashMap<String, (bool, bool)>)>,
     /// The last ribbon drawn was wider than its card (some controls are scrolled out of sight).
     pub ribbon_overflow: bool,
     /// A host open waiting behind a password prompt: the policy to put back if the prompt is cancelled
@@ -462,6 +466,7 @@ impl SheetApp {
             ribbon_dimmed: Vec::new(),
             ribbon_controls: Vec::new(),
             ribbon_separators: Vec::new(),
+            policy_memo: Default::default(),
             ribbon_overflow: false,
             password_restore: None,
             control_rx: None,
@@ -519,18 +524,36 @@ impl SheetApp {
     /// the ribbon, the menus and the cell menu, not drawn dimmed. A shortcut or script that
     /// reaches it is still refused by [`Self::run`]. Always false outside the host lock.
     pub fn policy_hidden(&self, id: &str) -> bool {
-        self.host_locked()
-            && match id.strip_prefix("dialog:") {
-                Some(name) => dialog_switch(name, &Json::Null).is_some_and(|c| !self.allowed(c)),
-                None => host_lock::grade(id).is_some() && !self.allowed(id),
-            }
+        self.host_locked() && self.policy_verdict(id).0
     }
 
     /// Is `id` a command of the host-locked app that is off now (so its control is shown dimmed)?
     pub fn switched_off(&self, id: &str) -> bool {
         // A read-only document refuses its edit commands (silently), so their buttons are washed out too.
         let read_only_off = self.session.read_only() && read_only_dims(id);
-        self.host_locked() && ((host_lock::grade(id).is_some() && !self.allowed(id)) || read_only_off)
+        self.host_locked() && (self.policy_verdict(id).1 || read_only_off)
+    }
+
+    /// `(hidden, switched off)` for `id` under the policy now in force, from the memo while the policy
+    /// is unchanged. Only meaningful when host-locked.
+    fn policy_verdict(&self, id: &str) -> (bool, bool) {
+        let Some(policy) = self.session.host_policy() else { return (false, false) };
+        let version = policy.version();
+        let mut memo = self.policy_memo.borrow_mut();
+        if memo.0 != version {
+            memo.0 = version;
+            memo.1.clear();
+        }
+        if let Some(v) = memo.1.get(id) {
+            return *v;
+        }
+        let off = host_lock::grade(id).is_some() && !host_lock::enabled(Some(&policy), id);
+        let hidden = match id.strip_prefix("dialog:") {
+            Some(name) => dialog_switch(name, &Json::Null).is_some_and(|c| !host_lock::enabled(Some(&policy), c)),
+            None => off,
+        };
+        memo.1.insert(id.to_string(), (hidden, off));
+        (hidden, off)
     }
 
     /// Is the text label beside a control washed out too? Only in a read-only document: an editable one
