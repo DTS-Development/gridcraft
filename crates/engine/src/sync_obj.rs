@@ -64,6 +64,10 @@ pub enum ObjEdit {
     Put {
         item: Json,
         props: Option<Vec<String>>,
+        /// The ids of the lines the object's range ends stand on (4 per range: row start, row
+        /// end, column start, column end; 0 = unknown), for the kinds whose ends are ids.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ends: Vec<u64>,
     },
     Del,
 }
@@ -369,7 +373,7 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
             items.remove(p);
             ks.remove(p);
         }
-        ObjEdit::Put { item, props: None } => {
+        ObjEdit::Put { item, props: None, .. } => {
             let mut item = item.clone();
             from_wire(kind, &mut item, wb);
             fit_far(sh, kind, &mut item);
@@ -393,7 +397,7 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
                 }
             }
         }
-        ObjEdit::Put { item, props: Some(props) } => {
+        ObjEdit::Put { item, props: Some(props), .. } => {
             let Some(p) = at else { return false };
             let mut item = item.clone();
             from_wire(kind, &mut item, wb);
@@ -511,7 +515,7 @@ pub fn diff(
                     add_far(sh, kind, &mut item);
                     changed.push("far".into());
                 }
-                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed) } });
+                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed), ends: Vec::new() } });
             }
         }
         for (i, u) in used.iter().enumerate() {
@@ -536,7 +540,7 @@ pub fn diff(
                         renum.push(Renum::Id(sid, kind, old, new));
                     }
                     add_far(sh, kind, &mut item);
-                    ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None } });
+                    ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None, ends: Vec::new() } });
                     k
                 }
             };

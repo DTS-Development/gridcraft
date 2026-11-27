@@ -11,6 +11,7 @@ use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
 use crate::sync::{LineRef, Op, SheetId, WireFormula, host_name};
+use crate::sync_dead;
 use crate::sync_obj::{self, ObjEdit};
 
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
@@ -31,7 +32,7 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             }
             (Op::Prop { s, p }, Op::Prop { s: s2, p: p2 }) if s == s2 && p.slot() == p2.slot() => return vec![],
             (
-                Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: Some(mine) } },
+                Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: Some(mine), ends } },
                 Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Put { props: Some(theirs), .. } },
             ) if s == s2 && kind == k2 && key == key2 => {
                 // Of one property the later write wins; other properties of the object both stay.
@@ -39,13 +40,16 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                 return if keep.is_empty() {
                     vec![]
                 } else {
-                    vec![Op::Obj { s: *s, kind: *kind, key: *key, edit: ObjEdit::Put { item: item.clone(), props: Some(keep) } }]
+                    {
+                        let ends = if keep.iter().any(|p| sync_dead::is_range_field(p)) { ends.clone() } else { Vec::new() };
+                        vec![Op::Obj { s: *s, kind: *kind, key: *key, edit: ObjEdit::Put { item: item.clone(), props: Some(keep), ends } }]
+                    }
                 };
             }
             // A note or link put on one cell twice: the later one stays.
             (
-                Op::Obj { s, kind, edit: ObjEdit::Put { item, props: None }, .. },
-                Op::Obj { s: s2, kind: k2, edit: ObjEdit::Put { item: other, props: None }, .. },
+                Op::Obj { s, kind, edit: ObjEdit::Put { item, props: None, .. }, .. },
+                Op::Obj { s: s2, kind: k2, edit: ObjEdit::Put { item: other, props: None, .. }, .. },
             ) if s == s2 && kind == k2 && kind.at_keyed() && item.get("at") == other.get("at") => return vec![],
             (Op::Cells { s, items }, Op::Cells { s: s2, items: other }) if s == s2 => {
                 let taken: HashSet<(u32, u32)> = other.iter().map(|(r, c, _)| (*r, *c)).collect();
@@ -105,9 +109,42 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 
 #[allow(clippy::too_many_arguments)]
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
-    if !holes.is_empty()
-        && let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } = x
+    // A change to something other than where a range object is stands whether or not the range
+    // goes: the object may only be hidden (its ends are ids), and the change must reach it.
+    if let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props: Some(p), ends } } = x
+        && ends.is_empty()
+        && sync_dead::is_range_kind(*kind)
+        && !p.iter().any(|f| sync_dead::is_range_field(f))
     {
+        let mut item = item.clone();
+        let axis = if rows { Axis::Rows } else { Axis::Cols };
+        // The item moves as it would (a table's columns follow an insert), but it is not dropped when its range goes.
+        if holes.is_empty() {
+            sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
+            if *xs == s
+                && let Some(m) = sync_obj::shift_item(*kind, &item, rows, at, count, insert)
+            {
+                item = m;
+            }
+        } else {
+            let keep = Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() };
+            sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
+            let held: u32 = holes.iter().map(|h| h.1).sum();
+            if *xs == s
+                && let Some(m) =
+                    sync_obj::shift_item(*kind, &item, rows, at, count, false).and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true))
+            {
+                item = m;
+            }
+        }
+        return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: Some(p.clone()), ends: Vec::new() } }];
+    }
+    if !holes.is_empty()
+        && let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props, ends } } = x
+    {
+        if !ends.is_empty() {
+            return vec![x.clone()];
+        }
         {
             // An object sees it as the replay does: the whole span goes, then the lines that
             // stand in it are put in again at its start.
@@ -121,7 +158,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     None => return vec![],
                 }
             }
-            return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } }];
+            return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone() } }];
         }
     }
     if !holes.is_empty()
@@ -181,7 +218,11 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             }
             if out.is_empty() { vec![] } else { vec![Op::Cells { s: *xs, items: out }] }
         }
-        Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props } } => {
+        Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props, ends } } => {
+            // The ends of a range stand on line ids: no line edit moves them as numbers.
+            if !ends.is_empty() {
+                return vec![x.clone()];
+            }
             let mut item = item.clone();
             if *xs != s {
                 // Only the formulas of a chart or sparkline can point at the sheet that changed.
@@ -193,7 +234,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     None => return vec![],
                 }
             }
-            vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone() } }]
+            vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: Vec::new() } }]
         }
         Op::Row { s: xs, i, line } if *xs == s && rows => {
             map_line(*i, at, count, insert).map(|i| Op::Row { s: *xs, i, line: line.clone() }).into_iter().collect()

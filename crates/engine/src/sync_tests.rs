@@ -265,7 +265,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
         // The resync at an idle moment is a safety net: the ops alone must have made them equal.
         if std::env::var_os("SYNC_HEAL_REPORT").is_some() {
             for h in d.sync_healed() {
-                eprintln!("HEAL seed {seed} client {i}: {}", h.chars().take(1500).collect::<String>());
+                eprintln!("HEAL seed {seed} client {i}: {}", h.chars().skip(1500).take(2500).collect::<String>());
             }
         } else if std::env::var_os("SYNC_STRICT").is_some() {
             assert!(d.sync_healed().is_empty(), "seed {seed}: client {i} was healed by the resync: {:?}", d.sync_healed());
@@ -779,7 +779,12 @@ fn dead_start_after_a_concurrent_insert_and_delete_agree() {
         let show = |room: &mut Room, i: usize| {
             let d = room.clients[i].doc();
             let cf = |wb: &Workbook| format!("{:?}", wb.sheets[0].cond_formats.iter().map(|c| c.ranges.clone()).collect::<Vec<_>>());
-            format!("c{i} local {} confirmed {} healed {:?}", cf(&d.wb), cf(&d.sync_confirmed().expect("c")), d.sync_healed().iter().map(|h| h.chars().take(300).collect::<String>()).collect::<Vec<_>>())
+            format!(
+                "c{i} local {} confirmed {} healed {:?}",
+                cf(&d.wb),
+                cf(&d.sync_confirmed().expect("c")),
+                d.sync_healed().iter().map(|h| h.chars().take(300).collect::<String>()).collect::<Vec<_>>()
+            )
         };
         let (s0, s1) = (show(&mut room, 0), show(&mut room, 1));
         eprintln!("first {first}: {s0} | {s1}");
@@ -789,25 +794,25 @@ fn dead_start_after_a_concurrent_insert_and_delete_agree() {
     }
 }
 
+/// A column inserted in a table while another person deletes the table's columns: the table is
+/// hidden for the one and gets the change for the other, and both end with the same columns.
 #[test]
-fn dbg_table_end() {
+fn a_table_change_reaches_a_table_whose_range_is_deleted() {
     for first in [0usize, 1] {
         let mut room = Room::new(2);
         let ex = |room: &mut Room, i: usize, c: &str, p: serde_json::Value| room.clients[i].s.execute(c, p).expect("run");
-        ex(&mut room, 0, "home.deleteRows", json!({"rows": "2:3"}));
-        ex(&mut room, 0, "home.insertRows", json!({"rows": "2:2"}));
-        ex(&mut room, 1, "home.insertRows", json!({"rows": "2:2"}));
+        ex(&mut room, 0, "home.insertColumns", json!({"cols": "H:H"}));
+        ex(&mut room, 1, "home.deleteColumns", json!({"cols": "G:H"}));
         room.flush(first);
         room.flush(1 - first);
         room.settle();
-        for (from, _seq, base, ops) in &room.server.log {
-            eprintln!("LOG from {from} base {base} {}", format!("{ops:?}").chars().take(900).collect::<String>());
-        }
+        let cols =
+            |wb: &Workbook| wb.sheets[0].tables.iter().map(|t| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
         for i in 0..2 {
             let d = room.clients[i].doc();
-            let t = |wb: &Workbook| format!("{:?}", wb.sheets[0].tables.iter().map(|t| (t.range.start.row, t.range.end.row)).collect::<Vec<_>>());
-            eprintln!("first {first} c{i} local {} confirmed {} ids {:?} healed {:?}", t(&d.wb), t(&d.sync_confirmed().expect("c")), d.sync_line_ids().map(|l| l.0.iter().map(|(k, v)| (k.0, k.1, v.debug_runs())).collect::<Vec<_>>()), d.sync_healed().len());
-            eprintln!("   deads {}", d.sync_deads_debug());
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            assert_eq!(cols(&d.wb), cols(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
         }
+        assert_eq!(cols(&room.clients[0].doc().wb), cols(&room.clients[1].doc().wb), "first {first}");
     }
 }

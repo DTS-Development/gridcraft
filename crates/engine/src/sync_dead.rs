@@ -20,8 +20,9 @@ use serde_json::Value as Json;
 
 use gridcraft_model::{Anchor, AnchorMode, Sheet};
 
-use crate::sync::{Lids, SheetId, lids_for};
-use crate::sync_obj::ObjKind;
+use crate::sync::{Lids, SheetId};
+use crate::sync_ids::{LineIds, initial_id};
+use crate::sync_obj::{ObjEdit, ObjKind};
 
 /// One end of a range: the line's number while it is alive, its id once it is deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,8 +153,13 @@ impl LineOp<'_> {
     }
 }
 
+/// The id list of a sheet's rows or columns (the starting one when nothing was edited).
+fn lids_of(l: &Lids, s: SheetId, rows: bool) -> LineIds {
+    l.get(&(s, rows)).cloned().unwrap_or_else(|| LineIds::new(initial_id(s, rows, 0)))
+}
+
 /// The number a dead end stands for: a start on the alive line behind it, an end before.
-fn resolve(e: End, is_end: bool, l: &crate::sync_ids::LineIds) -> Option<i64> {
+fn resolve(e: End, is_end: bool, l: &LineIds) -> Option<i64> {
     match e {
         End::At(v) => Some(i64::from(v)),
         End::Dead(id) => {
@@ -217,7 +223,14 @@ pub struct Lines<'a> {
 impl Lines<'_> {
     /// Moves the objects of one kind over `op`. `shift` is the plain move of one item (what the
     /// command does: `None` when it removes the object).
-    pub fn step(&mut self, kind: ObjKind, cur: Vec<(u64, Json)>, op: &LineOp, pre: Option<&Sheet>, shift: &dyn Fn(&Json) -> Option<Json>) -> Vec<(u64, Json)> {
+    pub fn step(
+        &mut self,
+        kind: ObjKind,
+        cur: Vec<(u64, Json)>,
+        op: &LineOp,
+        pre: Option<&Sheet>,
+        shift: &dyn Fn(&Json) -> Option<Json>,
+    ) -> Vec<(u64, Json)> {
         let mut out = Vec::with_capacity(cur.len());
         let mut seen = Vec::new();
         for (k, it) in cur {
@@ -255,8 +268,12 @@ impl Lines<'_> {
             }
         }
         // The hidden ones move too.
-        let hidden: Vec<(SheetId, ObjKind, u64)> =
-            self.deads.iter().filter(|(rk, r)| rk.0 == op.s && rk.1 == kind && r.hidden.is_some() && !seen.contains(&rk.2)).map(|(rk, _)| *rk).collect();
+        let hidden: Vec<(SheetId, ObjKind, u64)> = self
+            .deads
+            .iter()
+            .filter(|(rk, r)| rk.0 == op.s && rk.1 == kind && r.hidden.is_some() && !seen.contains(&rk.2))
+            .map(|(rk, _)| *rk)
+            .collect();
         for rk in hidden {
             if let Some(rec) = self.deads.get_mut(&rk) {
                 rec.parts.iter_mut().for_each(|p| {
@@ -273,10 +290,10 @@ impl Lines<'_> {
         let keys: Vec<u64> = self.deads.keys().filter(|rk| rk.0 == s && rk.1 == kind).map(|rk| rk.2).collect();
         let mut keys = keys;
         keys.sort_unstable();
+        let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
         for k in keys {
             let rk = (s, kind, k);
             let Some(rec) = self.deads.get(&rk).cloned() else { continue };
-            let (rl, cl) = (lids_for(lids, s, true).clone(), lids_for(lids, s, false).clone());
             let mut shown = Vec::new();
             for p in &rec.parts {
                 let (Some(rs), Some(re), Some(cs), Some(ce)) =
@@ -323,7 +340,7 @@ impl Lines<'_> {
     /// [`finish`](Lines::finish) for the floating objects: the cell, and the size they have when
     /// they follow the cells, worked out from the line ids on the sheet as the edit left it.
     pub fn finish_floats(&mut self, s: SheetId, kind: ObjKind, mut cur: Vec<(u64, Json)>, lids: &mut Lids, sh: &Sheet) -> Vec<(u64, Json)> {
-        let (rl, cl) = (lids_for(lids, s, true).clone(), lids_for(lids, s, false).clone());
+        let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
         for (k, it) in cur.iter_mut() {
             let Some(rec) = self.deads.get(&(s, kind, *k)) else { continue };
             let (Some(p), Some((tdx, tdy, size))) = (rec.parts.first(), rec.float) else { continue };
@@ -348,4 +365,105 @@ impl Lines<'_> {
         }
         cur
     }
+}
+
+/// An object op against the records: what it does to them. Returns whether it was all there was
+/// to do (the object is hidden: it is changed or removed here, not in the sheet).
+/// The properties that hold an object's position.
+pub fn is_range_field(p: &str) -> bool {
+    matches!(p, "range" | "ranges" | "start" | "end" | "anchor")
+}
+
+pub fn note_obj(deads: &mut Deads, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit) -> bool {
+    let rk = (s, kind, key);
+    let Some(rec) = deads.get_mut(&rk) else { return false };
+    let hidden = rec.hidden.is_some();
+    match edit {
+        ObjEdit::Del => {
+            deads.remove(&rk);
+            hidden
+        }
+        ObjEdit::Put { props: None, .. } => {
+            deads.remove(&rk);
+            false
+        }
+        ObjEdit::Put { item, props: Some(props), ends } => {
+            // With ends the record is made again from them.
+            let moves = ends.is_empty() && props.iter().any(|p| is_range_field(p));
+            if let (true, Some(h)) = (hidden, rec.hidden.as_mut()) {
+                // A change to a hidden object sticks: it can come back.
+                if let (Some(dst), Some(src)) = (h.as_object_mut(), item.as_object()) {
+                    for name in props {
+                        match src.get(name) {
+                            Some(v) => {
+                                dst.insert(name.clone(), v.clone());
+                            }
+                            None => {
+                                dst.remove(name);
+                            }
+                        }
+                    }
+                }
+                if moves {
+                    deads.remove(&rk);
+                }
+                return true;
+            }
+            if moves {
+                deads.remove(&rk);
+            }
+            false
+        }
+    }
+}
+
+/// The ids of the lines an object's range ends stand on, in the order of its ranges (row start,
+/// row end, column start, column end); empty when the object has no such ranges or a line has no id.
+pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids) -> Vec<u64> {
+    let Some(parts) = read_parts(kind, item) else { return Vec::new() };
+    let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+    let mut out = Vec::with_capacity(parts.len() * 4);
+    for [rs, re, cs, ce] in parts {
+        let ids = [rl.id_at(rs), rl.id_at(re), cl.id_at(cs), cl.id_at(ce)];
+        if ids.iter().any(Option::is_none) {
+            return Vec::new();
+        }
+        out.extend(ids.into_iter().flatten());
+    }
+    out
+}
+
+/// Works an object's ranges out from the ids its op carried: ends on alive lines are those
+/// lines' places, ends on dead lines are kept as such (the object is hidden when nothing is left).
+pub fn apply_ends(deads: &mut Deads, lids: &mut Lids, s: SheetId, kind: ObjKind, key: u64, ends: &[u64], cur: Vec<(u64, Json)>) -> Vec<(u64, Json)> {
+    let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+    let end = |id: u64, l: &LineIds| match l.rank(id) {
+        Some((n, true)) => End::At(n),
+        _ => End::Dead(id),
+    };
+    let parts: Vec<Part> = ends.as_chunks::<4>().0.iter().map(|c| [[end(c[0], &rl), end(c[1], &rl)], [end(c[2], &cl), end(c[3], &cl)]]).collect();
+    let rk = (s, kind, key);
+    let dead = parts.iter().flatten().flatten().any(|e| matches!(e, End::Dead(_)));
+    let hidden = deads.get(&rk).and_then(|r| r.hidden.clone());
+    if !dead && hidden.is_none() {
+        deads.remove(&rk);
+    } else {
+        deads.insert(rk, Rec { parts, hidden, float: None });
+    }
+    // Plain ends are numbers already in the item (the ones the author's numbers moved to)
+    // unless a record exists: the ids' ranks are what they are.
+    let mut cur = cur;
+    if !dead && let Some((_, it)) = cur.iter_mut().find(|(k, _)| *k == key) {
+        let shown: Vec<[i64; 4]> = ends
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|c| Some([rl.rank(c[0])?.0, rl.rank(c[1])?.0, cl.rank(c[2])?.0, cl.rank(c[3])?.0].map(i64::from)))
+            .collect();
+        write_parts(kind, it, &shown);
+    }
+    if deads.contains_key(&rk) {
+        return Lines { deads }.finish(s, kind, cur, lids);
+    }
+    cur
 }
