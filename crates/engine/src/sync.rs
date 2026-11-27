@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::DocState;
+use crate::sync_dead::{self, Deads};
 use crate::sync_ids::{self, LineIds};
 use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
 
@@ -252,6 +253,9 @@ pub struct SyncState {
     /// The line ids of the local workbook and of the confirmed one.
     lids: Lids,
     clids: Lids,
+    /// The ranges of objects that lost an end, local and confirmed.
+    deads: Deads,
+    cdeads: Deads,
     /// How often the dead lines' order was aligned to the confirmed one ("metadata alignment").
     id_aligned: u64,
     /// What the idle resync had to change (it should find nothing: tests check it).
@@ -688,6 +692,7 @@ fn apply_to_doc(
     ops: &[Op],
     keys: &mut Keys,
     mut lids: Option<&mut Lids>,
+    mut deads: Option<&mut Deads>,
     own: &std::collections::HashSet<u64>,
     calc: bool,
 ) -> bool {
@@ -731,11 +736,15 @@ fn apply_to_doc(
                 // it come back at its start (so the ranges that ended in it end before them).
                 let held: u32 = holes.iter().map(|h| h.1).sum();
                 // The ids: an insert puts its new ids in, a delete marks the ids it names.
+                let mut span_ids: Vec<(u64, u32)> = Vec::new();
                 if let Some(lids) = lids.as_deref_mut() {
                     if std::env::var_os("SYNC_IDTRACE").is_some() {
                         eprintln!("apply uid{} s{s} rows{rows} at {at} n {count} ins {insert} ids {lref:?} calc {calc}", d.uid);
                     }
                     let l = lids_for(lids, *s, *rows);
+                    if !*insert {
+                        span_ids = l.ids_at(*at, *count);
+                    }
                     if *insert {
                         if lref.base != 0 {
                             l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count);
@@ -758,19 +767,37 @@ fn apply_to_doc(
                     }
                 }
                 let stash = if *insert || holes.is_empty() { None } else { Some(stash_holes(&d.wb, si, *rows, *at, holes)) };
-                // Which objects the edit leaves, under which keys.
-                let left: Vec<(ObjKind, Vec<u64>)> = sync_obj::ALL
-                    .iter()
-                    .map(|kind| {
+                // Which objects the edit leaves, under which keys (and with which ranges: the
+                // ones that lost an end go by the line ids).
+                let op_view = sync_dead::LineOp { s: *s, rows: *rows, at: *at, count: *count, insert: *insert, holes, span: &span_ids };
+                let mut left: Vec<(ObjKind, Vec<(u64, Json)>)> = Vec::new();
+                for kind in &sync_obj::ALL {
+                    {
                         let items = d.wb.sheets.get(si).map(|sh| kind.items(sh)).unwrap_or_default();
                         let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
-                        let mut kept = sync_obj::survivors(ks.into_iter().zip(items).collect(), *kind, *rows, *at, *count, *insert);
-                        if held > 0 {
-                            kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
-                        }
-                        (*kind, kept.into_iter().map(|(k, _)| k).collect())
-                    })
-                    .collect();
+                        let cur: Vec<(u64, Json)> = ks.into_iter().zip(items).collect();
+                        let shift = |it: &Json| {
+                            let mut kept = sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert);
+                            if held > 0 {
+                                kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
+                            }
+                            kept.into_iter().next().map(|x| x.1)
+                        };
+                        let kept = match (deads.as_deref_mut(), lids.as_deref_mut()) {
+                            (Some(dd), Some(ll)) if sync_dead::is_range_kind(*kind) => {
+                                let mut lines = sync_dead::Lines { deads: dd };
+                                let moved = lines.step(*kind, cur, &op_view, d.wb.sheets.get(si).map(|x| &**x), &shift);
+                                lines.finish(*s, *kind, moved, ll)
+                            }
+                            (Some(dd), Some(_)) if sync_dead::is_float_kind(*kind) => {
+                                // Finished below, on the sheet as the edit leaves it.
+                                sync_dead::Lines { deads: dd }.step(*kind, cur, &op_view, d.wb.sheets.get(si).map(|x| &**x), &shift)
+                            }
+                            _ => cur.into_iter().filter_map(|(k, it)| shift(&it).map(|n| (k, n))).collect(),
+                        };
+                        left.push((*kind, kept));
+                    }
+                }
                 let r = crate::cmd::commit(d, |cx| {
                     if *insert {
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
@@ -788,9 +815,32 @@ fn apply_to_doc(
                 if let Err(e) = r {
                     log::warn!("sync: a replayed line edit failed: {e}");
                 }
-                for (kind, ks) in left {
-                    if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == ks.len()) {
-                        keys.insert((*s, kind), ks);
+                for (kind, kept) in left {
+                    let have_recs = deads.as_deref().is_some_and(|dd| dd.keys().any(|rk| rk.0 == *s && rk.1 == kind));
+                    if have_recs && sync_dead::is_range_kind(kind) {
+                        // The ranges of these objects are the ones worked out from the ids.
+                        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                            kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
+                        }
+                        if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
+                            keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
+                        }
+                    } else if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
+                        keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
+                    }
+                }
+                if let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut()) {
+                    for kind in sync_obj::ALL.into_iter().filter(|k| sync_dead::is_float_kind(*k)) {
+                        if !dd.keys().any(|rk| rk.0 == *s && rk.1 == kind) {
+                            continue;
+                        }
+                        let Some(sh) = d.wb.sheets.get(si) else { continue };
+                        let items = kind.items(sh);
+                        let ks = sync_obj::keys_for(keys, *s, kind, items.len()).clone();
+                        let done = sync_dead::Lines { deads: dd }.finish_floats(*s, kind, ks.into_iter().zip(items).collect(), ll, sh);
+                        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                            kind.set_items(sh, done.into_iter().map(|x| x.1).collect());
+                        }
                     }
                 }
                 structural = true;
@@ -933,6 +983,8 @@ impl DocState {
             ckeys: keys.clone(),
             lids: Lids::new(),
             clids: Lids::new(),
+            deads: Deads::new(),
+            cdeads: Deads::new(),
             keys,
             healed: Vec::new(),
             id_aligned: 0,
@@ -952,6 +1004,11 @@ impl DocState {
                 .collect()
         };
         Some((trim(&st.lids), trim(&st.clids)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_deads_debug(&self) -> String {
+        self.sync.as_ref().map_or(String::new(), |st| format!("local {:?} / confirmed {:?}", st.deads, st.cdeads))
     }
 
     pub fn sync_active(&self) -> bool {
@@ -1000,17 +1057,42 @@ impl DocState {
             // The objects the command left, from those of the last diff.
             let mut state: HashMap<(SheetId, ObjKind), Vec<(u64, Json)>> = HashMap::new();
             for op in &ops {
-                let Op::Lines { s, rows, at, count, insert, .. } = op else { continue };
+                let Op::Lines { s, rows, at, count, insert, ids, .. } = op else { continue };
+                let view = sync_dead::LineOp { s: *s, rows: *rows, at: *at, count: *count, insert: *insert, holes: &[], span: &ids.del };
                 for kind in sync_obj::ALL {
                     let cur = state.entry((*s, kind)).or_insert_with(|| {
                         let items = st.last.sheets.iter().find(|x| x.sync_id == *s).map(|sh| kind.items(sh)).unwrap_or_default();
                         let ks = sync_obj::keys_for(&mut st.keys, *s, kind, items.len()).clone();
                         ks.into_iter().zip(items).collect()
                     });
-                    *cur = sync_obj::survivors(std::mem::take(cur), kind, *rows, *at, *count, *insert);
+                    let now = std::mem::take(cur);
+                    let shift = |it: &Json| sync_obj::survivors(vec![(0, it.clone())], kind, *rows, *at, *count, *insert).into_iter().next().map(|x| x.1);
+                    *cur = if sync_dead::is_range_kind(kind) || sync_dead::is_float_kind(kind) {
+                        sync_dead::Lines { deads: &mut st.deads }.step(kind, now, &view, st.last.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x), &shift)
+                    } else {
+                        now.into_iter().filter_map(|(k, it)| shift(&it).map(|n| (k, n))).collect()
+                    };
+                }
+            }
+            for ((s, kind), v) in state.iter_mut() {
+                if sync_dead::is_range_kind(*kind) {
+                    *v = sync_dead::Lines { deads: &mut st.deads }.finish(*s, *kind, std::mem::take(v), &mut st.lids);
+                } else if sync_dead::is_float_kind(*kind)
+                    && let Some(sh) = self.wb.sheets.iter().find(|x| x.sync_id == *s)
+                {
+                    *v = sync_dead::Lines { deads: &mut st.deads }.finish_floats(*s, *kind, std::mem::take(v), &mut st.lids, sh);
                 }
             }
             for ((s, kind), v) in state {
+                let tracked = (sync_dead::is_range_kind(kind) || sync_dead::is_float_kind(kind)) && st.deads.keys().any(|rk| rk.0 == s && rk.1 == kind);
+                if tracked && let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) {
+                    // The ranges of the objects that lost an end are the ones worked out from the ids.
+                    if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                        kind.set_items(sh, v.iter().map(|x| x.1.clone()).collect());
+                    }
+                    st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
+                    continue;
+                }
                 let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
                 if now == v.len() {
                     st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
@@ -1023,7 +1105,23 @@ impl DocState {
                 // as ordinary changes.
                 let mut probe = DocState::new((*st.last).clone(), None, String::new());
                 let mut pk = before;
-                apply_to_doc(&mut probe, &ops, &mut pk, None, &std::collections::HashSet::new(), false);
+                apply_to_doc(&mut probe, &ops, &mut pk, None, None, &std::collections::HashSet::new(), false);
+                // The ranges of the objects that lost an end are the ones the ids give (the
+                // replay here has no ids): they are not a change to send.
+                for ((s, kind), _) in st.deads.keys().map(|rk| ((rk.0, rk.1), ())).collect::<HashMap<_, _>>() {
+                    let Some(pi) = probe.wb.sheets.iter().position(|x| x.sync_id == s) else { continue };
+                    let Some(now) = self.wb.sheets.iter().find(|x| x.sync_id == s) else { continue };
+                    let (mut items, now_items) = (kind.items(&probe.wb.sheets[pi]), kind.items(now));
+                    let (pks, nks) = (sync_obj::keys_for(&mut pk, s, kind, items.len()).clone(), sync_obj::keys_for(&mut st.keys, s, kind, now_items.len()).clone());
+                    for (it, k) in items.iter_mut().zip(&pks) {
+                        if let Some(n) = nks.iter().position(|x| x == k) {
+                            sync_dead::copy_ranges(kind, it, &now_items[n]);
+                        }
+                    }
+                    if let Some(sh) = Arc::make_mut(&mut probe.wb).sheet_mut(pi) {
+                        kind.set_items(sh, items);
+                    }
+                }
                 let mut renum = Vec::new();
                 let extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
                 if !extra.is_empty() && renum.is_empty() {
@@ -1095,14 +1193,14 @@ impl DocState {
                 continue;
             }
             let none = std::collections::HashSet::new();
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), &none, false);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.cdeads), &none, false);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
-            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), &own, true) {
+            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.deads), &own, true) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
@@ -1156,7 +1254,7 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, &std::collections::HashSet::new(), true) {
+            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, None, &std::collections::HashSet::new(), true) {
                 changed = true;
                 for op in &ops {
                     count_heal_kind(match op {

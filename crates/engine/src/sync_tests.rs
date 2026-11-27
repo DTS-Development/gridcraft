@@ -682,7 +682,7 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
             }
         }
     }
-    assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(2000).cloned().collect::<Vec<_>>().join("\n"));
     assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "line ids and positions disagreed");
 }
 
@@ -761,4 +761,53 @@ fn every_pair_of_line_edits_converges_with_the_objects() {
         }
     }
     assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(400).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+/// The minimal counterexample of the dead-end class: A inserts a line inside a range and deletes
+/// the range's first line, B deletes that line too.
+#[test]
+fn dead_start_after_a_concurrent_insert_and_delete_agree() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        let ex = |room: &mut Room, i: usize, c: &str, p: serde_json::Value| room.clients[i].s.execute(c, p).expect("run");
+        ex(&mut room, 0, "home.insertRows", json!({"rows": "3:3"}));
+        ex(&mut room, 0, "home.deleteRows", json!({"rows": "2:2"}));
+        ex(&mut room, 1, "home.deleteRows", json!({"rows": "2:2"}));
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        let show = |room: &mut Room, i: usize| {
+            let d = room.clients[i].doc();
+            let cf = |wb: &Workbook| format!("{:?}", wb.sheets[0].cond_formats.iter().map(|c| c.ranges.clone()).collect::<Vec<_>>());
+            format!("c{i} local {} confirmed {} healed {:?}", cf(&d.wb), cf(&d.sync_confirmed().expect("c")), d.sync_healed().iter().map(|h| h.chars().take(300).collect::<String>()).collect::<Vec<_>>())
+        };
+        let (s0, s1) = (show(&mut room, 0), show(&mut room, 1));
+        eprintln!("first {first}: {s0} | {s1}");
+        for i in 0..2 {
+            assert!(room.clients[i].doc().sync_healed().is_empty(), "first {first} client {i} healed");
+        }
+    }
+}
+
+#[test]
+fn dbg_table_end() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        let ex = |room: &mut Room, i: usize, c: &str, p: serde_json::Value| room.clients[i].s.execute(c, p).expect("run");
+        ex(&mut room, 0, "home.deleteRows", json!({"rows": "2:3"}));
+        ex(&mut room, 0, "home.insertRows", json!({"rows": "2:2"}));
+        ex(&mut room, 1, "home.insertRows", json!({"rows": "2:2"}));
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        for (from, _seq, base, ops) in &room.server.log {
+            eprintln!("LOG from {from} base {base} {}", format!("{ops:?}").chars().take(900).collect::<String>());
+        }
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            let t = |wb: &Workbook| format!("{:?}", wb.sheets[0].tables.iter().map(|t| (t.range.start.row, t.range.end.row)).collect::<Vec<_>>());
+            eprintln!("first {first} c{i} local {} confirmed {} ids {:?} healed {:?}", t(&d.wb), t(&d.sync_confirmed().expect("c")), d.sync_line_ids().map(|l| l.0.iter().map(|(k, v)| (k.0, k.1, v.debug_runs())).collect::<Vec<_>>()), d.sync_healed().len());
+            eprintln!("   deads {}", d.sync_deads_debug());
+        }
+    }
 }
