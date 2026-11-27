@@ -685,8 +685,26 @@ fn every_pair_of_line_edits_converges_with_the_objects() {
                                     dump(&room);
                                     for i in 0..2 {
                                         let d = room.clients[i].doc();
-                                        let show = |wb: &Workbook| wb.sheets[0].tables.iter().map(|t| format!("{:?}..{:?} {:?}", t.range.start, t.range.end, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
-                                        eprintln!("c{i} local {:?} confirmed {:?} healed {}", show(&d.wb), show(&d.sync_confirmed().unwrap()), d.sync_healed().len());
+                                        let show = |wb: &Workbook| {
+                                            wb.sheets[0]
+                                                .tables
+                                                .iter()
+                                                .map(|t| {
+                                                    format!(
+                                                        "{:?}..{:?} {:?}",
+                                                        t.range.start,
+                                                        t.range.end,
+                                                        t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        };
+                                        eprintln!(
+                                            "c{i} local {:?} confirmed {:?} healed {}",
+                                            show(&d.wb),
+                                            show(&d.sync_confirmed().unwrap()),
+                                            d.sync_healed().len()
+                                        );
                                     }
                                 }
                                 if !healed.is_empty() || !same {

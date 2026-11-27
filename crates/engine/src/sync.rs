@@ -1108,7 +1108,7 @@ fn stash_holes(wb: &Workbook, si: usize, rows: bool, at: u32, holes: &[(u32, u32
             }
         }
         if let Some(l) = if rows { sh.rows.get(&line) } else { sh.cols.get(&line) } {
-            stash.lines.push((k, l.clone()));
+            stash.lines.push((k, *l));
         }
     }
     stash
@@ -1132,9 +1132,9 @@ fn restore_holes(cx: &mut crate::cmd::Ctx, si: usize, axis: Axis, at: u32, count
     }
     for (k, l) in &stash.lines {
         if rows {
-            sh.rows.insert(at + k, l.clone());
+            sh.rows.insert(at + k, *l);
         } else {
-            sh.cols.insert(at + k, l.clone());
+            sh.cols.insert(at + k, *l);
         }
     }
 }

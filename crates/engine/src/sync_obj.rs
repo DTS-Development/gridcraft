@@ -543,7 +543,8 @@ pub fn diff(
             final_keys.push(key);
         }
         // Others add what is new at the end of their list: so does the list here.
-        let order: Vec<usize> = (0..news.len()).filter(|j| new_keys[*j].is_some()).chain((0..news.len()).filter(|j| new_keys[*j].is_none())).collect();
+        let order: Vec<usize> =
+            (0..news.len()).filter(|j| new_keys[*j].is_some()).chain((0..news.len()).filter(|j| new_keys[*j].is_none())).collect();
         if order.iter().enumerate().any(|(a, b)| a != *b) && !kind.at_keyed() {
             final_keys = order.iter().map(|j| final_keys[*j]).collect();
             renum.push(Renum::Order(sid, kind, order));
