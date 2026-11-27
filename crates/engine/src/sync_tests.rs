@@ -460,6 +460,24 @@ fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
 }
 
 #[test]
+fn a_line_put_in_a_deleted_range_does_not_bring_the_object_back() {
+    // The conditional format covers rows 2-4. One person deletes all three; once everyone has seen
+    // that, another puts a row where they were: the delete wins, the format stays gone.
+    let mut room = Room::new(2);
+    assert!(objects(&mut room, 0).contains("cf [\"B2:C4\"]"), "{}", objects(&mut room, 0));
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "2:4"})).expect("delete");
+    room.settle();
+    assert!(objects(&mut room, 1).contains("cf []"), "{}", objects(&mut room, 1));
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let o = objects(&mut room, i);
+        assert!(o.contains("cf []"), "client {i}: {o}");
+    }
+}
+
+#[test]
 fn a_copied_sheet_follows_a_concurrent_rename_of_its_source() {
     for first in [0usize, 1] {
         let mut room = Room::new(2);
