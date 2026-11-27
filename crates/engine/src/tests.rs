@@ -1724,6 +1724,7 @@ fn saving_an_opened_semicolon_csv_keeps_semicolons() {
 }
 
 /// A workbook whose B1 is `=[1]Sheet1!A1`, linked to `link` (an external relationship target).
+#[cfg(not(target_arch = "wasm32"))]
 fn linked_workbook(link: &str) -> Vec<u8> {
     use std::io::{Cursor, Write};
     const NS_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -1761,6 +1762,7 @@ fn linked_workbook(link: &str) -> Vec<u8> {
 }
 
 /// The target of the linked workbook in a saved file.
+#[cfg(not(target_arch = "wasm32"))]
 fn link_target(path: &std::path::Path) -> String {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
