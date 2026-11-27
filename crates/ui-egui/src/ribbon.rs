@@ -248,30 +248,33 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             ui.painter().rect_stroke(card, 10.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
             let inner = card.shrink2(vec2(10.0, 6.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                let scroll = egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                        // A read-only document of a host-locked app (the only place `switched_off` washes
-                        // controls): record the controls so the ones that edit are washed out.
-                        crate::widgets::begin_dimming(ui, app.session.read_only() && app.host_locked(), card);
-                        match app.ui.ribbon_tab.as_str() {
-                            "Home" => home(app, ui),
-                            "Insert" => insert(app, ui),
-                            "Draw" => draw(app, ui),
-                            "Page Layout" => page_layout(app, ui),
-                            "Formulas" => formulas(app, ui),
-                            "Data" => data(app, ui),
-                            "Review" => review(app, ui),
-                            "View" => view(app, ui),
-                            "Automate" => automate(app, ui),
-                            "Table Design" => table_design(app, ui),
-                            "Chart Design" => chart_design(app, ui),
-                            crate::paper_view::TAB => crate::paper_view::ribbon_tab(app, ui),
-                            _ => home(app, ui),
-                        }
-                        (app.ribbon_dimmed, app.ribbon_controls) = crate::widgets::finish_dimming(ui);
+                let scroll =
+                    egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                            // A read-only document of a host-locked app (the only place `switched_off` washes
+                            // controls): record the controls so the ones that edit are washed out.
+                            crate::widgets::begin_dimming(ui, app.session.read_only() && app.host_locked(), card);
+                            begin_seps(ui);
+                            match app.ui.ribbon_tab.as_str() {
+                                "Home" => home(app, ui),
+                                "Insert" => insert(app, ui),
+                                "Draw" => draw(app, ui),
+                                "Page Layout" => page_layout(app, ui),
+                                "Formulas" => formulas(app, ui),
+                                "Data" => data(app, ui),
+                                "Review" => review(app, ui),
+                                "View" => view(app, ui),
+                                "Automate" => automate(app, ui),
+                                "Table Design" => table_design(app, ui),
+                                "Chart Design" => chart_design(app, ui),
+                                crate::paper_view::TAB => crate::paper_view::ribbon_tab(app, ui),
+                                _ => home(app, ui),
+                            }
+                            app.ribbon_separators = finish_seps(ui);
+                            (app.ribbon_dimmed, app.ribbon_controls) = crate::widgets::finish_dimming(ui);
+                        });
                     });
-                });
                 // Controls scrolled out of the card are out of sight (and of the washing): tests watch for it.
                 app.ribbon_overflow = scroll.content_size.x > scroll.inner_rect.width() + 0.5;
             });
@@ -319,10 +322,83 @@ fn contextual_tabs(app: &SheetApp) -> Vec<&'static str> {
     v
 }
 
-fn sep(ui: &mut Ui) {
+/// The separators of the ribbon tab being drawn. A group the host policy emptied leaves no separator
+/// behind, so a separator is drawn only once something follows it.
+#[derive(Clone, Default)]
+struct Seps {
+    /// Some control was left out for the policy in this tab (otherwise every separator is drawn).
+    hidden: bool,
+    /// Where the cursor stood after the last separator (or at the tab's start).
+    after: f32,
+    /// The last separator's rect: drawn when a later group has content, dropped if none does.
+    pending: Option<Rect>,
+    /// The separators drawn so far (tests read them).
+    painted: Vec<Rect>,
+}
+
+fn seps_id() -> egui::Id {
+    egui::Id::new("ribbon_separators")
+}
+
+fn with_seps<R>(ui: &Ui, f: impl FnOnce(&mut Seps) -> R) -> R {
+    ui.ctx().data_mut(|d| f(d.get_temp_mut_or_default::<Seps>(seps_id())))
+}
+
+fn paint_sep(ui: &Ui, r: Rect) {
+    with_seps(ui, |s| s.painted.push(r));
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(13.0, 72.0), Sense::hover());
     ui.painter().line_segment([pos2(r.center().x, r.top() + 6.0), pos2(r.center().x, r.bottom() - 6.0)], Stroke::new(1.0, t.separator));
+}
+
+/// Starts the separators of a tab at the cursor.
+fn begin_seps(ui: &Ui) {
+    let after = ui.cursor().min.x;
+    with_seps(ui, |s| *s = Seps { after, ..Seps::default() });
+}
+
+/// Ends a tab: its last separator is drawn only when no control was left out (it has nothing after it
+/// otherwise). Returns the separators drawn.
+fn finish_seps(ui: &Ui) -> Vec<Rect> {
+    if let Some(r) = with_seps(ui, |s| if s.hidden { None } else { s.pending.take() }) {
+        paint_sep(ui, r);
+    }
+    with_seps(ui, |s| std::mem::take(&mut s.painted))
+}
+
+/// Whether the control or entry `id` is drawn: not when the host's policy switched it off. A control
+/// left out is remembered so the separators around an emptied group go too.
+fn on_ribbon(app: &SheetApp, ui: &Ui, id: &str) -> bool {
+    let hidden = app.policy_hidden(id);
+    if hidden {
+        with_seps(ui, |s| s.hidden = true);
+    }
+    !hidden
+}
+
+/// Whether a drop-down anchor is drawn: not when every command its menu holds is switched off.
+fn any_on_ribbon(app: &SheetApp, ui: &Ui, targets: &[&str]) -> bool {
+    // Every id is asked (no short-circuit): asking is what records a hidden entry for the separators.
+    let mut any = false;
+    for id in targets {
+        any |= on_ribbon(app, ui, id);
+    }
+    any
+}
+
+fn sep(ui: &mut Ui) {
+    // Nothing drawn since the last separator (a leading or doubled one): leave it out whole.
+    let (hidden, after) = with_seps(ui, |s| (s.hidden, s.after));
+    if hidden && ui.cursor().min.x - after < 10.0 {
+        return;
+    }
+    let (r, _) = ui.allocate_exact_size(vec2(13.0, 72.0), Sense::hover());
+    let before = with_seps(ui, |s| {
+        s.after = r.right();
+        s.pending.replace(r)
+    });
+    if let Some(before) = before {
+        paint_sep(ui, before);
+    }
 }
 
 fn active_style(app: &SheetApp) -> Style {
@@ -511,13 +587,22 @@ pub(crate) fn editable_combo(
 }
 
 fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, serde_json::Value)]) {
-    for (label, id, p) in items {
-        if *label == "-" {
-            ui.separator();
+    // Host lock: an entry for a dialog or command the lock never allows, or the policy switched off, is
+    // not drawn, and no separator is left leading, trailing or doubled by it.
+    let mut kept: Vec<&(&str, &str, serde_json::Value)> = Vec::with_capacity(items.len());
+    for item in items {
+        let is_sep = item.0 == "-";
+        if (is_sep && kept.last().is_none_or(|(l, ..)| *l == "-")) || (!is_sep && app.entry_hidden(item.1)) {
             continue;
         }
-        // Host lock: an entry for a dialog or command the lock never allows is not drawn.
-        if app.entry_hidden(id) {
+        kept.push(item);
+    }
+    if kept.last().is_some_and(|(l, ..)| *l == "-") {
+        kept.pop();
+    }
+    for (label, id, p) in kept {
+        if *label == "-" {
+            ui.separator();
             continue;
         }
         let lang = app.ui.language;
@@ -541,78 +626,86 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let st = active_style(app);
     // Clipboard
-    let paste = big_button(ui, Icon::Paste, "Paste", "Paste (⌘V)", true);
-    paste.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Paste"));
-    for sequence in
-        keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["edit.paste", "edit.pasteSpecial", "dialog:pasteSpecial"])
-    {
-        keytip(app, ui, sequence, paste.rect.center_bottom());
-    }
-    if paste.clicked() {
-        app.paste_from_clipboard();
-    }
-    let paste_keys = matches!(app.keytips.prefix(), Some("HV" | "E"));
-    // Keep a keyboard-opened menu anchored to the button when a pointer click
-    // cancels keytips, so its items remain in place and can still be clicked.
-    let anchor_id = paste.id.with("keytip_anchor");
-    // Query response state before taking the egui context write lock.
-    // Calling secondary_clicked() inside data_mut can deadlock.
-    let paste_secondary_clicked = paste.secondary_clicked();
-    let anchored = ui.ctx().data_mut(|data| {
-        let anchored = if paste_keys {
-            true
-        } else if paste_secondary_clicked {
-            false
-        } else {
-            data.get_temp::<bool>(anchor_id).unwrap_or(false)
-        };
-        data.insert_temp(anchor_id, anchored);
-        anchored
-    });
-    let mut paste_popup = egui::Popup::context_menu(&paste);
-    if anchored {
-        paste_popup = paste_popup.anchor(&paste);
-    }
-    if paste_keys {
-        paste_popup = paste_popup.open_memory(egui::SetOpenCommand::Bool(true));
-    }
-    paste_popup.show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Paste", "edit.paste", json!({})),
-                ("Paste Values", "edit.pasteSpecial", json!({"what": "values"})),
-                ("Paste Formulas", "edit.pasteSpecial", json!({"what": "formulas"})),
-                ("Paste Formatting", "edit.pasteSpecial", json!({"what": "formats"})),
-                ("Transpose", "edit.pasteSpecial", json!({"what": "all", "transpose": true})),
-                ("Paste Link", "edit.pasteSpecial", json!({"what": "all", "link": true})),
-                ("-", "", json!(null)),
-                ("Paste Special…", "dialog:pasteSpecial", json!({})),
-            ],
-        );
-    });
-    ui.vertical(|ui| {
-        let __k = icon_button(ui, Icon::Cut, t.text, "Cut (⌘X)", vec2(26.0, 23.0));
-        control_keytip(app, ui, &__k, "edit.cut");
-        if __k.clicked() {
-            app.copy_to_clipboard(ui.ctx(), "edit.cut");
+    if any_on_ribbon(app, ui, &["edit.paste", "edit.pasteSpecial"]) {
+        let paste = big_button(ui, Icon::Paste, "Paste", "Paste (⌘V)", true);
+        paste.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Paste"));
+        for sequence in
+            keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["edit.paste", "edit.pasteSpecial", "dialog:pasteSpecial"])
+        {
+            keytip(app, ui, sequence, paste.rect.center_bottom());
         }
-        let __k = icon_button(ui, Icon::Copy, t.text, "Copy (⌘C)", vec2(26.0, 23.0));
-        control_keytip(app, ui, &__k, "edit.copy");
-        if __k.clicked() {
-            app.copy_to_clipboard(ui.ctx(), "edit.copy");
+        if paste.clicked() {
+            app.paste_from_clipboard();
+        }
+        let paste_keys = matches!(app.keytips.prefix(), Some("HV" | "E"));
+        // Keep a keyboard-opened menu anchored to the button when a pointer click
+        // cancels keytips, so its items remain in place and can still be clicked.
+        let anchor_id = paste.id.with("keytip_anchor");
+        // Query response state before taking the egui context write lock.
+        // Calling secondary_clicked() inside data_mut can deadlock.
+        let paste_secondary_clicked = paste.secondary_clicked();
+        let anchored = ui.ctx().data_mut(|data| {
+            let anchored = if paste_keys {
+                true
+            } else if paste_secondary_clicked {
+                false
+            } else {
+                data.get_temp::<bool>(anchor_id).unwrap_or(false)
+            };
+            data.insert_temp(anchor_id, anchored);
+            anchored
+        });
+        let mut paste_popup = egui::Popup::context_menu(&paste);
+        if anchored {
+            paste_popup = paste_popup.anchor(&paste);
+        }
+        if paste_keys {
+            paste_popup = paste_popup.open_memory(egui::SetOpenCommand::Bool(true));
+        }
+        paste_popup.show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Paste", "edit.paste", json!({})),
+                    ("Paste Values", "edit.pasteSpecial", json!({"what": "values"})),
+                    ("Paste Formulas", "edit.pasteSpecial", json!({"what": "formulas"})),
+                    ("Paste Formatting", "edit.pasteSpecial", json!({"what": "formats"})),
+                    ("Transpose", "edit.pasteSpecial", json!({"what": "all", "transpose": true})),
+                    ("Paste Link", "edit.pasteSpecial", json!({"what": "all", "link": true})),
+                    ("-", "", json!(null)),
+                    ("Paste Special…", "dialog:pasteSpecial", json!({})),
+                ],
+            );
+        });
+    }
+    ui.vertical(|ui| {
+        if on_ribbon(app, ui, "edit.cut") {
+            let __k = icon_button(ui, Icon::Cut, t.text, "Cut (⌘X)", vec2(26.0, 23.0));
+            control_keytip(app, ui, &__k, "edit.cut");
+            if __k.clicked() {
+                app.copy_to_clipboard(ui.ctx(), "edit.cut");
+            }
+        }
+        if on_ribbon(app, ui, "edit.copy") {
+            let __k = icon_button(ui, Icon::Copy, t.text, "Copy (⌘C)", vec2(26.0, 23.0));
+            control_keytip(app, ui, &__k, "edit.copy");
+            if __k.clicked() {
+                app.copy_to_clipboard(ui.ctx(), "edit.copy");
+            }
         }
         let fp_on = app.session.format_painter.is_some();
-        let fp = toggle_button(ui, Icon::Brush, fp_on, "Format Painter (double-click to keep it on)");
-        control_keytip(app, ui, &fp, "edit.formatPainter");
-        if fp.double_clicked() {
-            act(app, "edit.formatPainter", json!({"sticky": true}));
-        } else if fp.clicked() {
-            if fp_on {
-                app.session.format_painter = None;
-            } else {
-                act(app, "edit.formatPainter", json!({}));
+        if on_ribbon(app, ui, "edit.formatPainter") {
+            let fp = toggle_button(ui, Icon::Brush, fp_on, "Format Painter (double-click to keep it on)");
+            control_keytip(app, ui, &fp, "edit.formatPainter");
+            if fp.double_clicked() {
+                act(app, "edit.formatPainter", json!({"sticky": true}));
+            } else if fp.clicked() {
+                if fp_on {
+                    app.session.format_painter = None;
+                } else {
+                    act(app, "edit.formatPainter", json!({}));
+                }
             }
         }
     });
@@ -622,115 +715,133 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             font_combo(app, ui, &st);
             size_combo(app, ui, &st);
-            let __k = icon_button(ui, Icon::Plus, t.text, "Increase Font Size", vec2(22.0, 23.0));
-            control_keytip(app, ui, &__k, "home.increaseFontSize");
-            if __k.clicked() {
-                act(app, "home.increaseFontSize", json!({}));
+            if on_ribbon(app, ui, "home.increaseFontSize") {
+                let __k = icon_button(ui, Icon::Plus, t.text, "Increase Font Size", vec2(22.0, 23.0));
+                control_keytip(app, ui, &__k, "home.increaseFontSize");
+                if __k.clicked() {
+                    act(app, "home.increaseFontSize", json!({}));
+                }
             }
-            let __k = icon_button(ui, Icon::Minus, t.text, "Decrease Font Size", vec2(22.0, 23.0));
-            control_keytip(app, ui, &__k, "home.decreaseFontSize");
-            if __k.clicked() {
-                act(app, "home.decreaseFontSize", json!({}));
+            if on_ribbon(app, ui, "home.decreaseFontSize") {
+                let __k = icon_button(ui, Icon::Minus, t.text, "Decrease Font Size", vec2(22.0, 23.0));
+                control_keytip(app, ui, &__k, "home.decreaseFontSize");
+                if __k.clicked() {
+                    act(app, "home.decreaseFontSize", json!({}));
+                }
             }
         });
         ui.horizontal(|ui| {
-            let __k = toggle_button(ui, Icon::Bold, st.font.bold, "Bold (⌘B)");
-            control_keytip(app, ui, &__k, "home.bold");
-            if __k.clicked() {
-                act(app, "home.bold", json!({}));
+            if on_ribbon(app, ui, "home.bold") {
+                let __k = toggle_button(ui, Icon::Bold, st.font.bold, "Bold (⌘B)");
+                control_keytip(app, ui, &__k, "home.bold");
+                if __k.clicked() {
+                    act(app, "home.bold", json!({}));
+                }
             }
-            let __k = toggle_button(ui, Icon::Italic, st.font.italic, "Italic (⌘I)");
-            control_keytip(app, ui, &__k, "home.italic");
-            if __k.clicked() {
-                act(app, "home.italic", json!({}));
+            if on_ribbon(app, ui, "home.italic") {
+                let __k = toggle_button(ui, Icon::Italic, st.font.italic, "Italic (⌘I)");
+                control_keytip(app, ui, &__k, "home.italic");
+                if __k.clicked() {
+                    act(app, "home.italic", json!({}));
+                }
             }
-            let (u, ua) = split_button(ui, Icon::Underline, None, "Underline (⌘U)");
-            control_keytip(app, ui, &ua, "home.underline");
-            if u {
-                act(app, "home.underline", json!({}));
+            if on_ribbon(app, ui, "home.underline") {
+                let (u, ua) = split_button(ui, Icon::Underline, None, "Underline (⌘U)");
+                control_keytip(app, ui, &ua, "home.underline");
+                if u {
+                    act(app, "home.underline", json!({}));
+                }
+                egui::Popup::menu(&ua).show(|ui| {
+                    menu_items(
+                        app,
+                        ui,
+                        &[
+                            ("Underline", "home.underline", json!({"style": "single"})),
+                            ("Double Underline", "home.underline", json!({"style": "double"})),
+                        ],
+                    );
+                });
             }
-            egui::Popup::menu(&ua).show(|ui| {
-                menu_items(
-                    app,
-                    ui,
-                    &[
-                        ("Underline", "home.underline", json!({"style": "single"})),
-                        ("Double Underline", "home.underline", json!({"style": "double"})),
-                    ],
-                );
-            });
-            let __k = toggle_button(ui, Icon::Strike, st.font.strike, "Strikethrough");
-            control_keytip(app, ui, &__k, "home.strikethrough");
-            if __k.clicked() {
-                act(app, "home.strikethrough", json!({}));
+            if on_ribbon(app, ui, "home.strikethrough") {
+                let __k = toggle_button(ui, Icon::Strike, st.font.strike, "Strikethrough");
+                control_keytip(app, ui, &__k, "home.strikethrough");
+                if __k.clicked() {
+                    act(app, "home.strikethrough", json!({}));
+                }
             }
-            let (b, ba) = split_button(ui, Icon::Borders, None, "Borders");
-            control_keytip(app, ui, &ba, "home.borders");
-            if b {
-                act(app, "home.borders", json!({"preset": app.grid.last_border.clone()}));
-            }
-            ba.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Border presets"));
-            egui::Popup::menu(&ba).show(|ui| {
-                for (label, preset) in [
-                    ("Bottom Border", "bottom"),
-                    ("Top Border", "top"),
-                    ("Left Border", "left"),
-                    ("Right Border", "right"),
-                    ("No Border", "none"),
-                    ("All Borders", "all"),
-                    ("Outside Borders", "outside"),
-                    ("Thick Outside Borders", "thickOutside"),
-                    ("Bottom Double Border", "doubleBottom"),
-                    ("Thick Bottom Border", "thickBottom"),
-                    ("Top and Bottom Border", "topBottom"),
-                    ("Top and Thick Bottom Border", "topThickBottom"),
-                    ("Top and Double Bottom Border", "topDoubleBottom"),
-                    ("Inside Borders", "inside"),
-                ] {
-                    if crate::border_preview::preset_button(ui, label, preset).clicked() {
-                        app.grid.last_border = preset.to_string();
-                        act(app, "home.borders", json!({"preset": preset}));
+            if on_ribbon(app, ui, "home.borders") {
+                let (b, ba) = split_button(ui, Icon::Borders, None, "Borders");
+                control_keytip(app, ui, &ba, "home.borders");
+                if b {
+                    act(app, "home.borders", json!({"preset": app.grid.last_border.clone()}));
+                }
+                ba.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Border presets"));
+                egui::Popup::menu(&ba).show(|ui| {
+                    for (label, preset) in [
+                        ("Bottom Border", "bottom"),
+                        ("Top Border", "top"),
+                        ("Left Border", "left"),
+                        ("Right Border", "right"),
+                        ("No Border", "none"),
+                        ("All Borders", "all"),
+                        ("Outside Borders", "outside"),
+                        ("Thick Outside Borders", "thickOutside"),
+                        ("Bottom Double Border", "doubleBottom"),
+                        ("Thick Bottom Border", "thickBottom"),
+                        ("Top and Bottom Border", "topBottom"),
+                        ("Top and Thick Bottom Border", "topThickBottom"),
+                        ("Top and Double Bottom Border", "topDoubleBottom"),
+                        ("Inside Borders", "inside"),
+                    ] {
+                        if crate::border_preview::preset_button(ui, label, preset).clicked() {
+                            app.grid.last_border = preset.to_string();
+                            act(app, "home.borders", json!({"preset": preset}));
+                        }
                     }
-                }
-                ui.separator();
-                if ui.button(crate::i18n::t(ui, "More Borders…")).clicked() {
-                    app.open_dialog("formatCells", json!({"tab": "Border"}));
-                }
-            });
+                    ui.separator();
+                    if ui.button(crate::i18n::t(ui, "More Borders…")).clicked() {
+                        app.open_dialog("formatCells", json!({"tab": "Border"}));
+                    }
+                });
+            }
             let fill = app.grid.last_fill.clone();
             let fill_c = gridcraft_engine::model::Color::from_hex(&fill).and_then(|c| c.resolve(&Default::default())).map(theme::color32);
-            let (f, fa) = split_button(ui, Icon::Fill, fill_c, "Fill Color");
-            control_keytip(app, ui, &fa, "home.fillColor");
-            if f {
-                act(app, "home.fillColor", json!({"color": fill}));
-            }
-            let forced = invoke(app, "home.fillColor");
-            egui::Popup::menu(&fa).open_memory(popup_command(forced, fa.clicked())).show(|ui| {
-                if let Some(c) = color_palette(ui, &theme_colors(app), "No Fill") {
-                    if c != "none" {
-                        app.grid.last_fill = c.clone();
-                    }
-                    act(app, "home.fillColor", json!({"color": c}));
-                    ui.close();
+            if on_ribbon(app, ui, "home.fillColor") {
+                let (f, fa) = split_button(ui, Icon::Fill, fill_c, "Fill Color");
+                control_keytip(app, ui, &fa, "home.fillColor");
+                if f {
+                    act(app, "home.fillColor", json!({"color": fill}));
                 }
-            });
+                let forced = invoke(app, "home.fillColor");
+                egui::Popup::menu(&fa).open_memory(popup_command(forced, fa.clicked())).show(|ui| {
+                    if let Some(c) = color_palette(ui, &theme_colors(app), "No Fill") {
+                        if c != "none" {
+                            app.grid.last_fill = c.clone();
+                        }
+                        act(app, "home.fillColor", json!({"color": c}));
+                        ui.close();
+                    }
+                });
+            }
             let fc = app.grid.last_font_color.clone();
             let fc_c = gridcraft_engine::model::Color::from_hex(&fc).and_then(|c| c.resolve(&Default::default())).map(theme::color32);
-            let (c, ca) = split_button(ui, Icon::FontColor, fc_c, "Font Color");
-            control_keytip(app, ui, &ca, "home.fontColor");
-            if c {
-                act(app, "home.fontColor", json!({"color": fc}));
-            }
-            let forced = invoke(app, "home.fontColor");
-            egui::Popup::menu(&ca).open_memory(popup_command(forced, ca.clicked())).show(|ui| {
-                if let Some(c) = color_palette(ui, &theme_colors(app), "Automatic") {
-                    if c != "none" {
-                        app.grid.last_font_color = c.clone();
-                    }
-                    act(app, "home.fontColor", json!({"color": if c == "none" { "auto".to_string() } else { c }}));
-                    ui.close();
+            if on_ribbon(app, ui, "home.fontColor") {
+                let (c, ca) = split_button(ui, Icon::FontColor, fc_c, "Font Color");
+                control_keytip(app, ui, &ca, "home.fontColor");
+                if c {
+                    act(app, "home.fontColor", json!({"color": fc}));
                 }
-            });
+                let forced = invoke(app, "home.fontColor");
+                egui::Popup::menu(&ca).open_memory(popup_command(forced, ca.clicked())).show(|ui| {
+                    if let Some(c) = color_palette(ui, &theme_colors(app), "Automatic") {
+                        if c != "none" {
+                            app.grid.last_font_color = c.clone();
+                        }
+                        act(app, "home.fontColor", json!({"color": if c == "none" { "auto".to_string() } else { c }}));
+                        ui.close();
+                    }
+                });
+            }
         });
     });
     sep(ui);
@@ -742,38 +853,45 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
                 (Icon::AlignMiddle, VAlign::Center, "home.alignMiddle", "Middle Align"),
                 (Icon::AlignBottom, VAlign::Bottom, "home.alignBottom", "Bottom Align"),
             ] {
+                if !on_ribbon(app, ui, id) {
+                    continue;
+                }
                 let __k = toggle_button(ui, icon, st.align.v == v, tip);
                 control_keytip(app, ui, &__k, id);
                 if __k.clicked() {
                     act(app, id, json!({}));
                 }
             }
-            let o = small_button(ui, Icon::Orientation, "", "Orientation", true);
-            control_keytip(app, ui, &o, "home.orientation");
-            let forced_o = invoke(app, "home.orientation");
-            egui::Popup::menu(&o).open_memory(popup_command(forced_o, o.clicked())).show(|ui| {
-                menu_items(
-                    app,
-                    ui,
-                    &[
-                        ("Angle Counterclockwise", "home.orientation", json!({"angle": "counterclockwise"})),
-                        ("Angle Clockwise", "home.orientation", json!({"angle": "clockwise"})),
-                        ("Vertical Text", "home.orientation", json!({"angle": "vertical"})),
-                        ("Rotate Text Up", "home.orientation", json!({"angle": "up"})),
-                        ("Rotate Text Down", "home.orientation", json!({"angle": "down"})),
-                        ("Horizontal", "home.orientation", json!({"angle": 0})),
-                        ("-", "", json!(null)),
-                        ("Format Cell Alignment…", "dialog:formatCells", json!({"tab": "Alignment"})),
-                    ],
-                );
-            });
-            let wrap = toggle_button(ui, Icon::Wrap, st.align.wrap, "Wrap Text");
-            control_keytip(app, ui, &wrap, "home.wrapText");
-            if wrap.clicked() {
-                act(app, "home.wrapText", json!({}));
+            if on_ribbon(app, ui, "home.orientation") {
+                let o = small_button(ui, Icon::Orientation, "", "Orientation", true);
+                control_keytip(app, ui, &o, "home.orientation");
+                let forced_o = invoke(app, "home.orientation");
+                egui::Popup::menu(&o).open_memory(popup_command(forced_o, o.clicked())).show(|ui| {
+                    menu_items(
+                        app,
+                        ui,
+                        &[
+                            ("Angle Counterclockwise", "home.orientation", json!({"angle": "counterclockwise"})),
+                            ("Angle Clockwise", "home.orientation", json!({"angle": "clockwise"})),
+                            ("Vertical Text", "home.orientation", json!({"angle": "vertical"})),
+                            ("Rotate Text Up", "home.orientation", json!({"angle": "up"})),
+                            ("Rotate Text Down", "home.orientation", json!({"angle": "down"})),
+                            ("Horizontal", "home.orientation", json!({"angle": 0})),
+                            ("-", "", json!(null)),
+                            ("Format Cell Alignment…", "dialog:formatCells", json!({"tab": "Alignment"})),
+                        ],
+                    );
+                });
             }
-            let label = ui.label(egui::RichText::new(app.ui.language.tr("Wrap Text")).font(theme::ui_font(12.5)));
-            crate::widgets::wash_label(ui, label.rect, app.label_washed("home.wrapText"));
+            if on_ribbon(app, ui, "home.wrapText") {
+                let wrap = toggle_button(ui, Icon::Wrap, st.align.wrap, "Wrap Text");
+                control_keytip(app, ui, &wrap, "home.wrapText");
+                if wrap.clicked() {
+                    act(app, "home.wrapText", json!({}));
+                }
+                let label = ui.label(egui::RichText::new(app.ui.language.tr("Wrap Text")).font(theme::ui_font(12.5)));
+                crate::widgets::wash_label(ui, label.rect, app.label_washed("home.wrapText"));
+            }
         });
         ui.horizontal(|ui| {
             for (icon, h, id, tip) in [
@@ -781,6 +899,9 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
                 (Icon::AlignCenter, HAlign::Center, "home.alignCenter", "Center"),
                 (Icon::AlignRight, HAlign::Right, "home.alignRight", "Align Right"),
             ] {
+                if !on_ribbon(app, ui, id) {
+                    continue;
+                }
                 let response = toggle_button(ui, icon, st.align.h == h, tip);
                 for sequence in keytip_table::control_badges(app.keytips.prefix().unwrap_or_default(), id) {
                     keytip(app, ui, sequence, response.rect.center_bottom());
@@ -789,35 +910,41 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
                     act(app, id, json!({}));
                 }
             }
-            let __k = icon_button(ui, Icon::IndentDec, t.text, "Decrease Indent", vec2(24.0, 23.0));
-            control_keytip(app, ui, &__k, "home.decreaseIndent");
-            if __k.clicked() {
-                act(app, "home.decreaseIndent", json!({}));
+            if on_ribbon(app, ui, "home.decreaseIndent") {
+                let __k = icon_button(ui, Icon::IndentDec, t.text, "Decrease Indent", vec2(24.0, 23.0));
+                control_keytip(app, ui, &__k, "home.decreaseIndent");
+                if __k.clicked() {
+                    act(app, "home.decreaseIndent", json!({}));
+                }
             }
-            let __k = icon_button(ui, Icon::IndentInc, t.text, "Increase Indent", vec2(24.0, 23.0));
-            control_keytip(app, ui, &__k, "home.increaseIndent");
-            if __k.clicked() {
-                act(app, "home.increaseIndent", json!({}));
+            if on_ribbon(app, ui, "home.increaseIndent") {
+                let __k = icon_button(ui, Icon::IndentInc, t.text, "Increase Indent", vec2(24.0, 23.0));
+                control_keytip(app, ui, &__k, "home.increaseIndent");
+                if __k.clicked() {
+                    act(app, "home.increaseIndent", json!({}));
+                }
             }
-            let (m, ma) = split_button(ui, Icon::Merge, None, "Merge & Center");
-            control_keytip(app, ui, &ma, "home.mergeCenter");
-            if m {
-                act(app, "home.mergeCenter", json!({}));
+            if on_ribbon(app, ui, "home.mergeCenter") {
+                let (m, ma) = split_button(ui, Icon::Merge, None, "Merge & Center");
+                control_keytip(app, ui, &ma, "home.mergeCenter");
+                if m {
+                    act(app, "home.mergeCenter", json!({}));
+                }
+                let label = ui.label(egui::RichText::new(app.ui.language.tr("Merge & Center")).font(theme::ui_font(12.5)));
+                crate::widgets::wash_label(ui, label.rect, app.label_washed("home.mergeCenter"));
+                egui::Popup::menu(&ma).show(|ui| {
+                    menu_items(
+                        app,
+                        ui,
+                        &[
+                            ("Merge & Center", "home.mergeCenter", json!({})),
+                            ("Merge Across", "home.mergeAcross", json!({})),
+                            ("Merge Cells", "home.mergeCells", json!({})),
+                            ("Unmerge Cells", "home.unmergeCells", json!({})),
+                        ],
+                    );
+                });
             }
-            let label = ui.label(egui::RichText::new(app.ui.language.tr("Merge & Center")).font(theme::ui_font(12.5)));
-            crate::widgets::wash_label(ui, label.rect, app.label_washed("home.mergeCenter"));
-            egui::Popup::menu(&ma).show(|ui| {
-                menu_items(
-                    app,
-                    ui,
-                    &[
-                        ("Merge & Center", "home.mergeCenter", json!({})),
-                        ("Merge Across", "home.mergeAcross", json!({})),
-                        ("Merge Cells", "home.mergeCells", json!({})),
-                        ("Unmerge Cells", "home.unmergeCells", json!({})),
-                    ],
-                );
-            });
         });
     });
     sep(ui);
@@ -825,284 +952,333 @@ fn home(app: &mut SheetApp, ui: &mut Ui) {
     ui.vertical(|ui| {
         number_combo(app, ui, &st);
         ui.horizontal(|ui| {
-            let (c, ca) = split_button(ui, Icon::Currency, None, "Accounting Number Format");
-            control_keytip(app, ui, &ca, "home.accounting");
-            if c {
-                act(app, "home.accounting", json!({}));
+            if on_ribbon(app, ui, "home.accounting") {
+                let (c, ca) = split_button(ui, Icon::Currency, None, "Accounting Number Format");
+                control_keytip(app, ui, &ca, "home.accounting");
+                if c {
+                    act(app, "home.accounting", json!({}));
+                }
+                egui::Popup::menu(&ca).show(|ui| {
+                    menu_items(
+                        app,
+                        ui,
+                        &[
+                            (
+                                "$ English (United States)",
+                                "home.numberFormat",
+                                json!({"code": "_(\"$\"* #,##0.00_);_(\"$\"* \\(#,##0.00\\);_(\"$\"* \"-\"??_);_(@_)"}),
+                            ),
+                            (
+                                "£ English (United Kingdom)",
+                                "home.numberFormat",
+                                json!({"code": "_-[$£-809]* #,##0.00_-;-[$£-809]* #,##0.00_-;_-[$£-809]* \"-\"??_-;_-@_-"}),
+                            ),
+                            (
+                                "€ Euro",
+                                "home.numberFormat",
+                                json!({"code": "_-[$€-x-euro2] * #,##0.00_-;-[$€-x-euro2] * #,##0.00_-;_-[$€-x-euro2] * \"-\"??_-;_-@_-"}),
+                            ),
+                            ("¥ Japanese", "home.numberFormat", json!({"code": "_-[$¥-411]* #,##0_-;-[$¥-411]* #,##0_-;_-[$¥-411]* \"-\"_-;_-@_-"})),
+                            ("-", "", json!(null)),
+                            ("More Accounting Formats…", "dialog:formatCells", json!({"tab": "Number"})),
+                        ],
+                    );
+                });
             }
-            egui::Popup::menu(&ca).show(|ui| {
-                menu_items(
-                    app,
-                    ui,
-                    &[
-                        (
-                            "$ English (United States)",
-                            "home.numberFormat",
-                            json!({"code": "_(\"$\"* #,##0.00_);_(\"$\"* \\(#,##0.00\\);_(\"$\"* \"-\"??_);_(@_)"}),
-                        ),
-                        (
-                            "£ English (United Kingdom)",
-                            "home.numberFormat",
-                            json!({"code": "_-[$£-809]* #,##0.00_-;-[$£-809]* #,##0.00_-;_-[$£-809]* \"-\"??_-;_-@_-"}),
-                        ),
-                        (
-                            "€ Euro",
-                            "home.numberFormat",
-                            json!({"code": "_-[$€-x-euro2] * #,##0.00_-;-[$€-x-euro2] * #,##0.00_-;_-[$€-x-euro2] * \"-\"??_-;_-@_-"}),
-                        ),
-                        ("¥ Japanese", "home.numberFormat", json!({"code": "_-[$¥-411]* #,##0_-;-[$¥-411]* #,##0_-;_-[$¥-411]* \"-\"_-;_-@_-"})),
-                        ("-", "", json!(null)),
-                        ("More Accounting Formats…", "dialog:formatCells", json!({"tab": "Number"})),
-                    ],
-                );
-            });
-            let __k = icon_button(ui, Icon::Percent, t.text, "Percent Style", vec2(24.0, 23.0));
-            control_keytip(app, ui, &__k, "home.percent");
-            if __k.clicked() {
-                act(app, "home.percent", json!({}));
+            if on_ribbon(app, ui, "home.percent") {
+                let __k = icon_button(ui, Icon::Percent, t.text, "Percent Style", vec2(24.0, 23.0));
+                control_keytip(app, ui, &__k, "home.percent");
+                if __k.clicked() {
+                    act(app, "home.percent", json!({}));
+                }
             }
-            let __k = icon_button(ui, Icon::Comma, t.text, "Comma Style", vec2(24.0, 23.0));
-            control_keytip(app, ui, &__k, "home.comma");
-            if __k.clicked() {
-                act(app, "home.comma", json!({}));
+            if on_ribbon(app, ui, "home.comma") {
+                let __k = icon_button(ui, Icon::Comma, t.text, "Comma Style", vec2(24.0, 23.0));
+                control_keytip(app, ui, &__k, "home.comma");
+                if __k.clicked() {
+                    act(app, "home.comma", json!({}));
+                }
             }
-            let __k = icon_button(ui, Icon::DecInc, t.text, "Increase Decimal", vec2(26.0, 23.0));
-            control_keytip(app, ui, &__k, "home.increaseDecimal");
-            if __k.clicked() {
-                act(app, "home.increaseDecimal", json!({}));
+            if on_ribbon(app, ui, "home.increaseDecimal") {
+                let __k = icon_button(ui, Icon::DecInc, t.text, "Increase Decimal", vec2(26.0, 23.0));
+                control_keytip(app, ui, &__k, "home.increaseDecimal");
+                if __k.clicked() {
+                    act(app, "home.increaseDecimal", json!({}));
+                }
             }
-            let __k = icon_button(ui, Icon::DecDec, t.text, "Decrease Decimal", vec2(26.0, 23.0));
-            control_keytip(app, ui, &__k, "home.decreaseDecimal");
-            if __k.clicked() {
-                act(app, "home.decreaseDecimal", json!({}));
+            if on_ribbon(app, ui, "home.decreaseDecimal") {
+                let __k = icon_button(ui, Icon::DecDec, t.text, "Decrease Decimal", vec2(26.0, 23.0));
+                control_keytip(app, ui, &__k, "home.decreaseDecimal");
+                if __k.clicked() {
+                    act(app, "home.decreaseDecimal", json!({}));
+                }
             }
         });
     });
     sep(ui);
     // Styles
-    let cf = big_button(ui, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", true);
-    anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
-    egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
-    let ft = big_button(ui, Icon::FormatTable, "Format\nas Table", "Format as Table", true);
-    anchor_keytip(app, ui, &ft, &["table.style"]);
-    egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
-    let cs = big_button(ui, Icon::CellStyles, "Cell\nStyles", "Cell Styles", true);
-    anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
-    egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+    if any_on_ribbon(app, ui, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]) {
+        let cf = big_button(ui, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", true);
+        anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
+        egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
+    }
+    if any_on_ribbon(app, ui, &["table.style"]) {
+        let ft = big_button(ui, Icon::FormatTable, "Format\nas Table", "Format as Table", true);
+        anchor_keytip(app, ui, &ft, &["table.style"]);
+        egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
+    }
+    if any_on_ribbon(app, ui, &["home.newCellStyle"]) {
+        let cs = big_button(ui, Icon::CellStyles, "Cell\nStyles", "Cell Styles", true);
+        anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
+        egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+    }
     sep(ui);
     // Cells
     ui.vertical(|ui| {
-        let ins = small_button(ui, Icon::Insert, "Insert", "Insert", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
-            &["dialog:insertCells", "home.insertRows", "home.insertColumns", "home.insertSheet"],
-        ) {
-            keytip(app, ui, sequence, ins.rect.center_bottom());
+        if any_on_ribbon(app, ui, &["home.insertRows", "home.insertColumns", "home.insertSheet"]) {
+            let ins = small_button(ui, Icon::Insert, "Insert", "Insert", true);
+            for sequence in keytip_table::group_extension(
+                app.keytips.prefix().unwrap_or_default(),
+                &["dialog:insertCells", "home.insertRows", "home.insertColumns", "home.insertSheet"],
+            ) {
+                keytip(app, ui, sequence, ins.rect.center_bottom());
+            }
+            egui::Popup::menu(&ins).show(|ui| {
+                menu_items(
+                    app,
+                    ui,
+                    &[
+                        ("Insert Cells…", "dialog:insertCells", json!({})),
+                        ("Insert Sheet Rows", "home.insertRows", json!({})),
+                        ("Insert Sheet Columns", "home.insertColumns", json!({})),
+                        ("Insert Sheet", "home.insertSheet", json!({})),
+                    ],
+                );
+            });
         }
-        egui::Popup::menu(&ins).show(|ui| {
-            menu_items(
-                app,
-                ui,
-                &[
-                    ("Insert Cells…", "dialog:insertCells", json!({})),
-                    ("Insert Sheet Rows", "home.insertRows", json!({})),
-                    ("Insert Sheet Columns", "home.insertColumns", json!({})),
-                    ("Insert Sheet", "home.insertSheet", json!({})),
-                ],
-            );
-        });
-        let del = small_button(ui, Icon::Delete, "Delete", "Delete", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
-            &["dialog:deleteCells", "home.deleteRows", "home.deleteColumns", "home.deleteSheet"],
-        ) {
-            keytip(app, ui, sequence, del.rect.center_bottom());
+        if any_on_ribbon(app, ui, &["home.deleteRows", "home.deleteColumns", "home.deleteSheet"]) {
+            let del = small_button(ui, Icon::Delete, "Delete", "Delete", true);
+            for sequence in keytip_table::group_extension(
+                app.keytips.prefix().unwrap_or_default(),
+                &["dialog:deleteCells", "home.deleteRows", "home.deleteColumns", "home.deleteSheet"],
+            ) {
+                keytip(app, ui, sequence, del.rect.center_bottom());
+            }
+            egui::Popup::menu(&del).show(|ui| {
+                menu_items(
+                    app,
+                    ui,
+                    &[
+                        ("Delete Cells…", "dialog:deleteCells", json!({})),
+                        ("Delete Sheet Rows", "home.deleteRows", json!({})),
+                        ("Delete Sheet Columns", "home.deleteColumns", json!({})),
+                        ("Delete Sheet", "home.deleteSheet", json!({})),
+                    ],
+                );
+            });
         }
-        egui::Popup::menu(&del).show(|ui| {
-            menu_items(
-                app,
-                ui,
-                &[
-                    ("Delete Cells…", "dialog:deleteCells", json!({})),
-                    ("Delete Sheet Rows", "home.deleteRows", json!({})),
-                    ("Delete Sheet Columns", "home.deleteColumns", json!({})),
-                    ("Delete Sheet", "home.deleteSheet", json!({})),
-                ],
-            );
-        });
-        let fmt = small_button(ui, Icon::Format, "Format", "Format", true);
-        for sequence in keytip_table::group_extension(
-            app.keytips.prefix().unwrap_or_default(),
+        if any_on_ribbon(
+            app,
+            ui,
             &[
-                "dialog:rowHeight",
                 "home.autofitRowHeight",
-                "dialog:columnWidth",
                 "home.autofitColumnWidth",
-                "dialog:defaultWidth",
                 "home.hideRows",
                 "home.hideColumns",
                 "home.unhideRows",
                 "home.unhideColumns",
                 "sheet.hide",
                 "sheet.unhide",
-                "dialog:renameSheet",
-                "dialog:moveSheet",
-                "dialog:protectSheet",
                 "home.lockCell",
-                "dialog:formatCells",
             ],
         ) {
-            keytip(app, ui, sequence, fmt.rect.center_bottom());
-        }
-        let format_keys = matches!(app.keytips.prefix(), Some("HO" | "OC"));
-        let mut format_popup = egui::Popup::menu(&fmt);
-        if format_keys {
-            format_popup = format_popup.open_memory(egui::SetOpenCommand::Bool(true));
-        }
-        format_popup.show(|ui| {
-            menu_items(
-                app,
-                ui,
+            let fmt = small_button(ui, Icon::Format, "Format", "Format", true);
+            for sequence in keytip_table::group_extension(
+                app.keytips.prefix().unwrap_or_default(),
                 &[
-                    ("Row Height…", "dialog:rowHeight", json!({})),
-                    ("AutoFit Row Height", "home.autofitRowHeight", json!({})),
-                    ("Column Width…", "dialog:columnWidth", json!({})),
-                    ("AutoFit Column Width", "home.autofitColumnWidth", json!({})),
-                    ("Default Width…", "dialog:defaultWidth", json!({})),
-                    ("-", "", json!(null)),
-                    ("Hide Rows", "home.hideRows", json!({})),
-                    ("Hide Columns", "home.hideColumns", json!({})),
-                    ("Unhide Rows", "home.unhideRows", json!({})),
-                    ("Unhide Columns", "home.unhideColumns", json!({})),
-                    ("Hide Sheet", "sheet.hide", json!({})),
-                    ("Unhide Sheet…", "sheet.unhide", json!({})),
-                    ("-", "", json!(null)),
-                    ("Rename Sheet", "dialog:renameSheet", json!({})),
-                    ("Move or Copy Sheet…", "dialog:moveSheet", json!({})),
-                    ("-", "", json!(null)),
-                    ("Protect Sheet…", "dialog:protectSheet", json!({})),
-                    ("Lock Cell", "home.lockCell", json!({})),
-                    ("Format Cells…", "dialog:formatCells", json!({})),
+                    "dialog:rowHeight",
+                    "home.autofitRowHeight",
+                    "dialog:columnWidth",
+                    "home.autofitColumnWidth",
+                    "dialog:defaultWidth",
+                    "home.hideRows",
+                    "home.hideColumns",
+                    "home.unhideRows",
+                    "home.unhideColumns",
+                    "sheet.hide",
+                    "sheet.unhide",
+                    "dialog:renameSheet",
+                    "dialog:moveSheet",
+                    "dialog:protectSheet",
+                    "home.lockCell",
+                    "dialog:formatCells",
                 ],
-            );
-        });
+            ) {
+                keytip(app, ui, sequence, fmt.rect.center_bottom());
+            }
+            let format_keys = matches!(app.keytips.prefix(), Some("HO" | "OC"));
+            let mut format_popup = egui::Popup::menu(&fmt);
+            if format_keys {
+                format_popup = format_popup.open_memory(egui::SetOpenCommand::Bool(true));
+            }
+            format_popup.show(|ui| {
+                menu_items(
+                    app,
+                    ui,
+                    &[
+                        ("Row Height…", "dialog:rowHeight", json!({})),
+                        ("AutoFit Row Height", "home.autofitRowHeight", json!({})),
+                        ("Column Width…", "dialog:columnWidth", json!({})),
+                        ("AutoFit Column Width", "home.autofitColumnWidth", json!({})),
+                        ("Default Width…", "dialog:defaultWidth", json!({})),
+                        ("-", "", json!(null)),
+                        ("Hide Rows", "home.hideRows", json!({})),
+                        ("Hide Columns", "home.hideColumns", json!({})),
+                        ("Unhide Rows", "home.unhideRows", json!({})),
+                        ("Unhide Columns", "home.unhideColumns", json!({})),
+                        ("Hide Sheet", "sheet.hide", json!({})),
+                        ("Unhide Sheet…", "sheet.unhide", json!({})),
+                        ("-", "", json!(null)),
+                        ("Rename Sheet", "dialog:renameSheet", json!({})),
+                        ("Move or Copy Sheet…", "dialog:moveSheet", json!({})),
+                        ("-", "", json!(null)),
+                        ("Protect Sheet…", "dialog:protectSheet", json!({})),
+                        ("Lock Cell", "home.lockCell", json!({})),
+                        ("Format Cells…", "dialog:formatCells", json!({})),
+                    ],
+                );
+            });
+        }
     });
     sep(ui);
     // Editing
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
-            let (s, sa) = split_button(ui, Icon::Sum, None, "AutoSum (⌘⇧T)");
-            control_keytip(app, ui, &sa, "formulas.autoSum");
-            if s {
-                act(app, "formulas.autoSum", json!({}));
-            }
-            egui::Popup::menu(&sa).show(|ui| {
-                for f in ["SUM", "AVERAGE", "COUNT", "MAX", "MIN"] {
-                    if ui.button(f).clicked() {
-                        act(app, "formulas.autoSum", json!({"function": f}));
+            if on_ribbon(app, ui, "formulas.autoSum") {
+                let (s, sa) = split_button(ui, Icon::Sum, None, "AutoSum (⌘⇧T)");
+                control_keytip(app, ui, &sa, "formulas.autoSum");
+                if s {
+                    act(app, "formulas.autoSum", json!({}));
+                }
+                egui::Popup::menu(&sa).show(|ui| {
+                    for f in ["SUM", "AVERAGE", "COUNT", "MAX", "MIN"] {
+                        if ui.button(f).clicked() {
+                            act(app, "formulas.autoSum", json!({"function": f}));
+                        }
                     }
-                }
-                ui.separator();
-                if ui.button(crate::i18n::t(ui, "More Functions…")).clicked() {
-                    app.open_dialog("insertFunction", json!({}));
-                }
+                    ui.separator();
+                    if ui.button(crate::i18n::t(ui, "More Functions…")).clicked() {
+                        app.open_dialog("insertFunction", json!({}));
+                    }
+                });
+            }
+        });
+        if any_on_ribbon(app, ui, &["edit.fillDown", "edit.fillRight", "edit.fillUp", "edit.fillLeft", "edit.flashFill"]) {
+            let fill = small_button(ui, Icon::FillDown, "", "Fill", true);
+            for sequence in keytip_table::group_extension(
+                app.keytips.prefix().unwrap_or_default(),
+                &["edit.fillDown", "edit.fillRight", "edit.fillUp", "edit.fillLeft", "dialog:series", "edit.flashFill"],
+            ) {
+                keytip(app, ui, sequence, fill.rect.center_bottom());
+            }
+            egui::Popup::menu(&fill).show(|ui| {
+                menu_items(
+                    app,
+                    ui,
+                    &[
+                        ("Down", "edit.fillDown", json!({})),
+                        ("Right", "edit.fillRight", json!({})),
+                        ("Up", "edit.fillUp", json!({})),
+                        ("Left", "edit.fillLeft", json!({})),
+                        ("Series…", "dialog:series", json!({})),
+                        ("Flash Fill", "edit.flashFill", json!({})),
+                    ],
+                );
             });
-        });
-        let fill = small_button(ui, Icon::FillDown, "", "Fill", true);
+        }
+        if any_on_ribbon(app, ui, &["edit.clearAll", "edit.clearFormats", "edit.clearContents", "edit.clearComments", "edit.clearHyperlinks"]) {
+            let clear = small_button(ui, Icon::Eraser, "", "Clear", true);
+            for sequence in keytip_table::group_extension(
+                app.keytips.prefix().unwrap_or_default(),
+                &["edit.clearAll", "edit.clearFormats", "edit.clearContents", "edit.clearComments", "edit.clearHyperlinks"],
+            ) {
+                keytip(app, ui, sequence, clear.rect.center_bottom());
+            }
+            egui::Popup::menu(&clear).show(|ui| {
+                menu_items(
+                    app,
+                    ui,
+                    &[
+                        ("Clear All", "edit.clearAll", json!({})),
+                        ("Clear Formats", "edit.clearFormats", json!({})),
+                        ("Clear Contents", "edit.clearContents", json!({})),
+                        ("Clear Comments and Notes", "edit.clearComments", json!({})),
+                        ("Clear Hyperlinks", "edit.clearHyperlinks", json!({})),
+                    ],
+                );
+            });
+        }
+    });
+    if any_on_ribbon(app, ui, &["data.sortAscending", "data.sortDescending", "data.filter", "data.clearFilter", "data.reapply"]) {
+        let sf = big_button(ui, Icon::SortFilter, "Sort &\nFilter", "Sort & Filter", true);
         for sequence in keytip_table::group_extension(
             app.keytips.prefix().unwrap_or_default(),
-            &["edit.fillDown", "edit.fillRight", "edit.fillUp", "edit.fillLeft", "dialog:series", "edit.flashFill"],
+            &["data.sortAscending", "data.sortDescending", "dialog:sort", "data.filter", "data.clearFilter", "data.reapply"],
         ) {
-            keytip(app, ui, sequence, fill.rect.center_bottom());
+            keytip(app, ui, sequence, sf.rect.center_bottom());
         }
-        egui::Popup::menu(&fill).show(|ui| {
+        egui::Popup::menu(&sf).show(|ui| {
             menu_items(
                 app,
                 ui,
                 &[
-                    ("Down", "edit.fillDown", json!({})),
-                    ("Right", "edit.fillRight", json!({})),
-                    ("Up", "edit.fillUp", json!({})),
-                    ("Left", "edit.fillLeft", json!({})),
-                    ("Series…", "dialog:series", json!({})),
-                    ("Flash Fill", "edit.flashFill", json!({})),
+                    ("Sort A to Z", "data.sortAscending", json!({})),
+                    ("Sort Z to A", "data.sortDescending", json!({})),
+                    ("Custom Sort…", "dialog:sort", json!({})),
+                    ("-", "", json!(null)),
+                    ("Filter", "data.filter", json!({})),
+                    ("Clear", "data.clearFilter", json!({})),
+                    ("Reapply", "data.reapply", json!({})),
                 ],
             );
         });
-        let clear = small_button(ui, Icon::Eraser, "", "Clear", true);
+    }
+    if any_on_ribbon(app, ui, &["edit.find", "edit.goToSpecial"]) {
+        let fs = big_button(ui, Icon::Find, "Find &\nSelect", "Find & Select", true);
+        crate::widgets::note_command(ui, fs.rect, "edit.find", false);
         for sequence in keytip_table::group_extension(
             app.keytips.prefix().unwrap_or_default(),
-            &["edit.clearAll", "edit.clearFormats", "edit.clearContents", "edit.clearComments", "edit.clearHyperlinks"],
+            &["dialog:find", "dialog:goTo", "dialog:goToSpecial", "edit.goToSpecial"],
         ) {
-            keytip(app, ui, sequence, clear.rect.center_bottom());
+            keytip(app, ui, sequence, fs.rect.center_bottom());
         }
-        egui::Popup::menu(&clear).show(|ui| {
+        egui::Popup::menu(&fs).show(|ui| {
             menu_items(
                 app,
                 ui,
                 &[
-                    ("Clear All", "edit.clearAll", json!({})),
-                    ("Clear Formats", "edit.clearFormats", json!({})),
-                    ("Clear Contents", "edit.clearContents", json!({})),
-                    ("Clear Comments and Notes", "edit.clearComments", json!({})),
-                    ("Clear Hyperlinks", "edit.clearHyperlinks", json!({})),
+                    ("Find…", "dialog:find", json!({})),
+                    ("Replace…", "dialog:find", json!({"replace": true})),
+                    ("Go To…", "dialog:goTo", json!({})),
+                    ("Go To Special…", "dialog:goToSpecial", json!({})),
+                    ("-", "", json!(null)),
+                    ("Formulas", "edit.goToSpecial", json!({"kind": "formulas"})),
+                    ("Notes", "edit.goToSpecial", json!({"kind": "notes"})),
+                    ("Conditional Formatting", "edit.goToSpecial", json!({"kind": "conditionalFormats"})),
+                    ("Constants", "edit.goToSpecial", json!({"kind": "constants"})),
+                    ("Data Validation", "edit.goToSpecial", json!({"kind": "dataValidation"})),
                 ],
             );
         });
-    });
-    let sf = big_button(ui, Icon::SortFilter, "Sort &\nFilter", "Sort & Filter", true);
-    for sequence in keytip_table::group_extension(
-        app.keytips.prefix().unwrap_or_default(),
-        &["data.sortAscending", "data.sortDescending", "dialog:sort", "data.filter", "data.clearFilter", "data.reapply"],
-    ) {
-        keytip(app, ui, sequence, sf.rect.center_bottom());
     }
-    egui::Popup::menu(&sf).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Sort A to Z", "data.sortAscending", json!({})),
-                ("Sort Z to A", "data.sortDescending", json!({})),
-                ("Custom Sort…", "dialog:sort", json!({})),
-                ("-", "", json!(null)),
-                ("Filter", "data.filter", json!({})),
-                ("Clear", "data.clearFilter", json!({})),
-                ("Reapply", "data.reapply", json!({})),
-            ],
-        );
-    });
-    let fs = big_button(ui, Icon::Find, "Find &\nSelect", "Find & Select", true);
-    crate::widgets::note_command(ui, fs.rect, "edit.find", false);
-    for sequence in keytip_table::group_extension(
-        app.keytips.prefix().unwrap_or_default(),
-        &["dialog:find", "dialog:goTo", "dialog:goToSpecial", "edit.goToSpecial"],
-    ) {
-        keytip(app, ui, sequence, fs.rect.center_bottom());
-    }
-    egui::Popup::menu(&fs).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Find…", "dialog:find", json!({})),
-                ("Replace…", "dialog:find", json!({"replace": true})),
-                ("Go To…", "dialog:goTo", json!({})),
-                ("Go To Special…", "dialog:goToSpecial", json!({})),
-                ("-", "", json!(null)),
-                ("Formulas", "edit.goToSpecial", json!({"kind": "formulas"})),
-                ("Notes", "edit.goToSpecial", json!({"kind": "notes"})),
-                ("Conditional Formatting", "edit.goToSpecial", json!({"kind": "conditionalFormats"})),
-                ("Constants", "edit.goToSpecial", json!({"kind": "constants"})),
-                ("Data Validation", "edit.goToSpecial", json!({"kind": "dataValidation"})),
-            ],
-        );
-    });
 }
 
 fn font_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let name = st.font.name.clone();
     let lang = app.ui.language;
+    if !on_ribbon(app, ui, "home.fontName") {
+        return;
+    }
     let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(font_label(lang, &name)).font(theme::ui_font(12.5))));
     control_keytip(app, ui, &resp, "home.fontName");
     let forced = invoke(app, "home.fontName");
@@ -1158,6 +1334,9 @@ pub const FONTS: &[&str] = &[
 fn size_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let size = st.font.size;
     let label = if size.fract() == 0.0 { format!("{}", size as i32) } else { format!("{size}") };
+    if !on_ribbon(app, ui, "home.fontSize") {
+        return;
+    }
     let resp = ui.add_sized([52.0, 24.0], egui::Button::new(egui::RichText::new(&label).font(theme::ui_font(12.5))));
     control_keytip(app, ui, &resp, "home.fontSize");
     let forced = invoke(app, "home.fontSize");
@@ -1183,6 +1362,9 @@ fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let current = format!("{kind:?}");
     let lang = app.ui.language;
     let sample = app.session.active().and_then(|d| d.wb.active().map(|sh| sh.value(d.selection.active))).unwrap_or_default();
+    if !on_ribbon(app, ui, "home.numberFormat") {
+        return;
+    }
     let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(lang.tr_exact(&current)).font(theme::ui_font(12.5))));
     control_keytip(app, ui, &resp, "home.numberFormat");
     let forced = invoke(app, "home.numberFormat");
@@ -1433,19 +1615,23 @@ fn cell_style_gallery(app: &mut SheetApp, ui: &mut Ui) {
 }
 
 fn insert(app: &mut SheetApp, ui: &mut Ui) {
-    let __k = big_button(ui, Icon::PivotTable, "PivotTable", "PivotTable", false);
-    control_keytip(app, ui, &__k, "insert.pivotTable");
-    if __k.clicked() {
-        act(app, "insert.pivotTable", json!({}));
+    if on_ribbon(app, ui, "insert.pivotTable") {
+        let __k = big_button(ui, Icon::PivotTable, "PivotTable", "PivotTable", false);
+        control_keytip(app, ui, &__k, "insert.pivotTable");
+        if __k.clicked() {
+            act(app, "insert.pivotTable", json!({}));
+        }
     }
-    let __k = big_button(ui, Icon::Table, "Table", "Table (⌘T)", false);
-    control_keytip(app, ui, &__k, "insert.table");
-    if __k.clicked() {
-        act(app, "insert.table", json!({}));
+    if on_ribbon(app, ui, "insert.table") {
+        let __k = big_button(ui, Icon::Table, "Table", "Table (⌘T)", false);
+        control_keytip(app, ui, &__k, "insert.table");
+        if __k.clicked() {
+            act(app, "insert.table", json!({}));
+        }
     }
     sep(ui);
     // Host lock: no local pictures.
-    if app.allowed("insert.picture") {
+    if any_on_ribbon(app, ui, &["insert.picture"]) {
         let pic = big_button(ui, Icon::Picture, "Pictures", "Insert a picture", true);
         anchor_keytip(app, ui, &pic, &["insert.picture"]);
         pic.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Pictures"));
@@ -1458,54 +1644,60 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
             }
         });
     }
-    let shapes = big_button(ui, Icon::Shapes, "Shapes", "Shapes", true);
-    anchor_keytip(app, ui, &shapes, &["insert.shape"]);
-    egui::Popup::menu(&shapes).show(|ui| {
-        for (label, kind) in [
-            ("Rectangle", "rectangle"),
-            ("Rounded Rectangle", "roundedRectangle"),
-            ("Oval", "ellipse"),
-            ("Triangle", "triangle"),
-            ("Line", "line"),
-            ("Arrow", "arrow"),
-            ("Text Box", "textBox"),
-        ] {
-            if ui.button(crate::i18n::t(ui, label)).clicked() {
-                act(app, "insert.shape", json!({"kind": kind}));
-            }
-        }
-    });
-    let icn = big_button(ui, Icon::Theme, "Icons", "Insert an icon", true);
-    anchor_keytip(app, ui, &icn, &["insert.icons"]);
-    egui::Popup::menu(&icn).show(|ui| {
-        ui.set_width(260.0);
-        egui::Grid::new("icon_lib").show(ui, |ui| {
-            for (i, (name, icon)) in icons::LIBRARY.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(r, 4.0, Tokens::get(ui.ctx()).hover);
-                }
-                icons::paint(ui.painter(), r.shrink(6.0), *icon, Tokens::get(ui.ctx()).text);
-                if resp.on_hover_text(*name).clicked() {
-                    act(app, "insert.icons", json!({"name": name}));
-                    ui.close();
-                }
-                if (i + 1) % 6 == 0 {
-                    ui.end_row();
+    if any_on_ribbon(app, ui, &["insert.shape"]) {
+        let shapes = big_button(ui, Icon::Shapes, "Shapes", "Shapes", true);
+        anchor_keytip(app, ui, &shapes, &["insert.shape"]);
+        egui::Popup::menu(&shapes).show(|ui| {
+            for (label, kind) in [
+                ("Rectangle", "rectangle"),
+                ("Rounded Rectangle", "roundedRectangle"),
+                ("Oval", "ellipse"),
+                ("Triangle", "triangle"),
+                ("Line", "line"),
+                ("Arrow", "arrow"),
+                ("Text Box", "textBox"),
+            ] {
+                if ui.button(crate::i18n::t(ui, label)).clicked() {
+                    act(app, "insert.shape", json!({"kind": kind}));
                 }
             }
         });
-    });
+    }
+    if any_on_ribbon(app, ui, &["insert.icons"]) {
+        let icn = big_button(ui, Icon::Theme, "Icons", "Insert an icon", true);
+        anchor_keytip(app, ui, &icn, &["insert.icons"]);
+        egui::Popup::menu(&icn).show(|ui| {
+            ui.set_width(260.0);
+            egui::Grid::new("icon_lib").show(ui, |ui| {
+                for (i, (name, icon)) in icons::LIBRARY.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 4.0, Tokens::get(ui.ctx()).hover);
+                    }
+                    icons::paint(ui.painter(), r.shrink(6.0), *icon, Tokens::get(ui.ctx()).text);
+                    if resp.on_hover_text(*name).clicked() {
+                        act(app, "insert.icons", json!({"name": name}));
+                        ui.close();
+                    }
+                    if (i + 1) % 6 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    }
     sep(ui);
-    let __k = big_button(ui, Icon::Chart, "Recommended\nCharts", "Recommended Charts", false);
-    control_keytip(app, ui, &__k, "insert.recommendedCharts");
-    if __k.clicked() {
-        match app.run("insert.recommendedCharts", json!({})) {
-            // The new chart is selected, as after inserting any other object (see insert.chart
-            // in dialogs.rs) — otherwise the prior cell/range selection is left in place, and
-            // Del right after inserting deletes the source data instead of the chart.
-            Ok(r) => app.selected_chart = r.get("chart").and_then(serde_json::Value::as_u64).and_then(|id| u32::try_from(id).ok()),
-            Err(e) => app.message = Some(("GridCraft".into(), crate::clean_error(&e))),
+    if on_ribbon(app, ui, "insert.recommendedCharts") {
+        let __k = big_button(ui, Icon::Chart, "Recommended\nCharts", "Recommended Charts", false);
+        control_keytip(app, ui, &__k, "insert.recommendedCharts");
+        if __k.clicked() {
+            match app.run("insert.recommendedCharts", json!({})) {
+                // The new chart is selected, as after inserting any other object (see insert.chart
+                // in dialogs.rs) — otherwise the prior cell/range selection is left in place, and
+                // Del right after inserting deletes the source data instead of the chart.
+                Ok(r) => app.selected_chart = r.get("chart").and_then(serde_json::Value::as_u64).and_then(|id| u32::try_from(id).ok()),
+                Err(e) => app.message = Some(("GridCraft".into(), crate::clean_error(&e))),
+            }
         }
     }
     ui.vertical(|ui| {
@@ -1537,6 +1729,9 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
                 ),
                 (Icon::ChartPie, "Pie or Doughnut", "insert.chart.pie", vec![("Pie", "pie", ""), ("Doughnut", "doughnut", "")]),
             ] {
+                if !on_ribbon(app, ui, cid) {
+                    continue;
+                }
                 let r = small_button(ui, icon, "", tip, true);
                 control_keytip(app, ui, &r, cid);
                 let forced_c = invoke(app, cid);
@@ -1573,6 +1768,9 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
                     ],
                 ),
             ] {
+                if !on_ribbon(app, ui, cid) {
+                    continue;
+                }
                 let r = small_button(ui, icon, "", tip, true);
                 control_keytip(app, ui, &r, cid);
                 let forced_c = invoke(app, cid);
@@ -1587,7 +1785,7 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
         });
     });
     sep(ui);
-    if big_button(ui, Icon::Filter, "Slicer", "Insert a slicer to filter a table", false).clicked() {
+    if on_ribbon(app, ui, "insert.slicer") && big_button(ui, Icon::Filter, "Slicer", "Insert a slicer to filter a table", false).clicked() {
         act(app, "insert.slicer", json!({}));
     }
     sep(ui);
@@ -1602,7 +1800,8 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
     });
     sep(ui);
     // Cell Controls.
-    if big_button(ui, Icon::Checkbox, "Checkbox", "Insert checkboxes in the selected cells", false).clicked() {
+    if on_ribbon(app, ui, "insert.checkbox") && big_button(ui, Icon::Checkbox, "Checkbox", "Insert checkboxes in the selected cells", false).clicked()
+    {
         act(app, "insert.checkbox", json!({}));
     }
     sep(ui);
@@ -1617,10 +1816,12 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
         app.open_dialog("comment", json!({"threaded": true}));
     }
     sep(ui);
-    let __k = big_button(ui, Icon::TextBox, "Text\nBox", "Text Box", false);
-    control_keytip(app, ui, &__k, "insert.textBox");
-    if __k.clicked() {
-        act(app, "insert.textBox", json!({}));
+    if on_ribbon(app, ui, "insert.textBox") {
+        let __k = big_button(ui, Icon::TextBox, "Text\nBox", "Text Box", false);
+        control_keytip(app, ui, &__k, "insert.textBox");
+        if __k.clicked() {
+            act(app, "insert.textBox", json!({}));
+        }
     }
     let __k = big_button(ui, Icon::PageLayout, "Header &\nFooter", "Header & Footer", false);
     control_keytip(app, ui, &__k, "dialog:headerFooter");
@@ -1628,139 +1829,163 @@ fn insert(app: &mut SheetApp, ui: &mut Ui) {
         // As in Excel: Page Layout view, editing the header in place (the dialog is under Page Setup).
         crate::paper_view::start_editing(app);
     }
-    let sym = big_button(ui, Icon::Symbol, "Symbol", "Symbol", true);
-    control_keytip(app, ui, &sym, "insert.symbol");
-    egui::Popup::menu(&sym).show(|ui| {
-        ui.set_width(260.0);
-        ui.horizontal_wrapped(|ui| {
-            for ch in [
-                "€", "£", "¥", "©", "®", "™", "±", "≠", "≤", "≥", "÷", "×", "∞", "µ", "α", "β", "π", "Σ", "Ω", "°", "•", "…", "→", "←", "↑", "↓",
-                "✓", "★", "½", "¼",
-            ] {
-                if ui.button(ch).clicked() {
-                    act(app, "insert.symbol", json!({"char": ch}));
+    if on_ribbon(app, ui, "insert.symbol") {
+        let sym = big_button(ui, Icon::Symbol, "Symbol", "Symbol", true);
+        control_keytip(app, ui, &sym, "insert.symbol");
+        egui::Popup::menu(&sym).show(|ui| {
+            ui.set_width(260.0);
+            ui.horizontal_wrapped(|ui| {
+                for ch in [
+                    "€", "£", "¥", "©", "®", "™", "±", "≠", "≤", "≥", "÷", "×", "∞", "µ", "α", "β", "π", "Σ", "Ω", "°", "•", "…", "→", "←", "↑", "↓",
+                    "✓", "★", "½", "¼",
+                ] {
+                    if ui.button(ch).clicked() {
+                        act(app, "insert.symbol", json!({"char": ch}));
+                    }
                 }
-            }
+            });
         });
-    });
+    }
 }
 
 fn draw(app: &mut SheetApp, ui: &mut Ui) {
     let tool = app.session.draw_tool.clone();
-    let __k = big_button(ui, Icon::Shapes, "Select\nObjects", "Select and move ink and shapes", false);
-    control_keytip(app, ui, &__k, "draw.lasso");
-    if __k.clicked() {
-        act(app, "draw.lasso", json!({}));
+    if on_ribbon(app, ui, "draw.lasso") {
+        let __k = big_button(ui, Icon::Shapes, "Select\nObjects", "Select and move ink and shapes", false);
+        control_keytip(app, ui, &__k, "draw.lasso");
+        if __k.clicked() {
+            act(app, "draw.lasso", json!({}));
+        }
     }
     sep(ui);
     for (label, color) in [("Pen\nBlue", "#1F5FC9"), ("Pen\nBlack", "#000000"), ("Pen\nRed", "#D13B2F"), ("Highlighter", "#F2E33A")] {
         let on = tool == "pen" && app.session.draw_color.eq_ignore_ascii_case(color);
-        let r = big_button(ui, Icon::Pen, label, "Draw with ink", false);
-        if on {
-            ui.painter().rect_stroke(r.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
-        }
-        if r.clicked() {
-            let width = if label == "Highlighter" { 12.0 } else { 2.0 };
-            act(app, "draw.pen", json!({"on": !on, "color": color, "width": width}));
+        if on_ribbon(app, ui, "draw.pen") {
+            let r = big_button(ui, Icon::Pen, label, "Draw with ink", false);
+            if on {
+                ui.painter().rect_stroke(r.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
+            }
+            if r.clicked() {
+                let width = if label == "Highlighter" { 12.0 } else { 2.0 };
+                act(app, "draw.pen", json!({"on": !on, "color": color, "width": width}));
+            }
         }
     }
-    let er = big_button(ui, Icon::Eraser, "Eraser", "Erase ink strokes", false);
-    if tool == "eraser" {
-        ui.painter().rect_stroke(er.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
-    }
-    if er.clicked() {
-        act(app, "draw.eraser", json!({}));
+    if on_ribbon(app, ui, "draw.eraser") {
+        let er = big_button(ui, Icon::Eraser, "Eraser", "Erase ink strokes", false);
+        if tool == "eraser" {
+            ui.painter().rect_stroke(er.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
+        }
+        if er.clicked() {
+            act(app, "draw.eraser", json!({}));
+        }
     }
     sep(ui);
-    let __k = big_button(ui, Icon::Shapes, "Ink to\nShape", "Convert the last ink stroke to a shape", false);
-    control_keytip(app, ui, &__k, "draw.inkToShape");
-    if __k.clicked() {
-        act(app, "draw.inkToShape", json!({}));
+    if on_ribbon(app, ui, "draw.inkToShape") {
+        let __k = big_button(ui, Icon::Shapes, "Ink to\nShape", "Convert the last ink stroke to a shape", false);
+        control_keytip(app, ui, &__k, "draw.inkToShape");
+        if __k.clicked() {
+            act(app, "draw.inkToShape", json!({}));
+        }
     }
 }
 
 fn page_layout(app: &mut SheetApp, ui: &mut Ui) {
-    let th = big_button(ui, Icon::Theme, "Themes", "Themes", true);
-    anchor_keytip(app, ui, &th, &["pageLayout.theme"]);
-    egui::Popup::menu(&th).show(|ui| {
-        for (name, colors) in gridcraft_engine::cmd::view::themes() {
-            ui.horizontal(|ui| {
-                for c in colors.iter().skip(4).take(6) {
-                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(r, 1.0, Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, *c as u8));
-                }
-                if ui.button(name).clicked() {
-                    act(app, "pageLayout.theme", json!({"name": name}));
-                }
-            });
-        }
-    });
-    sep(ui);
-    let m = big_button(ui, Icon::Margins, "Margins", "Margins", true);
-    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["pageLayout.margins", "dialog:pageSetup"]) {
-        keytip(app, ui, sequence, m.rect.center_bottom());
-    }
-    egui::Popup::menu(&m).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Normal", "pageLayout.margins", json!({"preset": "normal"})),
-                ("Wide", "pageLayout.margins", json!({"preset": "wide"})),
-                ("Narrow", "pageLayout.margins", json!({"preset": "narrow"})),
-                ("Custom Margins…", "dialog:pageSetup", json!({})),
-            ],
-        );
-    });
-    let o = big_button(ui, Icon::Orient, "Page Layout|Orientation", "Page Layout|Orientation", true);
-    control_keytip(app, ui, &o, "pageLayout.orientation");
-    egui::Popup::menu(&o).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Portrait", "pageLayout.orientation", json!({"orientation": "portrait"})),
-                ("Landscape", "pageLayout.orientation", json!({"orientation": "landscape"})),
-            ],
-        );
-    });
-    let s = big_button(ui, Icon::Paper, "Size", "Paper Size", true);
-    control_keytip(app, ui, &s, "pageLayout.size");
-    egui::Popup::menu(&s).show(|ui| {
-        for p in ["Letter", "Legal", "Tabloid", "Executive", "A3", "A4", "A5"] {
-            if ui.button(p).clicked() {
-                act(app, "pageLayout.size", json!({"paper": p}));
+    if any_on_ribbon(app, ui, &["pageLayout.theme"]) {
+        let th = big_button(ui, Icon::Theme, "Themes", "Themes", true);
+        anchor_keytip(app, ui, &th, &["pageLayout.theme"]);
+        egui::Popup::menu(&th).show(|ui| {
+            for (name, colors) in gridcraft_engine::cmd::view::themes() {
+                ui.horizontal(|ui| {
+                    for c in colors.iter().skip(4).take(6) {
+                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 1.0, Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, *c as u8));
+                    }
+                    if ui.button(name).clicked() {
+                        act(app, "pageLayout.theme", json!({"name": name}));
+                    }
+                });
             }
-        }
-    });
-    let pa = big_button(ui, Icon::PrintArea, "Print\nArea", "Print Area", true);
-    anchor_keytip(app, ui, &pa, &["pageLayout.printArea"]);
-    egui::Popup::menu(&pa).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[("Set Print Area", "pageLayout.printArea", json!({})), ("Clear Print Area", "pageLayout.printArea", json!({"clear": true}))],
-        );
-    });
-    let br = big_button(ui, Icon::PageBreak, "Breaks", "Page Breaks", true);
-    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["pageLayout.breaks"]) {
-        keytip(app, ui, sequence, br.rect.center_bottom());
+        });
     }
-    egui::Popup::menu(&br).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Insert Page Break", "pageLayout.breaks", json!({"insert": true})),
-                ("Remove Page Break", "pageLayout.breaks", json!({"remove": true})),
-                ("Reset All Page Breaks", "pageLayout.breaks", json!({"reset": true})),
-            ],
-        );
-    });
-    let __k = big_button(ui, Icon::Sheet, "Print\nTitles", "Print Titles", false);
-    control_keytip(app, ui, &__k, "pageLayout.printTitles");
-    if __k.clicked() {
-        app.open_dialog("pageSetup", json!({"tab": "Sheet"}));
+    sep(ui);
+    if on_ribbon(app, ui, "pageLayout.margins") {
+        let m = big_button(ui, Icon::Margins, "Margins", "Margins", true);
+        for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["pageLayout.margins", "dialog:pageSetup"]) {
+            keytip(app, ui, sequence, m.rect.center_bottom());
+        }
+        egui::Popup::menu(&m).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Normal", "pageLayout.margins", json!({"preset": "normal"})),
+                    ("Wide", "pageLayout.margins", json!({"preset": "wide"})),
+                    ("Narrow", "pageLayout.margins", json!({"preset": "narrow"})),
+                    ("Custom Margins…", "dialog:pageSetup", json!({})),
+                ],
+            );
+        });
+    }
+    if on_ribbon(app, ui, "pageLayout.orientation") {
+        let o = big_button(ui, Icon::Orient, "Page Layout|Orientation", "Page Layout|Orientation", true);
+        control_keytip(app, ui, &o, "pageLayout.orientation");
+        egui::Popup::menu(&o).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Portrait", "pageLayout.orientation", json!({"orientation": "portrait"})),
+                    ("Landscape", "pageLayout.orientation", json!({"orientation": "landscape"})),
+                ],
+            );
+        });
+    }
+    if on_ribbon(app, ui, "pageLayout.size") {
+        let s = big_button(ui, Icon::Paper, "Size", "Paper Size", true);
+        control_keytip(app, ui, &s, "pageLayout.size");
+        egui::Popup::menu(&s).show(|ui| {
+            for p in ["Letter", "Legal", "Tabloid", "Executive", "A3", "A4", "A5"] {
+                if ui.button(p).clicked() {
+                    act(app, "pageLayout.size", json!({"paper": p}));
+                }
+            }
+        });
+    }
+    if any_on_ribbon(app, ui, &["pageLayout.printArea"]) {
+        let pa = big_button(ui, Icon::PrintArea, "Print\nArea", "Print Area", true);
+        anchor_keytip(app, ui, &pa, &["pageLayout.printArea"]);
+        egui::Popup::menu(&pa).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[("Set Print Area", "pageLayout.printArea", json!({})), ("Clear Print Area", "pageLayout.printArea", json!({"clear": true}))],
+            );
+        });
+    }
+    if on_ribbon(app, ui, "pageLayout.breaks") {
+        let br = big_button(ui, Icon::PageBreak, "Breaks", "Page Breaks", true);
+        for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["pageLayout.breaks"]) {
+            keytip(app, ui, sequence, br.rect.center_bottom());
+        }
+        egui::Popup::menu(&br).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Insert Page Break", "pageLayout.breaks", json!({"insert": true})),
+                    ("Remove Page Break", "pageLayout.breaks", json!({"remove": true})),
+                    ("Reset All Page Breaks", "pageLayout.breaks", json!({"reset": true})),
+                ],
+            );
+        });
+    }
+    if on_ribbon(app, ui, "pageLayout.printTitles") {
+        let __k = big_button(ui, Icon::Sheet, "Print\nTitles", "Print Titles", false);
+        control_keytip(app, ui, &__k, "pageLayout.printTitles");
+        if __k.clicked() {
+            app.open_dialog("pageSetup", json!({"tab": "Sheet"}));
+        }
     }
     sep(ui);
     let sh = app
@@ -1775,41 +2000,51 @@ fn page_layout(app: &mut SheetApp, ui: &mut Ui) {
     ui.vertical(|ui| {
         ui.label(egui::RichText::new(app.ui.language.tr("Gridlines")).strong().small());
         let mut v = sh.0;
-        let resp = ui.checkbox(&mut v, screen);
-        control_keytip(app, ui, &resp, "view.gridlines");
-        if resp.changed() || invoke(app, "view.gridlines") {
-            act(app, "view.gridlines", json!({"on": checkbox_on(resp.changed(), v)}));
+        if on_ribbon(app, ui, "view.gridlines") {
+            let resp = ui.checkbox(&mut v, screen);
+            control_keytip(app, ui, &resp, "view.gridlines");
+            if resp.changed() || invoke(app, "view.gridlines") {
+                act(app, "view.gridlines", json!({"on": checkbox_on(resp.changed(), v)}));
+            }
         }
         let mut p = sh.2;
-        let resp = ui.checkbox(&mut p, print);
-        control_keytip(app, ui, &resp, "pageLayout.printGridlines");
-        if resp.changed() || invoke(app, "pageLayout.printGridlines") {
-            act(app, "pageLayout.printGridlines", json!({"on": checkbox_on(resp.changed(), p)}));
+        if on_ribbon(app, ui, "pageLayout.printGridlines") {
+            let resp = ui.checkbox(&mut p, print);
+            control_keytip(app, ui, &resp, "pageLayout.printGridlines");
+            if resp.changed() || invoke(app, "pageLayout.printGridlines") {
+                act(app, "pageLayout.printGridlines", json!({"on": checkbox_on(resp.changed(), p)}));
+            }
         }
     });
     ui.vertical(|ui| {
         ui.label(egui::RichText::new(app.ui.language.tr("Headings")).strong().small());
         let mut v = sh.1;
-        let resp = ui.checkbox(&mut v, screen);
-        control_keytip(app, ui, &resp, "view.headings");
-        if resp.changed() || invoke(app, "view.headings") {
-            act(app, "view.headings", json!({"on": checkbox_on(resp.changed(), v)}));
+        if on_ribbon(app, ui, "view.headings") {
+            let resp = ui.checkbox(&mut v, screen);
+            control_keytip(app, ui, &resp, "view.headings");
+            if resp.changed() || invoke(app, "view.headings") {
+                act(app, "view.headings", json!({"on": checkbox_on(resp.changed(), v)}));
+            }
         }
         let mut p = sh.3;
-        let resp = ui.checkbox(&mut p, print);
-        control_keytip(app, ui, &resp, "pageLayout.printHeadings");
-        if resp.changed() || invoke(app, "pageLayout.printHeadings") {
-            act(app, "pageLayout.printHeadings", json!({"on": checkbox_on(resp.changed(), p)}));
+        if on_ribbon(app, ui, "pageLayout.printHeadings") {
+            let resp = ui.checkbox(&mut p, print);
+            control_keytip(app, ui, &resp, "pageLayout.printHeadings");
+            if resp.changed() || invoke(app, "pageLayout.printHeadings") {
+                act(app, "pageLayout.printHeadings", json!({"on": checkbox_on(resp.changed(), p)}));
+            }
         }
     });
     let rtl = app.session.active().and_then(|d| d.wb.active()).is_some_and(|s| s.right_to_left);
-    let r = big_button(ui, Icon::SheetRtl, "Sheet\nRight-to-Left", "Sheet Right-to-Left", false);
-    if rtl {
-        let t = Tokens::get(ui.ctx());
-        ui.painter().rect_stroke(r.rect, 5.0, egui::Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
-    }
-    if r.clicked() {
-        act(app, "view.rightToLeft", json!({"on": !rtl}));
+    if on_ribbon(app, ui, "view.rightToLeft") {
+        let r = big_button(ui, Icon::SheetRtl, "Sheet\nRight-to-Left", "Sheet Right-to-Left", false);
+        if rtl {
+            let t = Tokens::get(ui.ctx());
+            ui.painter().rect_stroke(r.rect, 5.0, egui::Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+        }
+        if r.clicked() {
+            act(app, "view.rightToLeft", json!({"on": !rtl}));
+        }
     }
 }
 
@@ -1819,10 +2054,12 @@ fn formulas(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         app.open_dialog("insertFunction", json!({}));
     }
-    let s = big_button(ui, Icon::Sum, "AutoSum", "AutoSum", true);
-    control_keytip(app, ui, &s, "formulas.autoSum");
-    if s.clicked() {
-        act(app, "formulas.autoSum", json!({}));
+    if on_ribbon(app, ui, "formulas.autoSum") {
+        let s = big_button(ui, Icon::Sum, "AutoSum", "AutoSum", true);
+        control_keytip(app, ui, &s, "formulas.autoSum");
+        if s.clicked() {
+            act(app, "formulas.autoSum", json!({}));
+        }
     }
     for (label, cat, cid) in [
         ("Financial", "Financial", "formulas.financial"),
@@ -1833,6 +2070,9 @@ fn formulas(app: &mut SheetApp, ui: &mut Ui) {
         ("Math &\nTrig", "MathTrig", "formulas.mathTrig"),
         ("More\nFunctions", "Statistical", "formulas.moreFunctions"),
     ] {
+        if !on_ribbon(app, ui, cid) {
+            continue;
+        }
         let r = big_button(ui, Icon::Book, label, label, true);
         control_keytip(app, ui, &r, cid);
         let forced_c = invoke(app, cid);
@@ -1879,39 +2119,49 @@ fn formulas(app: &mut SheetApp, ui: &mut Ui) {
                 }
             }
         });
-        let __k = small_button(ui, Icon::Table, "Create from Selection", "Create from Selection", false);
-        control_keytip(app, ui, &__k, "formulas.createFromSelection");
-        if __k.clicked() {
-            act(app, "formulas.createFromSelection", json!({}));
+        if on_ribbon(app, ui, "formulas.createFromSelection") {
+            let __k = small_button(ui, Icon::Table, "Create from Selection", "Create from Selection", false);
+            control_keytip(app, ui, &__k, "formulas.createFromSelection");
+            if __k.clicked() {
+                act(app, "formulas.createFromSelection", json!({}));
+            }
         }
     });
     sep(ui);
     ui.vertical(|ui| {
-        let b = small_button(ui, Icon::Trace, "Trace Precedents", "Trace Precedents", false);
-        crate::widgets::note_command(ui, b.rect, "formulas.tracePrecedents", false);
-        if b.clicked()
-            && let Ok(r) = app.run("formulas.tracePrecedents", json!({}))
-        {
-            app.grid.trace = Some(r);
+        if on_ribbon(app, ui, "formulas.tracePrecedents") {
+            let b = small_button(ui, Icon::Trace, "Trace Precedents", "Trace Precedents", false);
+            crate::widgets::note_command(ui, b.rect, "formulas.tracePrecedents", false);
+            if b.clicked()
+                && let Ok(r) = app.run("formulas.tracePrecedents", json!({}))
+            {
+                app.grid.trace = Some(r);
+            }
         }
-        let b = small_button(ui, Icon::Trace, "Trace Dependents", "Trace Dependents", false);
-        crate::widgets::note_command(ui, b.rect, "formulas.traceDependents", false);
-        if b.clicked()
-            && let Ok(r) = app.run("formulas.traceDependents", json!({}))
-        {
-            app.grid.trace = Some(r);
+        if on_ribbon(app, ui, "formulas.traceDependents") {
+            let b = small_button(ui, Icon::Trace, "Trace Dependents", "Trace Dependents", false);
+            crate::widgets::note_command(ui, b.rect, "formulas.traceDependents", false);
+            if b.clicked()
+                && let Ok(r) = app.run("formulas.traceDependents", json!({}))
+            {
+                app.grid.trace = Some(r);
+            }
         }
-        let b = small_button(ui, Icon::Close, "Remove Arrows", "Remove Arrows", false);
-        crate::widgets::note_command(ui, b.rect, "formulas.removeArrows", false);
-        if b.clicked() {
-            app.grid.trace = None;
+        if on_ribbon(app, ui, "formulas.removeArrows") {
+            let b = small_button(ui, Icon::Close, "Remove Arrows", "Remove Arrows", false);
+            crate::widgets::note_command(ui, b.rect, "formulas.removeArrows", false);
+            if b.clicked() {
+                app.grid.trace = None;
+            }
         }
     });
     ui.vertical(|ui| {
-        let __k = small_button(ui, Icon::Fx, "Show Formulas", "Show Formulas (⌃`)", false);
-        control_keytip(app, ui, &__k, "formulas.showFormulas");
-        if __k.clicked() {
-            act(app, "formulas.showFormulas", json!({}));
+        if on_ribbon(app, ui, "formulas.showFormulas") {
+            let __k = small_button(ui, Icon::Fx, "Show Formulas", "Show Formulas (⌃`)", false);
+            control_keytip(app, ui, &__k, "formulas.showFormulas");
+            if __k.clicked() {
+                act(app, "formulas.showFormulas", json!({}));
+            }
         }
         let __k = small_button(ui, Icon::Validation, "Error Checking", "Error Checking", false);
         control_keytip(app, ui, &__k, "dialog:errorChecking");
@@ -1924,44 +2174,52 @@ fn formulas(app: &mut SheetApp, ui: &mut Ui) {
             app.open_dialog("evaluateFormula", json!({}));
         }
     });
-    let b = big_button(ui, Icon::Search, "Watch\nWindow", "Watch Window", false);
-    crate::widgets::note_command(ui, b.rect, "formulas.watchWindow", false);
-    if b.clicked() {
-        app.grid.pane = Some("watch".into());
+    if on_ribbon(app, ui, "formulas.watchWindow") {
+        let b = big_button(ui, Icon::Search, "Watch\nWindow", "Watch Window", false);
+        crate::widgets::note_command(ui, b.rect, "formulas.watchWindow", false);
+        if b.clicked() {
+            app.grid.pane = Some("watch".into());
+        }
     }
     sep(ui);
-    let co = big_button(ui, Icon::Calc, "Calculation\nOptions", "Calculation Options", true);
-    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["formulas.calculationOptions"]) {
-        keytip(app, ui, sequence, co.rect.center_bottom());
-    }
-    egui::Popup::menu(&co).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Automatic", "formulas.calculationOptions", json!({"mode": "automatic"})),
-                ("Automatic Except for Data Tables", "formulas.calculationOptions", json!({"mode": "automaticExceptTables"})),
-                ("Manual", "formulas.calculationOptions", json!({"mode": "manual"})),
-            ],
-        );
-    });
-    ui.vertical(|ui| {
-        let __k = small_button(ui, Icon::Calc, "Calculate Now", "Calculate Now (F9)", false);
-        control_keytip(app, ui, &__k, "formulas.calculateNow");
-        if __k.clicked() {
-            act(app, "formulas.calculateNow", json!({}));
+    if on_ribbon(app, ui, "formulas.calculationOptions") {
+        let co = big_button(ui, Icon::Calc, "Calculation\nOptions", "Calculation Options", true);
+        for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["formulas.calculationOptions"]) {
+            keytip(app, ui, sequence, co.rect.center_bottom());
         }
-        let __k = small_button(ui, Icon::Sheet, "Calculate Sheet", "Calculate Sheet (⇧F9)", false);
-        control_keytip(app, ui, &__k, "formulas.calculateSheet");
-        if __k.clicked() {
-            act(app, "formulas.calculateSheet", json!({}));
+        egui::Popup::menu(&co).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Automatic", "formulas.calculationOptions", json!({"mode": "automatic"})),
+                    ("Automatic Except for Data Tables", "formulas.calculationOptions", json!({"mode": "automaticExceptTables"})),
+                    ("Manual", "formulas.calculationOptions", json!({"mode": "manual"})),
+                ],
+            );
+        });
+    }
+    ui.vertical(|ui| {
+        if on_ribbon(app, ui, "formulas.calculateNow") {
+            let __k = small_button(ui, Icon::Calc, "Calculate Now", "Calculate Now (F9)", false);
+            control_keytip(app, ui, &__k, "formulas.calculateNow");
+            if __k.clicked() {
+                act(app, "formulas.calculateNow", json!({}));
+            }
+        }
+        if on_ribbon(app, ui, "formulas.calculateSheet") {
+            let __k = small_button(ui, Icon::Sheet, "Calculate Sheet", "Calculate Sheet (⇧F9)", false);
+            control_keytip(app, ui, &__k, "formulas.calculateSheet");
+            if __k.clicked() {
+                act(app, "formulas.calculateSheet", json!({}));
+            }
         }
     });
 }
 
 fn data(app: &mut SheetApp, ui: &mut Ui) {
     // Host lock: the data goes into this workbook (its own picker); the Open dialog is shut.
-    if app.allowed("data.getData") {
+    if on_ribbon(app, ui, "data.getData") {
         let gd = big_button(ui, Icon::Folder, "Get Data\n(Text/CSV)", "Import a text or CSV file", false);
         control_keytip(app, ui, &gd, "data.getData");
         if gd.clicked() {
@@ -1970,15 +2228,19 @@ fn data(app: &mut SheetApp, ui: &mut Ui) {
         sep(ui);
     }
     ui.vertical(|ui| {
-        let __k = small_button(ui, Icon::SortAsc, "", "Sort A to Z", false);
-        control_keytip(app, ui, &__k, "data.sortAscending");
-        if __k.clicked() {
-            act(app, "data.sortAscending", json!({}));
+        if on_ribbon(app, ui, "data.sortAscending") {
+            let __k = small_button(ui, Icon::SortAsc, "", "Sort A to Z", false);
+            control_keytip(app, ui, &__k, "data.sortAscending");
+            if __k.clicked() {
+                act(app, "data.sortAscending", json!({}));
+            }
         }
-        let __k = small_button(ui, Icon::SortDesc, "", "Sort Z to A", false);
-        control_keytip(app, ui, &__k, "data.sortDescending");
-        if __k.clicked() {
-            act(app, "data.sortDescending", json!({}));
+        if on_ribbon(app, ui, "data.sortDescending") {
+            let __k = small_button(ui, Icon::SortDesc, "", "Sort Z to A", false);
+            control_keytip(app, ui, &__k, "data.sortDescending");
+            if __k.clicked() {
+                act(app, "data.sortDescending", json!({}));
+            }
         }
     });
     let __k = big_button(ui, Icon::SortFilter, "Sort", "Custom Sort", false);
@@ -1986,86 +2248,102 @@ fn data(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         app.open_dialog("sort", json!({}));
     }
-    let __k = big_button(ui, Icon::Filter, "Filter", "Filter (⌘⇧F)", false);
-    control_keytip(app, ui, &__k, "data.filter");
-    if __k.clicked() {
-        act(app, "data.filter", json!({}));
+    if on_ribbon(app, ui, "data.filter") {
+        let __k = big_button(ui, Icon::Filter, "Filter", "Filter (⌘⇧F)", false);
+        control_keytip(app, ui, &__k, "data.filter");
+        if __k.clicked() {
+            act(app, "data.filter", json!({}));
+        }
+        ui.vertical(|ui| {
+            if on_ribbon(app, ui, "data.clearFilter") {
+                let __k = small_button(ui, Icon::Eraser, "Clear", "Clear Filter", false);
+                control_keytip(app, ui, &__k, "data.clearFilter");
+                if __k.clicked() {
+                    act(app, "data.clearFilter", json!({}));
+                }
+            }
+            if on_ribbon(app, ui, "data.reapply") {
+                let __k = small_button(ui, Icon::Redo, "Reapply", "Reapply", false);
+                control_keytip(app, ui, &__k, "data.reapply");
+                if __k.clicked() {
+                    act(app, "data.reapply", json!({}));
+                }
+            }
+        });
     }
-    ui.vertical(|ui| {
-        let __k = small_button(ui, Icon::Eraser, "Clear", "Clear Filter", false);
-        control_keytip(app, ui, &__k, "data.clearFilter");
-        if __k.clicked() {
-            act(app, "data.clearFilter", json!({}));
-        }
-        let __k = small_button(ui, Icon::Redo, "Reapply", "Reapply", false);
-        control_keytip(app, ui, &__k, "data.reapply");
-        if __k.clicked() {
-            act(app, "data.reapply", json!({}));
-        }
-    });
     sep(ui);
     let __k = big_button(ui, Icon::TextColumns, "Text to\nColumns", "Text to Columns", false);
     control_keytip(app, ui, &__k, "dialog:textToColumns");
     if __k.clicked() {
         app.open_dialog("textToColumns", json!({}));
     }
-    let __k = big_button(ui, Icon::FillDown, "Flash\nFill", "Flash Fill (⌘E)", false);
-    control_keytip(app, ui, &__k, "edit.flashFill");
-    if __k.clicked() {
-        act(app, "edit.flashFill", json!({}));
+    if on_ribbon(app, ui, "edit.flashFill") {
+        let __k = big_button(ui, Icon::FillDown, "Flash\nFill", "Flash Fill (⌘E)", false);
+        control_keytip(app, ui, &__k, "edit.flashFill");
+        if __k.clicked() {
+            act(app, "edit.flashFill", json!({}));
+        }
     }
     let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
     control_keytip(app, ui, &__k, "dialog:removeDuplicates");
     if __k.clicked() {
         app.open_dialog("removeDuplicates", json!({}));
     }
-    let dv = big_button(ui, Icon::Validation, "Data\nValidation", "Data Validation", true);
-    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["data.validation", "data.circleInvalid"]) {
-        keytip(app, ui, sequence, dv.rect.center_bottom());
+    if any_on_ribbon(app, ui, &["data.validation", "data.circleInvalid"]) {
+        let dv = big_button(ui, Icon::Validation, "Data\nValidation", "Data Validation", true);
+        for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["data.validation", "data.circleInvalid"]) {
+            keytip(app, ui, sequence, dv.rect.center_bottom());
+        }
+        egui::Popup::menu(&dv).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Data Validation…", "dialog:dataValidation", json!({})),
+                    ("Circle Invalid Data", "data.circleInvalid", json!({})),
+                    ("Clear Validation", "data.validation", json!({"clear": true})),
+                ],
+            );
+        });
     }
-    egui::Popup::menu(&dv).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Data Validation…", "dialog:dataValidation", json!({})),
-                ("Circle Invalid Data", "data.circleInvalid", json!({})),
-                ("Clear Validation", "data.validation", json!({"clear": true})),
-            ],
-        );
-    });
     sep(ui);
-    let wi = big_button(ui, Icon::Calc, "What-If\nAnalysis", "What-If Analysis", true);
-    for sequence in
-        keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["dialog:goalSeek", "data.scenarioManager", "data.dataTable"])
-    {
-        keytip(app, ui, sequence, wi.rect.center_bottom());
+    if any_on_ribbon(app, ui, &["data.scenarioManager", "data.dataTable"]) {
+        let wi = big_button(ui, Icon::Calc, "What-If\nAnalysis", "What-If Analysis", true);
+        for sequence in
+            keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["dialog:goalSeek", "data.scenarioManager", "data.dataTable"])
+        {
+            keytip(app, ui, sequence, wi.rect.center_bottom());
+        }
+        egui::Popup::menu(&wi).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Goal Seek…", "dialog:goalSeek", json!({})),
+                    ("Scenario Manager…", "data.scenarioManager", json!({})),
+                    ("Data Table…", "data.dataTable", json!({})),
+                ],
+            );
+        });
     }
-    egui::Popup::menu(&wi).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Goal Seek…", "dialog:goalSeek", json!({})),
-                ("Scenario Manager…", "data.scenarioManager", json!({})),
-                ("Data Table…", "data.dataTable", json!({})),
-            ],
-        );
-    });
     if big_button(ui, Icon::ChartLine, "Forecast\nSheet", "Forecast Sheet", false).clicked() {
         app.open_dialog("forecastSheet", json!({}));
     }
     sep(ui);
     ui.vertical(|ui| {
-        let __k = small_button(ui, Icon::Group, "Group", "Group", false);
-        control_keytip(app, ui, &__k, "data.group");
-        if __k.clicked() {
-            act(app, "data.group", json!({}));
+        if on_ribbon(app, ui, "data.group") {
+            let __k = small_button(ui, Icon::Group, "Group", "Group", false);
+            control_keytip(app, ui, &__k, "data.group");
+            if __k.clicked() {
+                act(app, "data.group", json!({}));
+            }
         }
-        let __k = small_button(ui, Icon::Ungroup, "Ungroup", "Ungroup", false);
-        control_keytip(app, ui, &__k, "data.ungroup");
-        if __k.clicked() {
-            act(app, "data.ungroup", json!({}));
+        if on_ribbon(app, ui, "data.ungroup") {
+            let __k = small_button(ui, Icon::Ungroup, "Ungroup", "Ungroup", false);
+            control_keytip(app, ui, &__k, "data.ungroup");
+            if __k.clicked() {
+                act(app, "data.ungroup", json!({}));
+            }
         }
         let __k = small_button(ui, Icon::Subtotal, "Subtotal", "Subtotal", false);
         control_keytip(app, ui, &__k, "dialog:subtotal");
@@ -2074,10 +2352,10 @@ fn data(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     ui.vertical(|ui| {
-        if small_button(ui, Icon::Plus, "Show Detail", "Show Detail", false).clicked() {
+        if on_ribbon(app, ui, "data.showDetail") && small_button(ui, Icon::Plus, "Show Detail", "Show Detail", false).clicked() {
             act(app, "data.showDetail", json!({}));
         }
-        if small_button(ui, Icon::Minus, "Hide Detail", "Hide Detail", false).clicked() {
+        if on_ribbon(app, ui, "data.hideDetail") && small_button(ui, Icon::Minus, "Hide Detail", "Hide Detail", false).clicked() {
             act(app, "data.hideDetail", json!({}));
         }
     });
@@ -2097,10 +2375,12 @@ fn review(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         app.open_dialog("spelling", json!({}));
     }
-    let __k = big_button(ui, Icon::Calc, "Workbook\nStatistics", "Workbook Statistics", false);
-    control_keytip(app, ui, &__k, "statistics");
-    if __k.clicked() {
-        app.open_dialog("statistics", json!({}));
+    if on_ribbon(app, ui, "statistics") {
+        let __k = big_button(ui, Icon::Calc, "Workbook\nStatistics", "Workbook Statistics", false);
+        control_keytip(app, ui, &__k, "statistics");
+        if __k.clicked() {
+            app.open_dialog("statistics", json!({}));
+        }
     }
     let __k = big_button(ui, Icon::Validation, "Check\nAccessibility", "Check Accessibility", false);
     control_keytip(app, ui, &__k, "dialog:accessibility");
@@ -2113,15 +2393,20 @@ fn review(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         app.open_dialog("comment", json!({"threaded": true}));
     }
-    let __k = big_button(ui, Icon::Delete, "Delete", "Delete Comment", false);
-    control_keytip(app, ui, &__k, "review.deleteComment");
-    if __k.clicked() {
-        act(app, "review.deleteComment", json!({}));
+    if on_ribbon(app, ui, "review.deleteComment") {
+        let __k = big_button(ui, Icon::Delete, "Delete", "Delete Comment", false);
+        control_keytip(app, ui, &__k, "review.deleteComment");
+        if __k.clicked() {
+            act(app, "review.deleteComment", json!({}));
+        }
     }
     ui.vertical(|ui| {
         for (icon, label, tip, id) in
             [(Icon::Left, "Previous", "Previous Comment", "review.previousComment"), (Icon::Right, "Next", "Next Comment", "review.nextComment")]
         {
+            if !on_ribbon(app, ui, id) {
+                continue;
+            }
             let b = small_button(ui, icon, label, tip, false);
             crate::widgets::note_command(ui, b.rect, id, false);
             if b.clicked() {
@@ -2130,33 +2415,37 @@ fn review(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     });
-    let shown = app.session.comments_pane;
-    let r = big_button(ui, Icon::Comment, "Show\nComments", "Comments pane", false);
-    crate::widgets::note_command(ui, r.rect, "review.showComments", false);
-    if shown {
-        ui.painter().rect_stroke(r.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
-    }
-    if r.clicked() {
-        act(app, "review.showComments", json!({"on": !shown}));
-        if app.session.comments_pane {
-            app.grid.pane = None;
+    if on_ribbon(app, ui, "review.showComments") {
+        let shown = app.session.comments_pane;
+        let r = big_button(ui, Icon::Comment, "Show\nComments", "Comments pane", false);
+        crate::widgets::note_command(ui, r.rect, "review.showComments", false);
+        if shown {
+            ui.painter().rect_stroke(r.rect, 5.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), StrokeKind::Inside);
+        }
+        if r.clicked() {
+            act(app, "review.showComments", json!({"on": !shown}));
+            if app.session.comments_pane {
+                app.grid.pane = None;
+            }
         }
     }
-    let notes = big_button(ui, Icon::Note, "Notes", "Notes", true);
-    anchor_keytip(app, ui, &notes, &["review.nextComment"]);
-    egui::Popup::menu(&notes).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("New Note", "dialog:comment", json!({"threaded": false})),
-                ("Show/Hide Note", "review.showNote", json!({})),
-                ("Show All Notes", "review.showAllNotes", json!({})),
-                ("-", "", json!({})),
-                ("Convert to Comments", "review.convertToComments", json!({})),
-            ],
-        );
-    });
+    if any_on_ribbon(app, ui, &["review.nextComment"]) {
+        let notes = big_button(ui, Icon::Note, "Notes", "Notes", true);
+        anchor_keytip(app, ui, &notes, &["review.nextComment"]);
+        egui::Popup::menu(&notes).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("New Note", "dialog:comment", json!({"threaded": false})),
+                    ("Show/Hide Note", "review.showNote", json!({})),
+                    ("Show All Notes", "review.showAllNotes", json!({})),
+                    ("-", "", json!({})),
+                    ("Convert to Comments", "review.convertToComments", json!({})),
+                ],
+            );
+        });
+    }
     // The divider belongs to the protection group: it goes with the group when all of it is locked.
     if ["review.protectSheet", "review.protectWorkbook", "review.allowEditRanges"].iter().any(|id| app.allowed(id)) {
         sep(ui);
@@ -2176,7 +2465,7 @@ fn review(app: &mut SheetApp, ui: &mut Ui) {
             }
         }
     }
-    if app.allowed("review.protectWorkbook") {
+    if on_ribbon(app, ui, "review.protectWorkbook") {
         let __k = big_button(ui, Icon::Book, "Protect\nWorkbook", "Protect Workbook structure", false);
         __k.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Protect Workbook"));
         control_keytip(app, ui, &__k, "review.protectWorkbook");
@@ -2201,6 +2490,9 @@ fn view(app: &mut SheetApp, ui: &mut Ui) {
         (Icon::PageBreak, "Page Break\nPreview", "view.pageBreakPreview"),
         (Icon::PageLayout, "Page\nLayout", "view.pageLayout"),
     ] {
+        if !on_ribbon(app, ui, cmd) {
+            continue;
+        }
         let __k = big_button(ui, icon, label, label, false);
         control_keytip(app, ui, &__k, cmd);
         if __k.clicked() {
@@ -2216,31 +2508,39 @@ fn view(app: &mut SheetApp, ui: &mut Ui) {
     ui.vertical(|ui| {
         // Rulers exist only in Page Layout view.
         let mut ruler = !app.session.hide_ruler;
-        let ruler_resp = ui.add_enabled(page_layout, egui::Checkbox::new(&mut ruler, lang.tr("Ruler")));
-        control_keytip(app, ui, &ruler_resp, "view.ruler");
-        if ruler_resp.changed() {
-            act(app, "view.ruler", json!({"on": ruler}));
+        if on_ribbon(app, ui, "view.ruler") {
+            let ruler_resp = ui.add_enabled(page_layout, egui::Checkbox::new(&mut ruler, lang.tr("Ruler")));
+            control_keytip(app, ui, &ruler_resp, "view.ruler");
+            if ruler_resp.changed() {
+                act(app, "view.ruler", json!({"on": ruler}));
+            }
         }
         let mut g = s.0;
-        let resp = ui.checkbox(&mut g, lang.tr("Gridlines"));
-        control_keytip(app, ui, &resp, "view.gridlines");
-        if resp.changed() {
-            act(app, "view.gridlines", json!({"on": g}));
+        if on_ribbon(app, ui, "view.gridlines") {
+            let resp = ui.checkbox(&mut g, lang.tr("Gridlines"));
+            control_keytip(app, ui, &resp, "view.gridlines");
+            if resp.changed() {
+                act(app, "view.gridlines", json!({"on": g}));
+            }
         }
     });
     ui.add_space(6.0);
     ui.vertical(|ui| {
         let mut fb = app.session.prefs.formula_bar;
-        let resp = ui.checkbox(&mut fb, lang.tr("Formula Bar"));
-        control_keytip(app, ui, &resp, "view.formulaBar");
-        if resp.changed() || invoke(app, "view.formulaBar") {
-            act(app, "view.formulaBar", json!({"on": checkbox_on(resp.changed(), fb)}));
+        if on_ribbon(app, ui, "view.formulaBar") {
+            let resp = ui.checkbox(&mut fb, lang.tr("Formula Bar"));
+            control_keytip(app, ui, &resp, "view.formulaBar");
+            if resp.changed() || invoke(app, "view.formulaBar") {
+                act(app, "view.formulaBar", json!({"on": checkbox_on(resp.changed(), fb)}));
+            }
         }
         let mut h = s.1;
-        let resp = ui.checkbox(&mut h, lang.tr("Headings"));
-        control_keytip(app, ui, &resp, "view.headings");
-        if resp.changed() {
-            act(app, "view.headings", json!({"on": h}));
+        if on_ribbon(app, ui, "view.headings") {
+            let resp = ui.checkbox(&mut h, lang.tr("Headings"));
+            control_keytip(app, ui, &resp, "view.headings");
+            if resp.changed() {
+                act(app, "view.headings", json!({"on": h}));
+            }
         }
     });
     sep(ui);
@@ -2249,79 +2549,92 @@ fn view(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         app.open_dialog("zoom", json!({}));
     }
-    let __k = big_button(ui, Icon::Search, "100%", "Zoom to 100%", false);
-    control_keytip(app, ui, &__k, "view.zoom");
-    if __k.clicked() || invoke(app, "view.zoom") {
-        act(app, "view.zoom", json!({"percent": 100}));
+    if on_ribbon(app, ui, "view.zoom") {
+        let __k = big_button(ui, Icon::Search, "100%", "Zoom to 100%", false);
+        control_keytip(app, ui, &__k, "view.zoom");
+        if __k.clicked() || invoke(app, "view.zoom") {
+            act(app, "view.zoom", json!({"percent": 100}));
+        }
     }
-    let __k = big_button(ui, Icon::Zoom, "Zoom to\nSelection", "Zoom to Selection", false);
-    control_keytip(app, ui, &__k, "view.zoomToSelection");
-    if __k.clicked() {
-        let r = app.grid.cells_rect.unwrap_or(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0)));
-        act(app, "view.zoomToSelection", json!({"viewWidth": r.width(), "viewHeight": r.height()}));
+    if on_ribbon(app, ui, "view.zoomToSelection") {
+        let __k = big_button(ui, Icon::Zoom, "Zoom to\nSelection", "Zoom to Selection", false);
+        control_keytip(app, ui, &__k, "view.zoomToSelection");
+        if __k.clicked() {
+            let r = app.grid.cells_rect.unwrap_or(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0)));
+            act(app, "view.zoomToSelection", json!({"viewWidth": r.width(), "viewHeight": r.height()}));
+        }
     }
     sep(ui);
-    let fp = big_button(ui, Icon::Freeze, "Freeze\nPanes", "Freeze Panes", true);
-    for sequence in
-        keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["view.freezePanes", "view.freezeTopRow", "view.freezeFirstColumn"])
-    {
-        keytip(app, ui, sequence, fp.rect.center_bottom());
-    }
-    egui::Popup::menu(&fp).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Freeze Panes", "view.freezePanes", json!({})),
-                ("Freeze Top Row", "view.freezeTopRow", json!({})),
-                ("Freeze First Column", "view.freezeFirstColumn", json!({})),
-                ("Unfreeze Panes", "view.unfreezePanes", json!({})),
-            ],
-        );
-    });
-    ui.vertical(|ui| {
-        ui.label(lang.tr("Display theme"));
-        let mode = app.ui.theme_mode();
-        let label = match mode {
-            "system" => "System",
-            "dark" => "Dark",
-            _ => "Light",
-        };
-        let theme_box = egui::ComboBox::from_id_salt("display_theme").selected_text(lang.tr(label)).width(88.0).show_ui(ui, |ui| {
-            for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-                if ui.selectable_label(mode == value, lang.tr(label)).clicked() {
-                    act(app, "view.theme", json!({"mode": value}));
-                }
-            }
+    if any_on_ribbon(app, ui, &["view.freezePanes", "view.freezeTopRow", "view.freezeFirstColumn", "view.unfreezePanes"]) {
+        let fp = big_button(ui, Icon::Freeze, "Freeze\nPanes", "Freeze Panes", true);
+        for sequence in keytip_table::group_extension(
+            app.keytips.prefix().unwrap_or_default(),
+            &["view.freezePanes", "view.freezeTopRow", "view.freezeFirstColumn"],
+        ) {
+            keytip(app, ui, sequence, fp.rect.center_bottom());
+        }
+        egui::Popup::menu(&fp).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Freeze Panes", "view.freezePanes", json!({})),
+                    ("Freeze Top Row", "view.freezeTopRow", json!({})),
+                    ("Freeze First Column", "view.freezeFirstColumn", json!({})),
+                    ("Unfreeze Panes", "view.unfreezePanes", json!({})),
+                ],
+            );
         });
-        // Display preferences are not the document: they stay usable in a read-only one.
-        crate::widgets::note_command(ui, theme_box.response.rect, "view.theme", false);
-        let mut animations = app.ui.animations;
-        let hint = lang.tr("Glide the selection outline to the cell you move to instead of jumping there");
-        let animations_box = ui.checkbox(&mut animations, lang.tr("Animations")).on_hover_text(hint);
-        crate::widgets::note_command(ui, animations_box.rect, "view.animations", false);
-        if animations_box.changed() {
-            act(app, "view.animations", json!({"on": animations}));
+    }
+    ui.vertical(|ui| {
+        if on_ribbon(app, ui, "view.theme") {
+            ui.label(lang.tr("Display theme"));
+            let mode = app.ui.theme_mode();
+            let label = match mode {
+                "system" => "System",
+                "dark" => "Dark",
+                _ => "Light",
+            };
+            let theme_box = egui::ComboBox::from_id_salt("display_theme").selected_text(lang.tr(label)).width(88.0).show_ui(ui, |ui| {
+                for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+                    if ui.selectable_label(mode == value, lang.tr(label)).clicked() {
+                        act(app, "view.theme", json!({"mode": value}));
+                    }
+                }
+            });
+            // Display preferences are not the document: they stay usable in a read-only one.
+            crate::widgets::note_command(ui, theme_box.response.rect, "view.theme", false);
+        }
+        if on_ribbon(app, ui, "view.animations") {
+            let mut animations = app.ui.animations;
+            let hint = lang.tr("Glide the selection outline to the cell you move to instead of jumping there");
+            let animations_box = ui.checkbox(&mut animations, lang.tr("Animations")).on_hover_text(hint);
+            crate::widgets::note_command(ui, animations_box.rect, "view.animations", false);
+            if animations_box.changed() {
+                act(app, "view.animations", json!({"on": animations}));
+            }
         }
     });
     sep(ui);
     // Interface size (issue #230): scales the whole window on top of the desktop's scale.
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(lang.tr("Interface size")).font(theme::ui_font(11.5)).color(t.text_dim));
-        let current = app.ui.interface_scale;
-        let text = |v: u16| if v == 100 { lang.tr("Auto").to_string() } else { format!("{v}%") };
-        let size_box = egui::ComboBox::from_id_salt("ui_interface_size")
-            .width(120.0)
-            .selected_text(egui::RichText::new(text(current)).font(theme::ui_font(12.5)))
-            .show_ui(ui, |ui| {
-                for v in [100, 75, 90, 110, 125, 150, 175, 200] {
-                    if ui.selectable_label(v == current, text(v)).clicked() {
-                        act(app, "view.interfaceScale", json!({"percent": v}));
+    if on_ribbon(app, ui, "view.interfaceScale") {
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(lang.tr("Interface size")).font(theme::ui_font(11.5)).color(t.text_dim));
+            let current = app.ui.interface_scale;
+            let text = |v: u16| if v == 100 { lang.tr("Auto").to_string() } else { format!("{v}%") };
+            let size_box = egui::ComboBox::from_id_salt("ui_interface_size")
+                .width(120.0)
+                .selected_text(egui::RichText::new(text(current)).font(theme::ui_font(12.5)))
+                .show_ui(ui, |ui| {
+                    for v in [100, 75, 90, 110, 125, 150, 175, 200] {
+                        if ui.selectable_label(v == current, text(v)).clicked() {
+                            act(app, "view.interfaceScale", json!({"percent": v}));
+                        }
                     }
-                }
-            });
-        crate::widgets::note_command(ui, size_box.response.rect, "view.interfaceScale", false);
-    });
+                });
+            crate::widgets::note_command(ui, size_box.response.rect, "view.interfaceScale", false);
+        });
+    }
     // Interface language: settings live in the View tab, like Excel's Options. The label follows
     // the current language so it stays readable; the choices are always shown in their own script.
     // The PPM build is always Korean: no choice to show.
@@ -2347,27 +2660,33 @@ fn automate(app: &mut SheetApp, ui: &mut Ui) {
     if app.allowed("view.macros") && big_button(ui, Icon::Script, "Macros", "Macros and scripts in this workbook (Alt+F8)", false).clicked() {
         app.open_dialog("macros", json!({}));
     }
-    let __k = big_button(ui, Icon::Script, "Command\nPalette", "Search and run any command", false);
-    control_keytip(app, ui, &__k, "commandSearch");
-    if __k.clicked() {
-        app.open_dialog("commandSearch", json!({}));
-    }
-    if !app.host_locked() {
-        let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive GridCraft (MCP / control channel)", false);
-        control_keytip(app, ui, &__k, "agents");
+    if on_ribbon(app, ui, "commandSearch") {
+        let __k = big_button(ui, Icon::Script, "Command\nPalette", "Search and run any command", false);
+        control_keytip(app, ui, &__k, "commandSearch");
         if __k.clicked() {
-            app.open_dialog("agents", json!({}));
+            app.open_dialog("commandSearch", json!({}));
+        }
+        if !app.host_locked() && on_ribbon(app, ui, "agents") {
+            let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive GridCraft (MCP / control channel)", false);
+            control_keytip(app, ui, &__k, "agents");
+            if __k.clicked() {
+                app.open_dialog("agents", json!({}));
+            }
         }
     }
-    let __k = big_button(ui, Icon::Script, "Action\nJournal", "Every command run in this session (replayable)", false);
-    control_keytip(app, ui, &__k, "journal");
-    if __k.clicked() {
-        app.open_dialog("journal", json!({}));
+    if on_ribbon(app, ui, "journal") {
+        let __k = big_button(ui, Icon::Script, "Action\nJournal", "Every command run in this session (replayable)", false);
+        control_keytip(app, ui, &__k, "journal");
+        if __k.clicked() {
+            app.open_dialog("journal", json!({}));
+        }
     }
-    let __k = big_button(ui, Icon::Script, "About\nGridCraft", "Version, contributors and the AI models that helped", false);
-    control_keytip(app, ui, &__k, "about");
-    if __k.clicked() {
-        app.open_dialog("about", json!({}));
+    if on_ribbon(app, ui, "about") {
+        let __k = big_button(ui, Icon::Script, "About\nGridCraft", "Version, contributors and the AI models that helped", false);
+        control_keytip(app, ui, &__k, "about");
+        if __k.clicked() {
+            app.open_dialog("about", json!({}));
+        }
     }
 }
 
@@ -2389,18 +2708,22 @@ fn table_design(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     sep(ui);
-    let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
-    control_keytip(app, ui, &__k, "data.removeDuplicates");
-    if __k.clicked() {
-        act(app, "data.removeDuplicates", json!({}));
+    if on_ribbon(app, ui, "data.removeDuplicates") {
+        let __k = big_button(ui, Icon::Duplicates, "Remove\nDuplicates", "Remove Duplicates", false);
+        control_keytip(app, ui, &__k, "data.removeDuplicates");
+        if __k.clicked() {
+            act(app, "data.removeDuplicates", json!({}));
+        }
     }
-    let __k = big_button(ui, Icon::Table, "Convert\nto Range", "Convert to Range", false);
-    control_keytip(app, ui, &__k, "table.convertToRange");
-    if __k.clicked() {
-        act(app, "table.convertToRange", json!({"table": tname}));
+    if on_ribbon(app, ui, "table.convertToRange") {
+        let __k = big_button(ui, Icon::Table, "Convert\nto Range", "Convert to Range", false);
+        control_keytip(app, ui, &__k, "table.convertToRange");
+        if __k.clicked() {
+            act(app, "table.convertToRange", json!({"table": tname}));
+        }
     }
     sep(ui);
-    if big_button(ui, Icon::Filter, "Insert\nSlicer", "Insert Slicer", false).clicked() {
+    if on_ribbon(app, ui, "table.insertSlicer") && big_button(ui, Icon::Filter, "Insert\nSlicer", "Insert Slicer", false).clicked() {
         act(app, "table.insertSlicer", json!({"table": tname}));
     }
     sep(ui);
@@ -2429,82 +2752,94 @@ fn table_design(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     sep(ui);
-    let st = big_button(ui, Icon::FormatTable, "Table\nStyles", "Table Styles", true);
-    anchor_keytip(app, ui, &st, &["table.style"]);
-    egui::Popup::menu(&st).show(|ui| table_gallery(app, ui, "table.style"));
+    if any_on_ribbon(app, ui, &["table.style"]) {
+        let st = big_button(ui, Icon::FormatTable, "Table\nStyles", "Table Styles", true);
+        anchor_keytip(app, ui, &st, &["table.style"]);
+        egui::Popup::menu(&st).show(|ui| table_gallery(app, ui, "table.style"));
+    }
 }
 
 fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
     let Some(id) = app.selected_chart else { return };
-    let ae = big_button(ui, Icon::Chart, "Add Chart\nElement", "Add Chart Element", true);
-    for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["chart.set"]) {
-        keytip(app, ui, sequence, ae.rect.center_bottom());
+    if on_ribbon(app, ui, "chart.set") {
+        let ae = big_button(ui, Icon::Chart, "Add Chart\nElement", "Add Chart Element", true);
+        for sequence in keytip_table::group_extension(app.keytips.prefix().unwrap_or_default(), &["chart.set"]) {
+            keytip(app, ui, sequence, ae.rect.center_bottom());
+        }
+        egui::Popup::menu(&ae).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Legend: Bottom", "chart.set", json!({"chart": id, "legend": "bottom"})),
+                    ("Legend: Right", "chart.set", json!({"chart": id, "legend": "right"})),
+                    ("Legend: Top", "chart.set", json!({"chart": id, "legend": "top"})),
+                    ("Legend: None", "chart.set", json!({"chart": id, "legend": "none"})),
+                    ("-", "", json!(null)),
+                    ("Data Labels: Show", "chart.set", json!({"chart": id, "dataLabels": true})),
+                    ("Data Labels: None", "chart.set", json!({"chart": id, "dataLabels": false})),
+                    ("Gridlines: Show", "chart.set", json!({"chart": id, "gridlines": true})),
+                    ("Gridlines: None", "chart.set", json!({"chart": id, "gridlines": false})),
+                ],
+            );
+        });
     }
-    egui::Popup::menu(&ae).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Legend: Bottom", "chart.set", json!({"chart": id, "legend": "bottom"})),
-                ("Legend: Right", "chart.set", json!({"chart": id, "legend": "right"})),
-                ("Legend: Top", "chart.set", json!({"chart": id, "legend": "top"})),
-                ("Legend: None", "chart.set", json!({"chart": id, "legend": "none"})),
-                ("-", "", json!(null)),
-                ("Data Labels: Show", "chart.set", json!({"chart": id, "dataLabels": true})),
-                ("Data Labels: None", "chart.set", json!({"chart": id, "dataLabels": false})),
-                ("Gridlines: Show", "chart.set", json!({"chart": id, "gridlines": true})),
-                ("Gridlines: None", "chart.set", json!({"chart": id, "gridlines": false})),
-            ],
-        );
-    });
-    let __k = big_button(ui, Icon::Redo, "Switch\nRow/Column", "Switch Row/Column", false);
-    control_keytip(app, ui, &__k, "chart.switchRowColumn");
-    if __k.clicked() {
-        act(app, "chart.switchRowColumn", json!({"chart": id}));
+    if on_ribbon(app, ui, "chart.switchRowColumn") {
+        let __k = big_button(ui, Icon::Redo, "Switch\nRow/Column", "Switch Row/Column", false);
+        control_keytip(app, ui, &__k, "chart.switchRowColumn");
+        if __k.clicked() {
+            act(app, "chart.switchRowColumn", json!({"chart": id}));
+        }
     }
     if big_button(ui, Icon::Table, "Select\nData", "Select Data", false).clicked() {
         app.open_dialog("selectData", json!({"chart": id}));
     }
-    let ct = big_button(ui, Icon::ChartBar, "Change\nChart Type", "Change Chart Type", true);
-    for sequence in keytip_table::group_extension(
-        app.keytips.prefix().unwrap_or_default(),
-        &["column", "bar", "line", "area", "pie", "doughnut", "scatter", "radar", "waterfall", "funnel", "treemap"],
-    ) {
-        keytip(app, ui, sequence, ct.rect.center_bottom());
-    }
-    egui::Popup::menu(&ct).show(|ui| {
-        for (label, k, s) in [
-            ("Clustered Column", "column", ""),
-            ("Stacked Column", "column", "stacked"),
-            ("Bar", "bar", ""),
-            ("Line", "line", "markers"),
-            ("Area", "area", ""),
-            ("Pie", "pie", ""),
-            ("Doughnut", "doughnut", ""),
-            ("Scatter", "scatter", ""),
-            ("Radar", "radar", ""),
-            ("Waterfall", "waterfall", ""),
-            ("Funnel", "funnel", ""),
-            ("Treemap", "treemap", ""),
-        ] {
-            if ui.button(crate::i18n::t(ui, label)).clicked() {
-                act(app, "chart.set", json!({"chart": id, "type": k, "subtype": s}));
-            }
+    if on_ribbon(app, ui, "chart.set") {
+        let ct = big_button(ui, Icon::ChartBar, "Change\nChart Type", "Change Chart Type", true);
+        for sequence in keytip_table::group_extension(
+            app.keytips.prefix().unwrap_or_default(),
+            &["column", "bar", "line", "area", "pie", "doughnut", "scatter", "radar", "waterfall", "funnel", "treemap"],
+        ) {
+            keytip(app, ui, sequence, ct.rect.center_bottom());
         }
-    });
+        egui::Popup::menu(&ct).show(|ui| {
+            for (label, k, s) in [
+                ("Clustered Column", "column", ""),
+                ("Stacked Column", "column", "stacked"),
+                ("Bar", "bar", ""),
+                ("Line", "line", "markers"),
+                ("Area", "area", ""),
+                ("Pie", "pie", ""),
+                ("Doughnut", "doughnut", ""),
+                ("Scatter", "scatter", ""),
+                ("Radar", "radar", ""),
+                ("Waterfall", "waterfall", ""),
+                ("Funnel", "funnel", ""),
+                ("Treemap", "treemap", ""),
+            ] {
+                if ui.button(crate::i18n::t(ui, label)).clicked() {
+                    act(app, "chart.set", json!({"chart": id, "type": k, "subtype": s}));
+                }
+            }
+        });
+    }
     if big_button(ui, Icon::Settings, "Format\nPane", "Format Chart pane", false).clicked() {
         app.grid.pane = Some("formatChart".into());
     }
-    let __k = big_button(ui, Icon::TextBox, "Chart\nTitle", "Edit chart title", false);
-    control_keytip(app, ui, &__k, "chartTitle");
-    if __k.clicked() {
-        app.open_dialog("chartTitle", json!({"chart": id}));
+    if on_ribbon(app, ui, "chartTitle") {
+        let __k = big_button(ui, Icon::TextBox, "Chart\nTitle", "Edit chart title", false);
+        control_keytip(app, ui, &__k, "chartTitle");
+        if __k.clicked() {
+            app.open_dialog("chartTitle", json!({"chart": id}));
+        }
     }
-    let __k = big_button(ui, Icon::Delete, "Delete\nChart", "Delete chart", false);
-    control_keytip(app, ui, &__k, "chart.delete");
-    if __k.clicked() {
-        act(app, "chart.delete", json!({"chart": id}));
-        app.selected_chart = None;
+    if on_ribbon(app, ui, "chart.delete") {
+        let __k = big_button(ui, Icon::Delete, "Delete\nChart", "Delete chart", false);
+        control_keytip(app, ui, &__k, "chart.delete");
+        if __k.clicked() {
+            act(app, "chart.delete", json!({"chart": id}));
+            app.selected_chart = None;
+        }
     }
 }
 
