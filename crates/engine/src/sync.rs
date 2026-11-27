@@ -695,7 +695,12 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 /// ones are hidden and which come back.
 /// Returns whether the sheet's list changed.
 fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
-    let Some(sh) = d.wb.sheets.get(si) else { return false };
+    settle_kind_wb(&mut d.wb, keys, lids, an, conf, si, kind)
+}
+
+/// [`settle_kind`] on the workbook alone.
+fn settle_kind_wb(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
+    let Some(sh) = wb.sheets.get(si) else { return false };
     let s = sh.sync_id;
     if !an.any(s, kind) {
         return false;
@@ -704,7 +709,7 @@ fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors,
     let ks = sync_obj::keys_for(keys, s, kind, items.len()).clone();
     let cur: Vec<(u64, Json)> = ks.iter().copied().zip(items.iter().cloned()).collect();
     let done = if sync_anchor::is_float_kind(kind) {
-        sync_anchor::settle_floats(an, s, kind, cur, lids, sh)
+        sync_anchor::settle_floats(an, s, kind, cur, lids, sh, &sheet_names(wb))
     } else {
         sync_anchor::settle(an, conf, s, kind, cur, lids)
     };
@@ -713,11 +718,22 @@ fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors,
     if now == items && nk == ks {
         return false;
     }
-    if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+    if let Some(sh) = Arc::make_mut(wb).sheet_mut(si) {
         kind.set_items(sh, now);
     }
     keys.insert((s, kind), nk);
     true
+}
+
+/// The charts whose series references stand on ids, worked out again on every sheet (an edit of
+/// one sheet's lines moves what the charts of the others name).
+fn settle_series(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>) {
+    for si in 0..wb.sheets.len() {
+        let s = wb.sheets[si].sync_id;
+        if an.has_series(s) {
+            settle_kind_wb(wb, keys, lids, an, conf, si, ObjKind::Chart);
+        }
+    }
 }
 
 /// Every sheet's range and floating objects worked out again (the id lists changed under them).
@@ -731,6 +747,11 @@ fn settle_all(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, 
         }
     }
     changed
+}
+
+/// The sheets' names by id (the series references of a chart name sheets).
+fn sheet_names(wb: &Workbook) -> HashMap<SheetId, String> {
+    wb.sheets.iter().map(|x| (x.sync_id, x.name.clone())).collect()
 }
 
 /// Whether two id lists put the lines the same way (a sheet that has no list yet has its initial one).
@@ -898,7 +919,7 @@ fn apply_to_doc(
                 if let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref()) {
                     for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_range_kind(*k) || sync_anchor::is_float_kind(*k)) {
                         settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, kind);
-                    }
+                    }                    settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors);
                 }
                 structural = true;
                 changed = true;
@@ -993,7 +1014,7 @@ fn apply_to_doc(
     if let (Some(an), Some(ll)) = (anchors, lids.as_deref()) {
         // An object nothing gave ends to (a copied sheet's) stands on the ids its numbers say.
         for sh in d.wb.sheets.iter() {
-            sync_anchor::ensure_sheet(an, sh, keys, ll);
+            sync_anchor::ensure_sheet(an, &d.wb, sh, keys, ll);
         }
     }
     if !changed {
@@ -1038,7 +1059,7 @@ fn fill_ends(ops: &mut [Op], lids: &Lids, wb: &Workbook) {
             && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind))
             && props.as_ref().is_none_or(|p| p.iter().any(|f| sync_anchor::is_range_field(f)))
         {
-            *ends = sync_anchor::ends_of(*kind, item, *s, lids, wb.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x));
+            *ends = sync_anchor::ends_of(*kind, item, *s, lids, wb);
         }
     }
 }
@@ -1131,7 +1152,7 @@ impl DocState {
         let mut anchors = Anchors::default();
         for sh in &self.wb.sheets {
             sync_obj::assign_initial(&mut keys, sh);
-            sync_anchor::ensure_sheet(&mut anchors, sh, &mut keys, &Lids::new());
+            sync_anchor::ensure_sheet(&mut anchors, &self.wb, sh, &mut keys, &Lids::new());
         }
         let canchors = anchors.clone();
         self.sync = Some(Box::new(SyncState {
@@ -1229,6 +1250,7 @@ impl DocState {
                     };
                 }
             }
+            let names = sheet_names(&self.wb);
             for ((s, kind), v) in state {
                 let tracked = (sync_anchor::is_range_kind(kind) || sync_anchor::is_float_kind(kind)) && st.anchors.any(s, kind);
                 if tracked && let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) {
@@ -1239,7 +1261,7 @@ impl DocState {
                     let mine = kind.items(sh);
                     let cur: Vec<(u64, Json)> = if mine.len() == v.len() { v.iter().map(|x| x.0).zip(mine).collect() } else { v };
                     let done = if sync_anchor::is_float_kind(kind) {
-                        sync_anchor::settle_floats(&st.anchors, s, kind, cur, &st.lids, sh)
+                        sync_anchor::settle_floats(&st.anchors, s, kind, cur, &st.lids, sh, &names)
                     } else {
                         sync_anchor::settle(&mut st.anchors, Some(&st.canchors), s, kind, cur, &st.lids)
                     };
@@ -1307,8 +1329,9 @@ impl DocState {
                     ops.extend(extra);
                 }
             }
+            settle_series(&mut self.wb, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors));
             for sh in self.wb.sheets.iter() {
-                sync_anchor::ensure_sheet(&mut st.anchors, sh, &mut st.keys, &st.lids);
+                sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
             st.client.local_edit(ops);
             st.last = self.wb.clone();
@@ -1347,7 +1370,7 @@ impl DocState {
                 }
             }
             for sh in self.wb.sheets.iter() {
-                sync_anchor::ensure_sheet(&mut st.anchors, sh, &mut st.keys, &st.lids);
+                sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
             st.last = self.wb.clone();
             st.client.local_edit(ops);

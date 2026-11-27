@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value as Json;
 
-use gridcraft_model::{Anchor, AnchorMode, Sheet};
+use gridcraft_model::{Anchor, AnchorMode, Sheet, Workbook};
 
 use crate::sync::{Lids, SheetId};
 use crate::sync_ids::{LineIds, initial_id};
@@ -37,6 +37,22 @@ pub struct Rec {
     pub hidden: Option<Json>,
     /// A floating object: its far corner's offset into its cell, and whether it is sized by cells.
     pub float: Option<(f32, f32, bool)>,
+    /// A chart: the references of its series texts.
+    pub series: Vec<Slot>,
+}
+
+/// The fields of a chart series that hold a reference, in the order their ends travel.
+pub const SERIES_FIELDS: [&str; 4] = ["values", "categories", "name", "bubble_sizes"];
+
+/// One reference in a chart series text, standing on line ids. `meta` holds the way it is written:
+/// bit 0 a single cell, bits 1..=4 the `$` flags of the two corners, bit 5 a named sheet, the
+/// sheet's id from bit 8.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub series: usize,
+    pub field: usize,
+    pub part: Part,
+    pub meta: u64,
 }
 
 /// The anchors of the objects of every sheet, and the full order of each list (hidden ones too).
@@ -47,6 +63,11 @@ pub struct Anchors {
 }
 
 impl Anchors {
+    /// Whether a chart of the sheet has series references (they follow the lines of other sheets too).
+    pub fn has_series(&self, s: SheetId) -> bool {
+        self.recs.iter().any(|(rk, r)| rk.0 == s && rk.1 == ObjKind::Chart && !r.series.is_empty())
+    }
+
     /// Whether any object of the sheet's kind has anchors.
     pub fn any(&self, s: SheetId, kind: ObjKind) -> bool {
         self.recs.keys().any(|rk| rk.0 == s && rk.1 == kind)
@@ -65,7 +86,7 @@ pub fn is_float_kind(kind: ObjKind) -> bool {
 
 /// The properties that hold an object's position.
 pub fn is_range_field(p: &str) -> bool {
-    matches!(p, "range" | "ranges" | "start" | "end" | "anchor")
+    matches!(p, "range" | "ranges" | "start" | "end" | "anchor" | "series")
 }
 
 fn cell_of(v: &Json, k: &str) -> Option<(u32, u32)> {
@@ -116,6 +137,16 @@ fn write_parts(kind: ObjKind, item: &mut Json, shown: &[[i64; 4]]) {
 
 /// Puts the ranges of `src` (an object of the same kind) into `dst`.
 pub fn copy_ranges(kind: ObjKind, dst: &mut Json, src: &Json) {
+    if kind == ObjKind::Chart {
+        // The series references stand on ids: the ones `src` has are the ones to keep.
+        for (i, se) in src.get("series").and_then(Json::as_array).into_iter().flatten().enumerate() {
+            for f in SERIES_FIELDS {
+                if let (Some(v), Some(d)) = (se.get(f), dst.get_mut("series").and_then(|x| x.get_mut(i)).and_then(|x| x.get_mut(f))) {
+                    *d = v.clone();
+                }
+            }
+        }
+    }
     if let Some(parts) = read_parts(kind, src) {
         let shown: Vec<[i64; 4]> = parts.iter().map(|p| p.map(i64::from)).collect();
         write_parts(kind, dst, &shown);
@@ -148,18 +179,35 @@ fn anchor_of(item: &Json) -> Option<Anchor> {
 /// row end, column start, column end); empty when the object has no such ranges or a line has no
 /// id. A floating object gives its near cell and far corner the same way, and then the far
 /// corner's offsets (`f32` bits).
-pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids, sh: Option<&Sheet>) -> Vec<u64> {
+pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids, wb: &Workbook) -> Vec<u64> {
     let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+    let sh = wb.sheets.iter().find(|x| x.sync_id == s).map(|x| &**x);
     if is_float_kind(kind) {
-        let (Some(sh), Some(a)) = (sh, anchor_of(item)) else { return Vec::new() };
-        let (tc, tr, tdx, tdy) = crate::cmd::sheet::anchor_corner(sh, &a);
-        let ids = [rl.id_at(a.cell.row), rl.id_at(tr), cl.id_at(a.cell.col), cl.id_at(tc)];
-        if ids.iter().any(Option::is_none) {
-            return Vec::new();
-        }
-        let mut out: Vec<u64> = ids.into_iter().flatten().collect();
-        out.extend([u64::from(tdx.to_bits()), u64::from(tdy.to_bits())]);
-        return out;
+        let head = sh.zip(anchor_of(item)).and_then(|(sh, a)| {
+            let (tc, tr, tdx, tdy) = crate::cmd::sheet::anchor_corner(sh, &a);
+            let ids = [rl.id_at(a.cell.row), rl.id_at(tr), cl.id_at(a.cell.col), cl.id_at(tc)];
+            if ids.iter().any(Option::is_none) {
+                return None;
+            }
+            let mut out: Vec<u64> = ids.into_iter().flatten().collect();
+            out.extend([u64::from(tdx.to_bits()), u64::from(tdy.to_bits())]);
+            Some(out)
+        });
+        // A chart's series references follow the lines of the sheets they name.
+        let tail = if kind == ObjKind::Chart { series_ends(item, s, lids, wb) } else { Vec::new() };
+        return match (head, tail.is_empty()) {
+            (Some(h), true) => h,
+            (Some(mut h), false) => {
+                h.extend(tail);
+                h
+            }
+            (None, false) => {
+                let mut h = vec![0; 6];
+                h.extend(tail);
+                h
+            }
+            (None, true) => Vec::new(),
+        };
     }
     let Some(parts) = read_parts(kind, item) else { return Vec::new() };
     let mut out = Vec::with_capacity(parts.len() * 4);
@@ -173,6 +221,79 @@ pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids, sh: Option<&
     out
 }
 
+/// The sheet a chart's reference names: `Current` is the chart's own sheet; a wire name is `#id`.
+fn ref_sheet(sel: &gridcraft_formula::SheetSel, own: SheetId, wb: &Workbook) -> Option<(SheetId, bool)> {
+    match sel {
+        gridcraft_formula::SheetSel::Current => Some((own, false)),
+        gridcraft_formula::SheetSel::Named(n) => match n.strip_prefix('#').and_then(|d| d.parse::<SheetId>().ok()) {
+            Some(id) => Some((id, true)),
+            None => wb.sheets.iter().find(|x| x.name.eq_ignore_ascii_case(n)).map(|x| (x.sync_id, true)),
+        },
+        gridcraft_formula::SheetSel::Span(..) => None,
+    }
+}
+
+/// The ids of every series reference of a chart: for each series its four fields, five numbers
+/// each (row start, row end, column start, column end, how it is written), zeros where a field
+/// has no plain cell or range reference.
+fn series_ends(item: &Json, s: SheetId, lids: &Lids, wb: &Workbook) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut any = false;
+    for se in item.get("series").and_then(Json::as_array).into_iter().flatten() {
+        for f in SERIES_FIELDS {
+            let g = se.get(f).and_then(Json::as_str).and_then(|t| ref_ends(t, s, lids, wb));
+            any |= g.is_some();
+            out.extend(g.unwrap_or([0; 5]));
+        }
+    }
+    if any { out } else { Vec::new() }
+}
+
+fn ref_ends(text: &str, own: SheetId, lids: &Lids, wb: &Workbook) -> Option<[u64; 5]> {
+    use gridcraft_formula::{Expr, RefKind};
+    let Ok(Expr::Ref(r)) = gridcraft_formula::parse(text) else { return None };
+    let Some((t, named)) = ref_sheet(&r.sheet, own, wb) else {
+        // A name no sheet has (the sheet it named is gone): the reference reads `#REF!` everywhere.
+        return matches!(r.sheet, gridcraft_formula::SheetSel::Named(_)).then_some([1, 1, 1, 1, 1 << 5]);
+    };
+    let (a, b, cell) = match &r.kind {
+        RefKind::Cell(a) => (*a, *a, true),
+        RefKind::Range(a, b) => (*a, *b, false),
+        _ => return None,
+    };
+    let (rl, cl) = (lids_of(lids, t, true), lids_of(lids, t, false));
+    let ids = [rl.id_at(a.row.min(b.row))?, rl.id_at(a.row.max(b.row))?, cl.id_at(a.col.min(b.col))?, cl.id_at(a.col.max(b.col))?];
+    let flags = [a.row_abs, a.col_abs, b.row_abs, b.col_abs];
+    let mut meta = u64::from(cell) | (u64::from(named) << 5) | (t << 8);
+    for (n, f) in flags.iter().enumerate() {
+        meta |= u64::from(*f) << (1 + n);
+    }
+    Some([ids[0], ids[1], ids[2], ids[3], meta])
+}
+
+/// The text of a series reference on the id lists now (`#REF!` when nothing is left of it).
+fn slot_text(slot: &Slot, own: SheetId, lids: &Lids, names: &HashMap<SheetId, String>) -> Option<String> {
+    use gridcraft_formula::{Anchor as RAnchor, Expr, RefKind, Reference, SheetSel};
+    let t = slot.meta >> 8;
+    if t == 0 {
+        return Some("#REF!".to_string());
+    }
+    let (rl, cl) = (lids_of(lids, t, true), lids_of(lids, t, false));
+    let r = place(&slot.part, &rl, &cl)?;
+    let gone = r[0] > r[1] || r[2] > r[3] || r[0] < 0 || r[2] < 0;
+    let named = slot.meta >> 5 & 1 == 1;
+    let name = names.get(&t);
+    if gone || (named && name.is_none()) || (!named && t != own) {
+            return Some("#REF!".to_string());
+    }
+    let flag = |n: u32| slot.meta >> n & 1 == 1;
+    let a = RAnchor { row: r[0] as u32, col: r[2] as u32, row_abs: flag(1), col_abs: flag(2) };
+    let b = RAnchor { row: r[1] as u32, col: r[3] as u32, row_abs: flag(3), col_abs: flag(4) };
+    let kind = if slot.meta & 1 == 1 { RefKind::Cell(a) } else { RefKind::Range(a, b) };
+    let sheet = if named { SheetSel::Named(name.cloned().unwrap_or_default()) } else { SheetSel::Current };
+    Some(gridcraft_formula::print(&Expr::Ref(Reference { sheet, kind })))
+}
+
 /// Gives an object the anchors `ends` name (see [`ends_of`]); `item` is the object as it is in the
 /// model (a floating one needs its anchor mode). A floating object whose `ends` do not fit loses
 /// its anchors; for the other kinds nothing changes then.
@@ -180,21 +301,40 @@ pub fn set_anchors(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, ends: 
     let rk = (s, kind, key);
     let hidden = an.recs.get(&rk).and_then(|r| r.hidden.clone());
     if is_float_kind(kind) {
-        let (Some(a), true) = (item.and_then(anchor_of), ends.len() == 6) else {
+        if ends.len() < 6 || !(ends.len() - 6).is_multiple_of(5) {
+            an.recs.remove(&rk);
+            return;
+        }
+        let series: Vec<Slot> = ends[6..]
+            .chunks(5)
+            .enumerate()
+            .filter(|(_, g)| g[0] != 0)
+            .map(|(n, g)| Slot { series: n / 4, field: n % 4, part: [[g[0], g[1]], [g[2], g[3]]], meta: g[4] })
+            .collect();
+        if ends[0] == 0 {
+            // No near cell and far corner (the chart is not placed by cells): only its series follow the lines.
+            if kind == ObjKind::Chart && !series.is_empty() {
+                an.recs.insert(rk, Rec { parts: Vec::new(), hidden, float: None, series });
+            } else {
+                an.recs.remove(&rk);
+            }
+            return;
+        }
+        let Some(a) = item.and_then(anchor_of) else {
             an.recs.remove(&rk);
             return;
         };
         let float = (f32::from_bits(ends[4] as u32), f32::from_bits(ends[5] as u32), a.mode == AnchorMode::MoveAndSize);
-        an.recs.insert(rk, Rec { parts: vec![[[ends[0], ends[1]], [ends[2], ends[3]]]], hidden, float: Some(float) });
+        an.recs.insert(rk, Rec { parts: vec![[[ends[0], ends[1]], [ends[2], ends[3]]]], hidden, float: Some(float), series });
     } else if is_range_kind(kind) && !ends.is_empty() && ends.len().is_multiple_of(4) {
         let parts = ends.as_chunks::<4>().0.iter().map(|c| [[c[0], c[1]], [c[2], c[3]]]).collect();
-        an.recs.insert(rk, Rec { parts, hidden, float: None });
+        an.recs.insert(rk, Rec { parts, hidden, float: None, series: Vec::new() });
     }
 }
 
 /// Gives every object of `sh` that has no anchors the ones its numbers stand for on `lids`
 /// (right when no line edit is on its way: the numbers and the lists agree).
-pub fn ensure_sheet(an: &mut Anchors, sh: &Sheet, keys: &mut crate::sync_obj::Keys, lids: &Lids) {
+pub fn ensure_sheet(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crate::sync_obj::Keys, lids: &Lids) {
     let s = sh.sync_id;
     for kind in crate::sync_obj::ALL {
         if !is_range_kind(kind) && !is_float_kind(kind) {
@@ -207,7 +347,7 @@ pub fn ensure_sheet(an: &mut Anchors, sh: &Sheet, keys: &mut crate::sync_obj::Ke
         let ks = crate::sync_obj::keys_for(keys, s, kind, items.len()).clone();
         for (k, it) in ks.into_iter().zip(&items) {
             if !an.recs.contains_key(&(s, kind, k)) {
-                let ends = ends_of(kind, it, s, lids, Some(sh));
+                let ends = ends_of(kind, it, s, lids, wb);
                 set_anchors(an, s, kind, k, &ends, Some(it));
             }
         }
@@ -367,10 +507,17 @@ pub fn settle(an: &mut Anchors, conf: Option<&Anchors>, s: SheetId, kind: ObjKin
 /// [`settle`] for the floating objects: the near cell, and the size they have when they follow the
 /// cells, worked out from the ids on the sheet `sh` as the edit left it (a delete that held
 /// lines, a dead end, or two edits that crossed all come out the same this way).
-pub fn settle_floats(an: &Anchors, s: SheetId, kind: ObjKind, mut cur: Vec<(u64, Json)>, lids: &Lids, sh: &Sheet) -> Vec<(u64, Json)> {
+pub fn settle_floats(an: &Anchors, s: SheetId, kind: ObjKind, mut cur: Vec<(u64, Json)>, lids: &Lids, sh: &Sheet, names: &HashMap<SheetId, String>) -> Vec<(u64, Json)> {
     let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
     for (k, it) in cur.iter_mut() {
         let Some(rec) = an.recs.get(&(s, kind, *k)) else { continue };
+        for slot in &rec.series {
+            if let Some(text) = slot_text(slot, s, lids, names)
+                && let Some(v) = it.get_mut("series").and_then(|x| x.get_mut(slot.series)).and_then(|x| x.get_mut(SERIES_FIELDS[slot.field]))
+            {
+                *v = Json::String(text);
+            }
+        }
         let (Some(p), Some((tdx, tdy, size))) = (rec.parts.first(), rec.float) else { continue };
         let Some(a) = anchor_of(it) else { continue };
         let near = (rl.rank(p[0][0]).map_or(0, |x| x.0), cl.rank(p[1][0]).map_or(0, |x| x.0));
