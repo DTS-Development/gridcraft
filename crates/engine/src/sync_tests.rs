@@ -9,7 +9,7 @@ use craft_collab_ot::client::{Batch, Entry};
 
 use std::sync::Arc;
 
-use crate::sync::{Op, diff};
+use crate::sync::{MERGE_DROPPED, Op, diff};
 use crate::{DocState, Session};
 
 /// xorshift: the same seed always makes the same run.
@@ -262,6 +262,21 @@ fn assert_converged(room: &mut Room, seed: u64) {
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
         assert_eq!(d.sync_pending(), 0, "seed {seed}: client {i} still has unconfirmed batches");
+        // No two merged areas share a cell (Excel refuses such a file), in the local model and the confirmed one.
+        let confirmed = d.sync_confirmed().expect("confirmed");
+        for (n, wb) in [d.wb.clone(), Arc::new(confirmed)].into_iter().enumerate() {
+            for sh in &wb.sheets {
+                for (a, ma) in sh.merges.iter().enumerate() {
+                    assert!(
+                        !sh.merges[a + 1..].iter().any(|mb| ma.intersects(mb)),
+                        "seed {seed}: client {i} sheet {} has overlapping merges {:?} (local model first: {})",
+                        sh.name,
+                        sh.merges.iter().map(|m| m.a1()).collect::<Vec<_>>(),
+                        n == 0
+                    );
+                }
+            }
+        }
         // The resync at an idle moment is a safety net: the ops alone must have made them equal.
         if std::env::var_os("SYNC_HEAL_REPORT").is_some() {
             for h in d.sync_healed() {
@@ -396,6 +411,51 @@ fn object_ranges_follow_concurrent_line_edits() {
         assert_eq!(after, objects(&mut room, 1));
         // Cells D3:E4 were merged; two rows and a column in front, one row deleted before row 4.
         assert!(after.contains("\"H7:I8\""), "{after}");
+    }
+}
+
+fn merge_list(room: &mut Room, i: usize) -> Vec<String> {
+    room.clients[i].doc().wb.active().expect("sheet").merges.iter().map(|m| m.a1()).collect()
+}
+
+#[test]
+fn the_first_ordered_merge_wins_over_an_overlapping_one() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        let areas = ["A10:B11", "B11:C12"];
+        for (i, a) in areas.iter().enumerate() {
+            room.clients[i].s.execute("home.mergeCells", json!({"range": a})).expect("merge");
+            // A later edit: its undo snapshot holds the merge.
+            room.clients[i].s.execute("range.setValues", json!({"range": "K1", "values": [[i]]})).expect("edit");
+        }
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let want = vec!["D3:E4".to_string(), areas[first].to_string()];
+        assert_eq!(merge_list(&mut room, 0), want);
+        assert_eq!(merge_list(&mut room, 1), want);
+        // Only the person whose merge lost is told, and no undo step can bring it back.
+        assert!(room.clients[first].doc().sync_take_notices().is_empty());
+        assert_eq!(room.clients[1 - first].doc().sync_take_notices(), vec![MERGE_DROPPED.to_string()]);
+        let loser = room.clients[1 - first].doc();
+        let lost = areas[1 - first];
+        assert!(!loser.undo.iter().chain(loser.redo.iter()).any(|h| h.wb.active().is_some_and(|s| s.merges.iter().any(|m| m.a1() == lost))));
+    }
+}
+
+#[test]
+fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
+    let mut room = Room::new(2);
+    for i in 0..2 {
+        room.clients[i].s.execute("home.mergeCells", json!({"range": "A10:B11"})).expect("merge");
+    }
+    room.settle();
+    assert_converged(&mut room, 0);
+    let want = vec!["D3:E4".to_string(), "A10:B11".to_string()];
+    assert_eq!(merge_list(&mut room, 0), want);
+    assert_eq!(merge_list(&mut room, 1), want);
+    for i in 0..2 {
+        assert!(room.clients[i].doc().sync_take_notices().is_empty());
     }
 }
 

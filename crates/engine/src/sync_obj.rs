@@ -358,6 +358,67 @@ pub fn survivors(items: Vec<(u64, Json)>, kind: ObjKind, rows: bool, at: u32, co
     items.into_iter().filter_map(|(k, it)| shift_item(kind, &it, rows, at, count, insert).map(|n| (k, n))).collect()
 }
 
+/// How a merge that lands is checked (see [`merge_gate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GateMode {
+    /// No check: the ops are corrections that already follow a confirmed state.
+    Off,
+    /// The confirmed model: the first merge the server ordered wins; a later one that overlaps it is a no-op.
+    Confirmed,
+    /// The local model: what the confirmed one decided stands; my unconfirmed merges lose to it.
+    Local,
+}
+
+/// The merge check's inputs.
+pub struct Gate<'a> {
+    pub mode: GateMode,
+    /// Keys of my unconfirmed adds.
+    pub own: &'a std::collections::HashSet<u64>,
+    /// The confirmed model's keys (after the same entry), for [`GateMode::Local`].
+    pub confirmed: Option<&'a Keys>,
+    /// The confirmed model's hidden objects, for the same.
+    pub confirmed_deads: Option<&'a crate::sync_dead::Deads>,
+}
+
+impl<'a> Gate<'a> {
+    pub fn with_deads(mut self, d: &'a crate::sync_dead::Deads) -> Self {
+        self.confirmed_deads = Some(d);
+        self
+    }
+    pub fn new(mode: GateMode, own: &'a std::collections::HashSet<u64>, confirmed: Option<&'a Keys>) -> Self {
+        Gate { mode, own, confirmed, confirmed_deads: None }
+    }
+}
+
+/// After a merge was put: two merges never overlap (Excel refuses such a file). The decision rests on
+/// the confirmed order and state alone, so every client reaches the same one. Returns whether the
+/// merge itself lost (it was taken out again).
+pub fn merge_gate(wb: &mut Workbook, keys: &mut Keys, s: SheetId, key: u64, gate: &Gate, later: &[u64]) -> bool {
+    if gate.mode == GateMode::Off {
+        return false;
+    }
+    let Some(si) = wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
+    let len = wb.sheets[si].merges.len();
+    let ks = keys_for(keys, s, ObjKind::Merge, len);
+    let Some(p) = ks.iter().position(|k| *k == key) else { return false };
+    let Some(sh) = wb.sheet_mut(si) else { return false };
+    let merges = &mut sh.merges;
+    let area = merges[p];
+    let lost = match gate.mode {
+        GateMode::Local => {
+            !gate.confirmed.and_then(|c| c.get(&(s, ObjKind::Merge))).is_some_and(|c| c.contains(&key))
+                && !gate.confirmed_deads.is_some_and(|c| c.contains_key(&(s, ObjKind::Merge, key)))
+        }
+        _ => (0..merges.len()).any(|i| i != p && !later.contains(&ks[i]) && merges[i].intersects(&area)),
+    };
+    if lost {
+        merges.remove(p);
+        ks.remove(p);
+        return true;
+    }
+    false
+}
+
 /// Applies an object op to the sheet it names.
 /// `own` are the keys of objects this client has added and the server has not ordered yet: an
 /// object another person added goes before them, where the server puts it.

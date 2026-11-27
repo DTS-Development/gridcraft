@@ -260,7 +260,12 @@ pub struct SyncState {
     id_aligned: u64,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
+    /// What the person should be told (status bar): taken with [`DocState::sync_take_notices`].
+    notices: Vec<String>,
 }
+
+/// Told to the person whose merge lost to one the server ordered first.
+pub const MERGE_DROPPED: &str = "다른 사람이 먼저 병합한 영역과 겹쳐 병합하지 않았습니다";
 
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
 pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -691,18 +696,37 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
+/// The hidden merges of a sheet, shown again where nothing stands in their way (after a merge that did).
+fn refinish_merges(d: &mut DocState, keys: &mut Keys, lids: &mut Lids, deads: &mut Deads, s: SheetId) {
+    let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == s) else { return };
+    let items = ObjKind::Merge.items(&d.wb.sheets[si]);
+    let ks = sync_obj::keys_for(keys, s, ObjKind::Merge, items.len()).clone();
+    if ks.len() != items.len() {
+        return;
+    }
+    let done = sync_dead::Lines { deads }.finish(s, ObjKind::Merge, ks.into_iter().zip(items.clone()).collect(), lids);
+    let now: Vec<Json> = done.iter().map(|x| x.1.clone()).collect();
+    if now != items {
+        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+            ObjKind::Merge.set_items(sh, now);
+        }
+        keys.insert((s, ObjKind::Merge), done.into_iter().map(|(k, _)| k).collect());
+    }
+}
+
 fn apply_to_doc(
     d: &mut DocState,
     ops: &[Op],
     keys: &mut Keys,
     mut lids: Option<&mut Lids>,
     mut deads: Option<&mut Deads>,
-    own: &std::collections::HashSet<u64>,
+    gate: &mut sync_obj::Gate,
     calc: bool,
 ) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
+    let mut merged: Vec<(SheetId, u64)> = Vec::new();
     let mut run: Vec<&Op> = Vec::new();
     let flush = |d: &mut DocState, run: &mut Vec<&Op>, t: &mut Touched| {
         if !run.is_empty() {
@@ -861,7 +885,7 @@ fn apply_to_doc(
                     changed = true;
                     continue;
                 }
-                if !hidden && sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit, own) {
+                if !hidden && sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit, gate.own) {
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter);
                     changed = true;
                 }
@@ -881,6 +905,9 @@ fn apply_to_doc(
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Filter);
                     changed = true;
                 }
+                if *kind == ObjKind::Merge && matches!(edit, ObjEdit::Put { props: None, .. }) && gate.mode != sync_obj::GateMode::Off {
+                    merged.push((*s, *key));
+                }
             }
             Op::SheetAdd { .. } | Op::SheetDelete { .. } | Op::SheetMove { .. } => {
                 flush(d, &mut run, &mut t);
@@ -894,6 +921,29 @@ fn apply_to_doc(
         }
     }
     flush(d, &mut run, &mut t);
+    // The merges this batch put, checked once all of its ops are in (a merge command puts the new
+    // area before it takes the old ones out): each against the ones that stood before and the earlier ones.
+    for (n, (s, key)) in merged.iter().enumerate() {
+        let later: Vec<u64> = merged[n + 1..].iter().filter(|m| m.0 == *s).map(|m| m.1).collect();
+        let lost = sync_obj::merge_gate(Arc::make_mut(&mut d.wb), keys, *s, *key, gate, &later);
+        if let Some(dd) = deads.as_deref_mut() {
+            // Lost: the server did not take it, so no hidden form of it is kept either (it would
+            // come back when lines do).
+            let turned_down = gate.mode == sync_obj::GateMode::Local
+                && !gate.confirmed.and_then(|c| c.get(&(*s, ObjKind::Merge))).is_some_and(|c| c.contains(key))
+                && !gate.confirmed_deads.is_some_and(|c| c.contains_key(&(*s, ObjKind::Merge, *key)));
+            if lost || turned_down {
+                dd.remove(&(*s, ObjKind::Merge, *key));
+            }
+        }
+        if lost {
+            changed = true;
+            // A merge that was kept from coming back over it may come back now.
+            if let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut()) {
+                refinish_merges(d, keys, ll, dd, *s);
+            }
+        }
+    }
     if !changed {
         return false;
     }
@@ -1028,6 +1078,7 @@ impl DocState {
             cdeads: Deads::new(),
             keys,
             healed: Vec::new(),
+            notices: Vec::new(),
             id_aligned: 0,
         }));
         Ok(())
@@ -1165,7 +1216,15 @@ impl DocState {
                 // as ordinary changes.
                 let mut probe = DocState::new((*st.last).clone(), None, String::new());
                 let mut pk = before;
-                apply_to_doc(&mut probe, &ops, &mut pk, None, None, &std::collections::HashSet::new(), false);
+                apply_to_doc(
+                    &mut probe,
+                    &ops,
+                    &mut pk,
+                    None,
+                    None,
+                    &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &Default::default(), None),
+                    false,
+                );
                 // The ranges of the objects that lost an end are the ones the ids give (the
                 // replay here has no ids): they are not a change to send.
                 for ((s, kind), _) in st.deads.keys().map(|rk| ((rk.0, rk.1), ())).collect::<HashMap<_, _>>() {
@@ -1249,6 +1308,40 @@ impl DocState {
         }
     }
 
+    /// What the person should be told since the last call (the status bar shows it).
+    pub fn sync_take_notices(&mut self) -> Vec<String> {
+        self.sync.as_mut().map(|st| std::mem::take(&mut st.notices)).unwrap_or_default()
+    }
+
+    /// My merge was ordered after one it overlaps, so the server did not take it: it goes from the
+    /// local sheet too, the person is told (unless it was the same area, which is merged anyway), and
+    /// undo and redo must not bring it back: their snapshots lose the same area.
+    fn merge_lost(&mut self, st: &mut SyncState, s: SheetId, key: u64) -> bool {
+        let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
+        let len = self.wb.sheets[si].merges.len();
+        let ks = sync_obj::keys_for(&mut st.keys, s, ObjKind::Merge, len);
+        let Some(p) = ks.iter().position(|k| *k == key) else { return false };
+        ks.remove(p);
+        let area = self.wb.sheets[si].merges[p];
+        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+            sh.merges.remove(p);
+        }
+        st.deads.remove(&(s, ObjKind::Merge, key));
+        refinish_merges(self, &mut st.keys, &mut st.lids, &mut st.deads, s);
+        let same = st.confirmed.wb.sheets.iter().any(|x| x.sync_id == s && x.merges.contains(&area));
+        if !same {
+            st.notices.push(MERGE_DROPPED.into());
+            for h in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+                if let Some(i) = h.wb.sheets.iter().position(|x| x.sync_id == s && x.merges.contains(&area))
+                    && let Some(sh) = Arc::make_mut(&mut h.wb).sheet_mut(i)
+                {
+                    sh.merges.retain(|m| *m != area);
+                }
+            }
+        }
+        true
+    }
+
     /// Applies entries of the ordered stream (see [`SyncClient::receive`]): each goes to the
     /// confirmed model as the server ordered it and to the local one moved behind my unconfirmed
     /// edits. Local edits are diffed first, so none is lost under a remote op. The calculation
@@ -1263,6 +1356,15 @@ impl DocState {
         let mut list_touched = false;
         let mut structural = false;
         for entry in incoming {
+            // My unconfirmed merges: the server may turn one down when it orders it.
+            let mine: Vec<(SheetId, u64)> = st
+                .client
+                .pending()
+                .iter()
+                .filter_map(|o| {
+                    if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = o { Some((*s, *key)) } else { None }
+                })
+                .collect();
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {
@@ -1274,15 +1376,27 @@ impl DocState {
                 continue;
             }
             let none = std::collections::HashSet::new();
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.cdeads), &none, false);
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.cdeads), &mut gate, false);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
-            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.deads), &own, true) {
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_deads(&st.cdeads);
+            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.deads), &mut gate, true) {
                 changed = true;
+            }
+            for op in &got.confirmed {
+                if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = op
+                    && mine.contains(&(*s, *key))
+                    && !st.ckeys.get(&(*s, ObjKind::Merge)).is_some_and(|k| k.contains(key))
+                    && !st.cdeads.contains_key(&(*s, ObjKind::Merge, *key))
+                    && self.merge_lost(&mut st, *s, *key)
+                {
+                    changed = true;
+                }
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
             structural |=
@@ -1368,7 +1482,17 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, None, &std::collections::HashSet::new(), true) {
+            if !ops.is_empty()
+                && apply_to_doc(
+                    self,
+                    &ops,
+                    &mut st.keys,
+                    None,
+                    None,
+                    &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &Default::default(), None),
+                    true,
+                )
+            {
                 changed = true;
                 for op in &ops {
                     count_heal_kind(match op {

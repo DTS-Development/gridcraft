@@ -307,6 +307,9 @@ impl Lines<'_> {
         let mut keys = keys;
         keys.sort_unstable();
         let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+        // The ones that are back are put in after all the others have their ranges (a merge must
+        // not come back over another that has not grown to its place yet).
+        let mut back: Vec<(u64, Vec<[i64; 4]>)> = Vec::new();
         for k in keys {
             let rk = (s, kind, k);
             let Some(rec) = self.deads.get(&rk).cloned() else { continue };
@@ -334,22 +337,35 @@ impl Lines<'_> {
             } else {
                 match pos {
                     Some(i) => write_parts(kind, &mut cur[i].1, &shown),
-                    None => {
-                        let mut item = rec.hidden.clone().unwrap_or(Json::Null);
-                        if item.is_null() {
-                            continue;
-                        }
-                        write_parts(kind, &mut item, &shown);
-                        cur.push((k, item));
-                        if let Some(r) = self.deads.get_mut(&rk) {
-                            r.hidden = None;
-                        }
-                    }
+                    None => back.push((k, shown)),
                 }
+            }
+        }
+        for (k, shown) in back {
+            let rk = (s, kind, k);
+            let mut item = self.deads.get(&rk).and_then(|r| r.hidden.clone()).unwrap_or(Json::Null);
+            if item.is_null() {
+                continue;
+            }
+            // Merges never overlap: one that would come back over another stays away
+            // (the one that is there stands; the same on every client).
+            if kind == ObjKind::Merge && cur.iter().any(|(_, m)| shown.iter().any(|a| overlaps_merge(m, a))) {
+                continue;
+            }
+            write_parts(kind, &mut item, &shown);
+            cur.push((k, item));
+            if let Some(r) = self.deads.get_mut(&rk) {
+                r.hidden = None;
             }
         }
         cur
     }
+}
+
+/// Whether a merge (as JSON) shares a cell with the rows `[r0, r1, c0, c1]`.
+fn overlaps_merge(m: &Json, a: &[i64; 4]) -> bool {
+    let (Some((r0, c0)), Some((r1, c1))) = (cell_of(m, "start"), cell_of(m, "end")) else { return false };
+    (r0 as i64) <= a[1] && a[0] <= r1 as i64 && (c0 as i64) <= a[3] && a[2] <= c1 as i64
 }
 
 impl Lines<'_> {
