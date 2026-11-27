@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use crate::DocState;
-use crate::sync_dead::{self, Deads};
+use crate::sync_anchor::{self, Anchors};
 use crate::sync_ids::{self, LineIds};
 use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
 
@@ -253,11 +253,9 @@ pub struct SyncState {
     /// The line ids of the local workbook and of the confirmed one.
     lids: Lids,
     clids: Lids,
-    /// The ranges of objects that lost an end, local and confirmed.
-    deads: Deads,
-    cdeads: Deads,
-    /// How often the dead lines' order was aligned to the confirmed one ("metadata alignment").
-    id_aligned: u64,
+    /// The line ids the range objects stand on, local and confirmed.
+    anchors: Anchors,
+    canchors: Anchors,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
     /// What the person should be told (status bar): taken with [`DocState::sync_take_notices`].
@@ -276,14 +274,11 @@ thread_local! {
 
 /// Totals for the tests to report: resync heals and id list alignments.
 pub(crate) static HEALS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// How many times a list of objects was put in the confirmed order (nothing else differed).
-/// How many times a list of objects came out different when worked out again on the aligned id lists.
+/// How many times the idle resync found the same objects listed in another order (must stay 0).
+/// How many times the objects came out different when worked out again on the id lists with nothing pending (must stay 0).
 pub(crate) static RESOLVED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static ORDER_ALIGNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static ALIGNS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Times the alive lines differed when the id lists were aligned (must stay 0).
-pub(crate) static LIVE_ALIGN_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The line ids of each sheet's rows (`true`) and columns.
 pub(crate) type Lids = HashMap<(SheetId, bool), LineIds>;
@@ -696,22 +691,75 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 
 /// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
 /// the same code the commands use. One calculation for the whole slice.
-/// The hidden merges of a sheet, shown again where nothing stands in their way (after a merge that did).
-fn refinish_merges(d: &mut DocState, keys: &mut Keys, lids: &mut Lids, deads: &mut Deads, s: SheetId) {
-    let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == s) else { return };
-    let items = ObjKind::Merge.items(&d.wb.sheets[si]);
-    let ks = sync_obj::keys_for(keys, s, ObjKind::Merge, items.len()).clone();
-    if ks.len() != items.len() {
-        return;
+/// One sheet's `kind` objects worked out again from their anchors on `lids`: the numbers, which
+/// ones are hidden and which come back.
+/// Returns whether the sheet's list changed.
+fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
+    let Some(sh) = d.wb.sheets.get(si) else { return false };
+    let s = sh.sync_id;
+    if !an.any(s, kind) {
+        return false;
     }
-    let done = sync_dead::Lines { deads }.finish(s, ObjKind::Merge, ks.into_iter().zip(items.clone()).collect(), lids);
+    let items = kind.items(sh);
+    let ks = sync_obj::keys_for(keys, s, kind, items.len()).clone();
+    let cur: Vec<(u64, Json)> = ks.iter().copied().zip(items.iter().cloned()).collect();
+    let done = if sync_anchor::is_float_kind(kind) {
+        sync_anchor::settle_floats(an, s, kind, cur, lids, sh)
+    } else {
+        sync_anchor::settle(an, conf, s, kind, cur, lids)
+    };
     let now: Vec<Json> = done.iter().map(|x| x.1.clone()).collect();
-    if now != items {
-        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
-            ObjKind::Merge.set_items(sh, now);
-        }
-        keys.insert((s, ObjKind::Merge), done.into_iter().map(|(k, _)| k).collect());
+    let nk: Vec<u64> = done.into_iter().map(|x| x.0).collect();
+    if now == items && nk == ks {
+        return false;
     }
+    if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+        kind.set_items(sh, now);
+    }
+    keys.insert((s, kind), nk);
+    true
+}
+
+/// Every sheet's range and floating objects worked out again (the id lists changed under them).
+fn settle_all(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>) -> bool {
+    let mut changed = false;
+    for si in 0..d.wb.sheets.len() {
+        for kind in sync_obj::ALL {
+            if sync_anchor::is_range_kind(kind) || sync_anchor::is_float_kind(kind) {
+                changed |= settle_kind(d, keys, lids, an, conf, si, kind);
+            }
+        }
+    }
+    changed
+}
+
+/// Whether two id lists put the lines the same way (a sheet that has no list yet has its initial one).
+fn lids_same(a: &Lids, b: &Lids) -> bool {
+    let initial = |k: &(SheetId, bool)| LineIds::new(sync_ids::initial_id(k.0, k.1, 0));
+    a.keys().chain(b.keys()).filter(|k| k.0 != FALLBACK).all(|k| a.get(k).cloned().unwrap_or_else(|| initial(k)) == b.get(k).cloned().unwrap_or_else(|| initial(k)))
+}
+
+/// The id lists of the local model: the confirmed lists with my unconfirmed line edits put on them
+/// (the same for every client given the confirmed lists and the pending ops, nothing else).
+pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
+    let mut l = clids.clone();
+    for op in pending {
+        match op {
+            Op::Lines { s, rows, insert, at, count, ids, .. } => {
+                let list = lids_for(&mut l, *s, *rows);
+                if *insert {
+                    if ids.base != 0 {
+                        list.insert((ids.after != 0).then_some(ids.after), *at, ids.base, *count);
+                    }
+                } else {
+                    list.delete_ids(&ids.del);
+                }
+            }
+            Op::SheetDelete { id } => l.retain(|(s, _), _| s != id),
+            _ => {}
+        }
+    }
+    l
 }
 
 fn apply_to_doc(
@@ -719,7 +767,7 @@ fn apply_to_doc(
     ops: &[Op],
     keys: &mut Keys,
     mut lids: Option<&mut Lids>,
-    mut deads: Option<&mut Deads>,
+    mut anchors: Option<&mut Anchors>,
     gate: &mut sync_obj::Gate,
     calc: bool,
 ) -> bool {
@@ -764,15 +812,12 @@ fn apply_to_doc(
                 // it come back at its start (so the ranges that ended in it end before them).
                 let held: u32 = holes.iter().map(|h| h.1).sum();
                 // The ids: an insert puts its new ids in, a delete marks the ids it names.
-                let mut span_ids: Vec<(u64, u32)> = Vec::new();
                 if let Some(lids) = lids.as_deref_mut() {
                     if std::env::var_os("SYNC_IDTRACE").is_some() {
                         eprintln!("apply uid{} s{s} rows{rows} at {at} n {count} ins {insert} ids {lref:?} calc {calc}", d.uid);
                     }
                     let l = lids_for(lids, *s, *rows);
-                    if !*insert {
-                        span_ids = l.ids_at(*at, *count);
-                    }
+                    let pre = if *insert && lref.base != 0 && anchors.is_some() { Some(l.clone()) } else { None };
                     if *insert {
                         if lref.base != 0 {
                             l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count);
@@ -793,38 +838,34 @@ fn apply_to_doc(
                     } else {
                         l.delete_ids(&lref.del);
                     }
+                    if let (Some(pre), Some(an)) = (pre, anchors.as_deref_mut()) {
+                        sync_anchor::insert_into_hidden(an, *s, *rows, &pre, lids, lref.base, *count);
+                    }
                 }
                 let stash = if *insert || holes.is_empty() { None } else { Some(stash_holes(&d.wb, si, *rows, *at, holes)) };
-                // Which objects the edit leaves, under which keys (and with which ranges: the
-                // ones that lost an end go by the line ids).
-                let op_view = sync_dead::LineOp { s: *s, rows: *rows, at: *at, count: *count, insert: *insert, holes, span: &span_ids };
+                // Which objects the edit leaves, under which keys. A range or floating object that
+                // has anchors is not lost here: one the plain move drops is kept hidden, and where
+                // they all stand is worked out from the ids below.
+                let tracking = lids.is_some() && anchors.is_some();
                 let mut left: Vec<(ObjKind, Vec<(u64, Json)>)> = Vec::new();
                 for kind in &sync_obj::ALL {
-                    {
-                        let items = d.wb.sheets.get(si).map(|sh| kind.items(sh)).unwrap_or_default();
-                        let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
-                        let cur: Vec<(u64, Json)> = ks.into_iter().zip(items).collect();
-                        let shift = |it: &Json| {
-                            let mut kept = sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert);
-                            if held > 0 {
-                                kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
-                            }
-                            kept.into_iter().next().map(|x| x.1)
-                        };
-                        let kept = match (deads.as_deref_mut(), lids.as_deref_mut()) {
-                            (Some(dd), Some(ll)) if sync_dead::is_range_kind(*kind) => {
-                                let mut lines = sync_dead::Lines { deads: dd };
-                                let moved = lines.step(*kind, cur, &op_view, d.wb.sheets.get(si).map(|x| &**x), &shift);
-                                lines.finish(*s, *kind, moved, ll)
-                            }
-                            (Some(dd), Some(_)) if sync_dead::is_float_kind(*kind) => {
-                                // Finished below, on the sheet as the edit leaves it.
-                                sync_dead::Lines { deads: dd }.step(*kind, cur, &op_view, d.wb.sheets.get(si).map(|x| &**x), &shift)
-                            }
-                            _ => cur.into_iter().filter_map(|(k, it)| shift(&it).map(|n| (k, n))).collect(),
-                        };
-                        left.push((*kind, kept));
-                    }
+                    let items = d.wb.sheets.get(si).map(|sh| kind.items(sh)).unwrap_or_default();
+                    let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
+                    let cur: Vec<(u64, Json)> = ks.into_iter().zip(items).collect();
+                    let shift = |it: &Json| {
+                        let mut kept = sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert);
+                        if held > 0 {
+                            kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
+                        }
+                        kept.into_iter().next().map(|x| x.1)
+                    };
+                    let kept = match anchors.as_deref_mut() {
+                        Some(an) if tracking && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind)) && an.any(*s, *kind) => {
+                            sync_anchor::step(an, *s, *kind, cur, &shift)
+                        }
+                        _ => cur.into_iter().filter_map(|(k, it)| shift(&it).map(|n| (k, n))).collect(),
+                    };
+                    left.push((*kind, kept));
                 }
                 let r = crate::cmd::commit(d, |cx| {
                     if *insert {
@@ -844,31 +885,19 @@ fn apply_to_doc(
                     log::warn!("sync: a replayed line edit failed: {e}");
                 }
                 for (kind, kept) in left {
-                    let have_recs = deads.as_deref().is_some_and(|dd| dd.keys().any(|rk| rk.0 == *s && rk.1 == kind));
-                    if (have_recs || (!*insert && !holes.is_empty())) && sync_dead::is_range_kind(kind) {
-                        // The ranges of these objects are the ones worked out from the ids.
-                        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
-                            kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
-                        }
-                        if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
-                            keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
-                        }
-                    } else if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
+                    let tracked = tracking && sync_anchor::is_range_kind(kind) && anchors.as_deref().is_some_and(|an| an.any(*s, kind));
+                    // The command's own result stands (a table's new column is named by it) when it
+                    // kept the same objects; the ranges are the ones worked out from the ids below.
+                    if tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() != kept.len()) && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                        kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
+                    }
+                    if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
                         keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
                     }
                 }
-                if let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut()) {
-                    for kind in sync_obj::ALL.into_iter().filter(|k| sync_dead::is_float_kind(*k)) {
-                        if !dd.keys().any(|rk| rk.0 == *s && rk.1 == kind) {
-                            continue;
-                        }
-                        let Some(sh) = d.wb.sheets.get(si) else { continue };
-                        let items = kind.items(sh);
-                        let ks = sync_obj::keys_for(keys, *s, kind, items.len()).clone();
-                        let done = sync_dead::Lines { deads: dd }.finish_floats(*s, kind, ks.into_iter().zip(items).collect(), ll, sh);
-                        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
-                            kind.set_items(sh, done.into_iter().map(|x| x.1).collect());
-                        }
+                if let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref()) {
+                    for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_range_kind(*k) || sync_anchor::is_float_kind(*k)) {
+                        settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, kind);
                     }
                 }
                 structural = true;
@@ -880,7 +909,7 @@ fn apply_to_doc(
                     ObjEdit::Put { ends, .. } => ends,
                     ObjEdit::Del => &[],
                 };
-                let hidden = deads.as_deref_mut().is_some_and(|dd| sync_dead::note_obj(dd, *s, *kind, *key, edit));
+                let hidden = anchors.as_deref_mut().is_some_and(|an| sync_anchor::note_obj(an, *s, *kind, *key, edit));
                 if hidden && ends.is_empty() {
                     changed = true;
                     continue;
@@ -889,19 +918,26 @@ fn apply_to_doc(
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter);
                     changed = true;
                 }
+                // A removed merge may let one it kept away come back.
+                if matches!(edit, ObjEdit::Del)
+                    && *kind == ObjKind::Merge
+                    && let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref())
+                    && let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s)
+                {
+                    settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, ObjKind::Merge);
+                }
                 if !ends.is_empty()
-                    && (sync_dead::is_range_kind(*kind) || sync_dead::is_float_kind(*kind))
-                    && let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut())
+                    && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind))
+                    && let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref())
+                    && let ObjEdit::Put { item, .. } = edit
                     && let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s)
                 {
                     // The ranges of an object that came with ids are the ones the ids give here.
-                    let items = kind.items(&d.wb.sheets[si]);
-                    let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
-                    let done = sync_dead::apply_ends(dd, ll, *s, *kind, *key, ends, ks.into_iter().zip(items).collect(), &d.wb.sheets[si]);
-                    if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
-                        kind.set_items(sh, done.iter().map(|x| x.1.clone()).collect());
+                    sync_anchor::set_anchors(an, *s, *kind, *key, ends, Some(item));
+                    // A merge is settled after the gate has judged it (below).
+                    if !(*kind == ObjKind::Merge && matches!(edit, ObjEdit::Put { props: None, .. }) && gate.mode != sync_obj::GateMode::Off) {
+                        settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, *kind);
                     }
-                    keys.insert((*s, *kind), done.into_iter().map(|(k, _)| k).collect());
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Filter);
                     changed = true;
                 }
@@ -926,22 +962,38 @@ fn apply_to_doc(
     for (n, (s, key)) in merged.iter().enumerate() {
         let later: Vec<u64> = merged[n + 1..].iter().filter(|m| m.0 == *s).map(|m| m.1).collect();
         let lost = sync_obj::merge_gate(Arc::make_mut(&mut d.wb), keys, *s, *key, gate, &later);
-        if let Some(dd) = deads.as_deref_mut() {
+        if let Some(an) = anchors.as_deref_mut() {
             // Lost: the server did not take it, so no hidden form of it is kept either (it would
             // come back when lines do).
             let turned_down = gate.mode == sync_obj::GateMode::Local
                 && !gate.confirmed.and_then(|c| c.get(&(*s, ObjKind::Merge))).is_some_and(|c| c.contains(key))
-                && !gate.confirmed_deads.is_some_and(|c| c.contains_key(&(*s, ObjKind::Merge, *key)));
+                && !gate.confirmed_anchors.is_some_and(|c| c.recs.contains_key(&(*s, ObjKind::Merge, *key)));
             if lost || turned_down {
-                dd.remove(&(*s, ObjKind::Merge, *key));
+                an.recs.remove(&(*s, ObjKind::Merge, *key));
             }
         }
         if lost {
             changed = true;
             // A merge that was kept from coming back over it may come back now.
-            if let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut()) {
-                refinish_merges(d, keys, ll, dd, *s);
+            if let (Some(an), Some(ll), Some(si)) = (anchors.as_deref_mut(), lids.as_deref(), d.wb.sheets.iter().position(|x| x.sync_id == *s)) {
+                settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, ObjKind::Merge);
             }
+        }
+    }
+    if let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref()) {
+        let mut sheets: Vec<SheetId> = merged.iter().map(|m| m.0).collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        for s in sheets {
+            if let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == s) {
+                settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, ObjKind::Merge);
+            }
+        }
+    }
+    if let (Some(an), Some(ll)) = (anchors, lids.as_deref()) {
+        // An object nothing gave ends to (a copied sheet's) stands on the ids its numbers say.
+        for sh in d.wb.sheets.iter() {
+            sync_anchor::ensure_sheet(an, sh, keys, ll);
         }
     }
     if !changed {
@@ -983,10 +1035,24 @@ pub(crate) static HEAL_KINDS: std::sync::Mutex<std::collections::BTreeMap<String
 fn fill_ends(ops: &mut [Op], lids: &Lids, wb: &Workbook) {
     for op in ops {
         if let Op::Obj { s, kind, edit: ObjEdit::Put { item, props, ends }, .. } = op
-            && (sync_dead::is_range_kind(*kind) || sync_dead::is_float_kind(*kind))
-            && props.as_ref().is_none_or(|p| p.iter().any(|f| sync_dead::is_range_field(f)))
+            && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind))
+            && props.as_ref().is_none_or(|p| p.iter().any(|f| sync_anchor::is_range_field(f)))
         {
-            *ends = sync_dead::ends_of(*kind, item, *s, lids, wb.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x));
+            *ends = sync_anchor::ends_of(*kind, item, *s, lids, wb.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x));
+        }
+    }
+}
+
+/// My own object ops against the anchors: a change of the position gives the ids of its ends.
+fn note_local(an: &mut Anchors, ops: &[Op]) {
+    for op in ops {
+        if let Op::Obj { s, kind, key, edit } = op {
+            sync_anchor::note_obj(an, *s, *kind, *key, edit);
+            if let ObjEdit::Put { item, ends, .. } = edit
+                && !ends.is_empty()
+            {
+                sync_anchor::set_anchors(an, *s, *kind, *key, ends, Some(item));
+            }
         }
     }
 }
@@ -1062,9 +1128,12 @@ impl DocState {
         }
         let confirmed = Box::new(DocState { sync: None, ..self.clone() });
         let mut keys = Keys::new();
+        let mut anchors = Anchors::default();
         for sh in &self.wb.sheets {
             sync_obj::assign_initial(&mut keys, sh);
+            sync_anchor::ensure_sheet(&mut anchors, sh, &mut keys, &Lids::new());
         }
+        let canchors = anchors.clone();
         self.sync = Some(Box::new(SyncState {
             client: SyncClient::new(rev, last_seq),
             confirmed,
@@ -1074,12 +1143,11 @@ impl DocState {
             ckeys: keys.clone(),
             lids: Lids::new(),
             clids: Lids::new(),
-            deads: Deads::new(),
-            cdeads: Deads::new(),
+            anchors,
+            canchors,
             keys,
             healed: Vec::new(),
             notices: Vec::new(),
-            id_aligned: 0,
         }));
         Ok(())
     }
@@ -1144,8 +1212,7 @@ impl DocState {
             // The objects the command left, from those of the last diff.
             let mut state: HashMap<(SheetId, ObjKind), Vec<(u64, Json)>> = HashMap::new();
             for op in &ops {
-                let Op::Lines { s, rows, at, count, insert, ids, .. } = op else { continue };
-                let view = sync_dead::LineOp { s: *s, rows: *rows, at: *at, count: *count, insert: *insert, holes: &[], span: &ids.del };
+                let Op::Lines { s, rows, at, count, insert, .. } = op else { continue };
                 for kind in sync_obj::ALL {
                     let cur = state.entry((*s, kind)).or_insert_with(|| {
                         let items = st.last.sheets.iter().find(|x| x.sync_id == *s).map(|sh| kind.items(sh)).unwrap_or_default();
@@ -1155,53 +1222,29 @@ impl DocState {
                     let now = std::mem::take(cur);
                     let shift =
                         |it: &Json| sync_obj::survivors(vec![(0, it.clone())], kind, *rows, *at, *count, *insert).into_iter().next().map(|x| x.1);
-                    *cur = if sync_dead::is_range_kind(kind) || sync_dead::is_float_kind(kind) {
-                        sync_dead::Lines { deads: &mut st.deads }.step(
-                            kind,
-                            now,
-                            &view,
-                            st.last.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x),
-                            &shift,
-                        )
+                    *cur = if (sync_anchor::is_range_kind(kind) || sync_anchor::is_float_kind(kind)) && st.anchors.any(*s, kind) {
+                        sync_anchor::step(&mut st.anchors, *s, kind, now, &shift)
                     } else {
                         now.into_iter().filter_map(|(k, it)| shift(&it).map(|n| (k, n))).collect()
                     };
                 }
             }
-            for ((s, kind), v) in state.iter_mut() {
-                if sync_dead::is_range_kind(*kind) {
-                    *v = sync_dead::Lines { deads: &mut st.deads }.finish(*s, *kind, std::mem::take(v), &mut st.lids);
-                } else if sync_dead::is_float_kind(*kind)
-                    && let Some(sh) = self.wb.sheets.iter().find(|x| x.sync_id == *s)
-                {
-                    *v = sync_dead::Lines { deads: &mut st.deads }.finish_floats(*s, *kind, std::mem::take(v), &mut st.lids, sh);
-                }
-            }
             for ((s, kind), v) in state {
-                let tracked =
-                    (sync_dead::is_range_kind(kind) || sync_dead::is_float_kind(kind)) && st.deads.keys().any(|rk| rk.0 == s && rk.1 == kind);
+                let tracked = (sync_anchor::is_range_kind(kind) || sync_anchor::is_float_kind(kind)) && st.anchors.any(s, kind);
                 if tracked && let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) {
-                    // The ranges of the objects that lost an end are the ones worked out from the ids.
-                    if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
-                        if sync_dead::is_float_kind(kind) {
-                            // The command's own result stands (its formula text); only the anchor is the ids'.
-                            let mut mine = kind.items(sh);
-                            if mine.len() == v.len() {
-                                for (m, x) in mine.iter_mut().zip(&v) {
-                                    // Only the ones with a record: the others are as the command left them.
-                                    if st.deads.contains_key(&(s, kind, x.0))
-                                        && let Some(a) = x.1.get("anchor")
-                                    {
-                                        m["anchor"] = a.clone();
-                                    }
-                                }
-                                kind.set_items(sh, mine);
-                            }
-                        } else {
-                            kind.set_items(sh, v.iter().map(|x| x.1.clone()).collect());
-                        }
-                    }
-                    st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
+                    // The command's own result stands (a table's new column is named by it, a chart
+                    // has the size it gave it) when it kept the same objects; the ranges and the
+                    // places of the ones with a dead end are the ones worked out from the ids.
+                    let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) else { continue };
+                    let mine = kind.items(sh);
+                    let cur: Vec<(u64, Json)> = if mine.len() == v.len() { v.iter().map(|x| x.0).zip(mine).collect() } else { v };
+                    let done = if sync_anchor::is_float_kind(kind) {
+                        sync_anchor::settle_floats(&st.anchors, s, kind, cur, &st.lids, sh)
+                    } else {
+                        sync_anchor::settle(&mut st.anchors, Some(&st.canchors), s, kind, cur, &st.lids)
+                    };
+                    kind.set_items(sh, done.iter().map(|x| x.1.clone()).collect());
+                    st.keys.insert((s, kind), done.into_iter().map(|(k, _)| k).collect());
                     continue;
                 }
                 let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
@@ -1227,7 +1270,7 @@ impl DocState {
                 );
                 // The ranges of the objects that lost an end are the ones the ids give (the
                 // replay here has no ids): they are not a change to send.
-                for ((s, kind), _) in st.deads.keys().map(|rk| ((rk.0, rk.1), ())).collect::<HashMap<_, _>>() {
+                for ((s, kind), _) in st.anchors.recs.keys().map(|rk| ((rk.0, rk.1), ())).collect::<HashMap<_, _>>() {
                     let Some(pi) = probe.wb.sheets.iter().position(|x| x.sync_id == s) else { continue };
                     let Some(now) = self.wb.sheets.iter().find(|x| x.sync_id == s) else { continue };
                     let (mut items, now_items) = (kind.items(&probe.wb.sheets[pi]), kind.items(now));
@@ -1237,14 +1280,14 @@ impl DocState {
                     );
                     for (it, k) in items.iter_mut().zip(&pks) {
                         if let Some(n) = nks.iter().position(|x| x == k) {
-                            sync_dead::copy_ranges(kind, it, &now_items[n]);
+                            sync_anchor::copy_ranges(kind, it, &now_items[n]);
                         }
                     }
                     // An object that is back (its lines came back, the ids say so) is not in the
                     // replay, which has no ids: it is not a new object.
                     let mut pks = pks;
                     for (n, k) in nks.iter().enumerate() {
-                        if !pks.contains(k) && st.deads.contains_key(&(s, kind, *k)) {
+                        if !pks.contains(k) && st.anchors.recs.contains_key(&(s, kind, *k)) {
                             let at = n.min(items.len());
                             items.insert(at, now_items[n].clone());
                             pks.insert(at, *k);
@@ -1260,8 +1303,12 @@ impl DocState {
                 fill_ends(&mut extra, &st.lids, &self.wb);
                 if !extra.is_empty() && renum.is_empty() {
                     st.keys = pk;
+                    note_local(&mut st.anchors, &extra);
                     ops.extend(extra);
                 }
+            }
+            for sh in self.wb.sheets.iter() {
+                sync_anchor::ensure_sheet(&mut st.anchors, sh, &mut st.keys, &st.lids);
             }
             st.client.local_edit(ops);
             st.last = self.wb.clone();
@@ -1282,11 +1329,7 @@ impl DocState {
             let mut renum = Vec::new();
             let mut ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
             fill_ends(&mut ops, &st.lids, &self.wb);
-            for op in &ops {
-                if let Op::Obj { s, kind, key, edit } = op {
-                    sync_dead::note_obj(&mut st.deads, *s, *kind, *key, edit);
-                }
-            }
+            note_local(&mut st.anchors, &ops);
             if !renum.is_empty() {
                 sync_obj::renumber(Arc::make_mut(&mut self.wb), &renum);
             }
@@ -1302,6 +1345,9 @@ impl DocState {
                     let order: Vec<String> = st.last.sheets.iter().map(|x| x.name.clone()).collect();
                     sync_obj::sheet_deleted(Arc::make_mut(&mut self.wb), &gone.name, &order);
                 }
+            }
+            for sh in self.wb.sheets.iter() {
+                sync_anchor::ensure_sheet(&mut st.anchors, sh, &mut st.keys, &st.lids);
             }
             st.last = self.wb.clone();
             st.client.local_edit(ops);
@@ -1320,14 +1366,23 @@ impl DocState {
         let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
         let len = self.wb.sheets[si].merges.len();
         let ks = sync_obj::keys_for(&mut st.keys, s, ObjKind::Merge, len);
-        let Some(p) = ks.iter().position(|k| *k == key) else { return false };
-        ks.remove(p);
-        let area = self.wb.sheets[si].merges[p];
-        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
-            sh.merges.remove(p);
+        let area = if let Some(p) = ks.iter().position(|k| *k == key) {
+            ks.remove(p);
+            let area = self.wb.sheets[si].merges[p];
+            if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                sh.merges.remove(p);
+            }
+            area
+        } else {
+            // Kept away by the one ordered before it: it is only in the anchors.
+            let hidden = st.anchors.recs.get(&(s, ObjKind::Merge, key)).and_then(|r| r.hidden.clone());
+            let Some(area) = hidden.and_then(|h| serde_json::from_value::<RangeRef>(h).ok()) else { return false };
+            area
+        };
+        st.anchors.recs.remove(&(s, ObjKind::Merge, key));
+        if let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == s) {
+            settle_kind(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), si, ObjKind::Merge);
         }
-        st.deads.remove(&(s, ObjKind::Merge, key));
-        refinish_merges(self, &mut st.keys, &mut st.lids, &mut st.deads, s);
         let same = st.confirmed.wb.sheets.iter().any(|x| x.sync_id == s && x.merges.contains(&area));
         if !same {
             st.notices.push(MERGE_DROPPED.into());
@@ -1377,23 +1432,44 @@ impl DocState {
             }
             let none = std::collections::HashSet::new();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.cdeads), &mut gate, false);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.canchors), &mut gate, false);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
-            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_deads(&st.cdeads);
-            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.deads), &mut gate, true) {
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
+            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true) {
                 changed = true;
             }
             for op in &got.confirmed {
                 if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = op
                     && mine.contains(&(*s, *key))
                     && !st.ckeys.get(&(*s, ObjKind::Merge)).is_some_and(|k| k.contains(key))
-                    && !st.cdeads.contains_key(&(*s, ObjKind::Merge, *key))
+                    && !st.canchors.recs.contains_key(&(*s, ObjKind::Merge, *key))
                     && self.merge_lost(&mut st, *s, *key)
+                {
+                    changed = true;
+                }
+            }
+            // The local id lists are the confirmed ones with my unconfirmed line edits put on them
+            // (nothing else): the order of the dead lines is then the same on every client, and
+            // the objects stand where the ids put them.
+            let replayed = replay_lids(&st.clids, &st.client.pending());
+            if !lids_same(&replayed, &st.lids) {
+                st.lids = replayed;
+                if settle_all(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors)) {
+                    changed = true;
+                    if !st.client.has_pending() {
+                        RESOLVED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            } else {
+                st.lids = replayed;
+                // The confirmed model lists its objects in the order the server ordered them.
+                if got.confirmed.iter().any(|o| matches!(o, Op::Lines { .. }) || matches!(o, Op::Obj { kind, .. } if sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind)))
+                    && settle_all(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors))
                 {
                     changed = true;
                 }
@@ -1423,59 +1499,14 @@ impl DocState {
             }
         }
         if result.is_ok() && !st.client.has_pending() && !incoming.is_empty() {
-            // Nothing pending: the id lists are the confirmed ones. Only the order of the dead
-            // lines can differ (the alive lines are what the positions rest on), and it is
-            // metadata no one sees: counted apart from the heals.
+            // Nothing pending: the lists of the lines that are gone stay as the confirmed ones are
+            // (a sheet that is gone has none).
             let keys: Vec<_> = st.lids.keys().chain(st.clids.keys()).copied().collect();
             let live = |wb: &Workbook, id: SheetId| id != FALLBACK && wb.sheets.iter().any(|x| x.sync_id == id);
             for k in keys {
                 if !live(&self.wb, k.0) || !live(&st.confirmed.wb, k.0) {
                     st.lids.remove(&k);
                     st.clids.remove(&k);
-                    continue;
-                }
-                let (mine, theirs) = (st.lids.get(&k).map(LineIds::alive_runs), st.clids.get(&k).map(LineIds::alive_runs));
-                let initial = LineIds::new(sync_ids::initial_id(k.0, k.1, 0)).alive_runs();
-                if mine.unwrap_or_else(|| initial.clone()) != theirs.unwrap_or(initial) {
-                    LIVE_ALIGN_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            if st.lids != st.clids {
-                st.id_aligned += 1;
-                ALIGNS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                st.lids = st.clids.clone();
-                // The ranges that rest on lost ends are worked out again from the lists as they
-                // are now (the dead lines' order can differ from the one they were worked out with).
-                let mut kinds: Vec<(SheetId, ObjKind)> = Vec::new();
-                for rk in st.deads.keys() {
-                    if !kinds.contains(&(rk.0, rk.1)) {
-                        kinds.push((rk.0, rk.1));
-                    }
-                }
-                for (sid, kind) in kinds {
-                    let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == sid) else { continue };
-                    let items = kind.items(&self.wb.sheets[si]);
-                    let ks = sync_obj::keys_for(&mut st.keys, sid, kind, items.len()).clone();
-                    if ks.len() != items.len() {
-                        continue;
-                    }
-                    let cur: Vec<(u64, Json)> = ks.into_iter().zip(items.clone()).collect();
-                    let done = if sync_dead::is_float_kind(kind) {
-                        sync_dead::Lines { deads: &mut st.deads }.finish_floats(sid, kind, cur, &mut st.lids, &self.wb.sheets[si])
-                    } else if sync_dead::is_range_kind(kind) {
-                        sync_dead::Lines { deads: &mut st.deads }.finish(sid, kind, cur, &mut st.lids)
-                    } else {
-                        continue;
-                    };
-                    let now: Vec<Json> = done.iter().map(|x| x.1.clone()).collect();
-                    if now != items {
-                        RESOLVED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
-                            kind.set_items(sh, now);
-                        }
-                        st.keys.insert((sid, kind), done.into_iter().map(|(k, _)| k).collect());
-                        changed = true;
-                    }
                 }
             }
             // Nothing of mine is on its way: the workbook is what the server has. Edits that were

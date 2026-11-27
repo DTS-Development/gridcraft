@@ -115,6 +115,12 @@ impl LineIds {
         Some(if r.alive { (before + off, true) } else { (before, false) })
     }
 
+    /// The place of `id` among all the lines, dead ones counted.
+    pub fn full_pos(&self, id: u64) -> Option<u32> {
+        let (at, off) = self.spot_of(id)?;
+        Some(self.runs[..at].iter().map(|r| r.len).sum::<u32>() + off)
+    }
+
     /// Splits the run at `spot` so that the offset starts a run; returns the index of that run.
     fn cut(&mut self, (i, off): Spot) -> usize {
         if off == 0 {

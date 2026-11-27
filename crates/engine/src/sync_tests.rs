@@ -257,7 +257,6 @@ fn assert_converged(room: &mut Room, seed: u64) {
     }
     let first = normalized(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
     let mut ref_ids = None;
-    assert_eq!(crate::sync::LIVE_ALIGN_FAULTS.load(std::sync::atomic::Ordering::Relaxed), 0, "seed {seed}: alignment met different alive lines");
     assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "seed {seed}: line ids and positions disagreed");
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
@@ -664,9 +663,8 @@ fn random_structural_edits_converge() {
         assert_converged(&mut room, seed);
         if std::env::var_os("SYNC_STATS").is_some() && seed + 1 == seeds {
             eprintln!(
-                "STATS heals {} aligned {} object-order aligned {} resolved-again {}",
+                "STATS heals {} object-order-only {} resolved-again {}",
                 crate::sync::HEALS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
-                crate::sync::ALIGNS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
                 crate::sync::ORDER_ALIGNS.load(std::sync::atomic::Ordering::Relaxed),
                 crate::sync::RESOLVED_AGAIN.load(std::sync::atomic::Ordering::Relaxed)
             );
@@ -687,7 +685,11 @@ fn big_sheet_timing() {
     s.new_workbook();
     let values: Vec<serde_json::Value> = (0..rows).map(|r| json!([r, format!("=A{}*2", r + 1), format!("=SUM(A{}:B{})", r.max(1), r + 1)])).collect();
     s.execute("range.setValues", json!({"range": "A1", "values": values})).expect("fill");
-    let wb = (*s.doc().expect("doc").wb).clone();
+    let mut wb = (*s.doc().expect("doc").wb).clone();
+    // 1000 objects whose ranges the insert has to move.
+    if let Some(sh) = wb.sheet_mut(0) {
+        sh.merges = (0..1000u32).map(|i| gridcraft_core::RangeRef::new(CellRef::new(200 + 2 * i, 0), CellRef::new(200 + 2 * i, 1))).collect();
+    }
     let mut room = Room { server: Server::default(), clients: Vec::new() };
     for k in 0..2 {
         let mut s = Session::new();
@@ -704,16 +706,19 @@ fn big_sheet_timing() {
     let t = std::time::Instant::now();
     room.deliver(1, usize::MAX);
     let remote = t.elapsed();
-    eprintln!("100k rows: local insert {local:?}, remote insert {remote:?}");
+    #[allow(clippy::disallowed_methods)]
+    let t = std::time::Instant::now();
+    room.flush(1);
+    room.deliver(0, usize::MAX);
+    let confirm = t.elapsed();
+    eprintln!("100k rows, 1000 merges: local insert {local:?}, remote insert {remote:?}, confirm round {confirm:?}");
 }
 
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
 /// columns) leaves the objects the same everywhere without the resync having to change anything.
 /// One client makes two line edits in a row, the other one: every combination (rows only).
-/// Fails by design for now (284 cases): without line ids a range cannot know that an insert fell
-/// inside it when its start line was deleted by the other side (see sim-impl-grid.md).
+/// A chart's series formulas are not on line ids yet (the next stage), so a heal of those is let go.
 #[test]
-#[ignore]
 fn every_two_line_edits_against_one_converge_with_the_objects() {
     let edit = |ins: bool, a: u32, n: u32| -> (&'static str, serde_json::Value) {
         let cmd = if ins { "home.insertRows" } else { "home.deleteRows" };
@@ -743,7 +748,7 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
                     room.flush(first);
                     room.flush(1 - first);
                     room.settle();
-                    let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).collect();
+                    let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).filter(|h| !h.contains("Chart")).collect();
                     let same = normalized(&room.clients[0].doc().sync_confirmed().expect("c"))
                         == normalized(&room.clients[1].doc().sync_confirmed().expect("c"))
                         && normalized(&room.clients[0].doc().wb) == normalized(&room.clients[1].doc().wb);

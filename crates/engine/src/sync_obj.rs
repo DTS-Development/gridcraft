@@ -377,16 +377,16 @@ pub struct Gate<'a> {
     /// The confirmed model's keys (after the same entry), for [`GateMode::Local`].
     pub confirmed: Option<&'a Keys>,
     /// The confirmed model's hidden objects, for the same.
-    pub confirmed_deads: Option<&'a crate::sync_dead::Deads>,
+    pub confirmed_anchors: Option<&'a crate::sync_anchor::Anchors>,
 }
 
 impl<'a> Gate<'a> {
-    pub fn with_deads(mut self, d: &'a crate::sync_dead::Deads) -> Self {
-        self.confirmed_deads = Some(d);
+    pub fn with_anchors(mut self, d: &'a crate::sync_anchor::Anchors) -> Self {
+        self.confirmed_anchors = Some(d);
         self
     }
     pub fn new(mode: GateMode, own: &'a std::collections::HashSet<u64>, confirmed: Option<&'a Keys>) -> Self {
-        Gate { mode, own, confirmed, confirmed_deads: None }
+        Gate { mode, own, confirmed, confirmed_anchors: None }
     }
 }
 
@@ -407,7 +407,7 @@ pub fn merge_gate(wb: &mut Workbook, keys: &mut Keys, s: SheetId, key: u64, gate
     let lost = match gate.mode {
         GateMode::Local => {
             !gate.confirmed.and_then(|c| c.get(&(s, ObjKind::Merge))).is_some_and(|c| c.contains(&key))
-                && !gate.confirmed_deads.is_some_and(|c| c.contains_key(&(s, ObjKind::Merge, key)))
+                && !gate.confirmed_anchors.is_some_and(|c| c.recs.contains_key(&(s, ObjKind::Merge, key)))
         }
         _ => (0..merges.len()).any(|i| i != p && !later.contains(&ks[i]) && merges[i].intersects(&area)),
     };

@@ -11,7 +11,7 @@ use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
 use crate::sync::{LineRef, Op, SheetId, WireFormula, host_name};
-use crate::sync_dead;
+use crate::sync_anchor;
 use crate::sync_obj::{self, ObjEdit};
 
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
@@ -41,7 +41,7 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                     vec![]
                 } else {
                     {
-                        let ends = if keep.iter().any(|p| sync_dead::is_range_field(p)) { ends.clone() } else { Vec::new() };
+                        let ends = if keep.iter().any(|p| sync_anchor::is_range_field(p)) { ends.clone() } else { Vec::new() };
                         vec![Op::Obj { s: *s, kind: *kind, key: *key, edit: ObjEdit::Put { item: item.clone(), props: Some(keep), ends } }]
                     }
                 };
@@ -113,8 +113,8 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
     // goes: the object may only be hidden (its ends are ids), and the change must reach it.
     if let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props: Some(p), ends } } = x
         && ends.is_empty()
-        && sync_dead::is_range_kind(*kind)
-        && !p.iter().any(|f| sync_dead::is_range_field(f))
+        && sync_anchor::is_range_kind(*kind)
+        && !p.iter().any(|f| sync_anchor::is_range_field(f))
     {
         let mut item = item.clone();
         let axis = if rows { Axis::Rows } else { Axis::Cols };
