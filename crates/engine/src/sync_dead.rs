@@ -262,7 +262,9 @@ impl Lines<'_> {
                     for p in parts.iter_mut() {
                         died |= step_part(p, op);
                     }
-                    if died {
+                    // A floating object over a delete that holds lines is worked out from the ids as
+                    // well (the plain move would count the held lines).
+                    if died || (is_float_kind(kind) && !op.insert && !op.holes.is_empty()) {
                         self.deads.insert(rk, Rec { parts, hidden: None, float });
                         tracked = true;
                     } else if !op.insert && !op.holes.is_empty() && !is_float_kind(kind) {
