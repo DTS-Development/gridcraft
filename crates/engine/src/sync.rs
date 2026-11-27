@@ -265,6 +265,10 @@ thread_local! {
     pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Totals for the tests to report: resync heals and id list alignments.
+pub(crate) static HEALS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ALIGNS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Times the alive lines differed when the id lists were aligned (must stay 0).
 pub(crate) static LIVE_ALIGN_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -843,6 +847,11 @@ fn apply_to_doc(
 
 // ------------------------------------------------------------------ the document side
 
+fn note_heal(list: &mut Vec<String>, why: impl Into<String>) {
+    HEALS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    list.push(why.into());
+}
+
 impl DocState {
     /// Starts simultaneous editing: gives the sheets their room ids (one per sheet, in order) and
     /// makes the current workbook the confirmed state as of `rev`. `last_seq` is the last batch
@@ -1095,6 +1104,7 @@ impl DocState {
             }
             if st.lids != st.clids {
                 st.id_aligned += 1;
+                ALIGNS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 st.lids = st.clids.clone();
             }
             // Nothing of mine is on its way: the workbook is what the server has. Edits that were
@@ -1103,7 +1113,7 @@ impl DocState {
             let ops = diff(&self.wb, &st.confirmed.wb);
             if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, &std::collections::HashSet::new(), true) {
                 changed = true;
-                st.healed.push(format!("ops {ops:?}"));
+                note_heal(&mut st.healed, format!("ops {ops:?}"));
             }
             // The objects too: each list is the server's.
             for csh in st.confirmed.wb.sheets.iter() {
@@ -1154,13 +1164,16 @@ impl DocState {
                                     _ => String::new(),
                                 })
                                 .collect();
-                            st.healed.push(format!(
-                                "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
-                                csh.sync_id,
-                                self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
-                                st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
-                                why.join(" | ")
-                            ));
+                            note_heal(
+                                &mut st.healed,
+                                format!(
+                                    "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
+                                    csh.sync_id,
+                                    self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                    st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                    why.join(" | ")
+                                ),
+                            );
                         }
                         if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
                             kind.copy(sh, csh);
@@ -1176,7 +1189,7 @@ impl DocState {
                 self.calc.recalc_all(Arc::make_mut(&mut self.wb));
                 let after: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
                 if before != after {
-                    st.healed.push("values".into());
+                    note_heal(&mut st.healed, "values");
                 }
                 changed = true;
             }

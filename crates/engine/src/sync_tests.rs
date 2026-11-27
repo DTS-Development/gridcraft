@@ -581,6 +581,13 @@ fn random_structural_edits_converge() {
             }
         }
         assert_converged(&mut room, seed);
+        if std::env::var_os("SYNC_STATS").is_some() && seed + 1 == seeds {
+            eprintln!(
+                "STATS heals {} aligned {}",
+                crate::sync::HEALS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+                crate::sync::ALIGNS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
     }
 }
 
