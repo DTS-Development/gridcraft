@@ -529,7 +529,7 @@ fn editable_combos_filter_by_typing_and_move_by_arrows() {
     h.run_steps(3);
     sequence(&mut h, &[Key::H, Key::F, Key::F], false);
     h.run_steps(3);
-    events(&mut h, [Event::Text(other.to_lowercase().into())]);
+    events(&mut h, [Event::Text(other.to_lowercase())]);
     h.run_steps(3);
     key(&mut h, Key::Enter);
     h.run_steps(3);
