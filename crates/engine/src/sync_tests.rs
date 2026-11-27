@@ -587,6 +587,9 @@ fn random_structural_edits_converge() {
                 crate::sync::HEALS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
                 crate::sync::ALIGNS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
             );
+            for (k, n) in crate::sync::HEAL_KINDS.lock().expect("kinds").iter() {
+                eprintln!("HEALKIND {n:4} {k}");
+            }
         }
     }
 }

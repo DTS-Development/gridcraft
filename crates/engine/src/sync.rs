@@ -847,6 +847,51 @@ fn apply_to_doc(
 
 // ------------------------------------------------------------------ the document side
 
+/// What the resyncs found different, by kind (for the tests to report).
+pub(crate) static HEAL_KINDS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn count_heal_kind(key: String) {
+    if let Ok(mut m) = HEAL_KINDS.lock() {
+        *m.entry(key).or_insert(0) += 1;
+    }
+}
+
+/// The differing fields of an object heal text, as `Kind.field` keys (indices dropped).
+fn heal_object_keys(kind: ObjKind, why: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in why {
+        let item = item.trim_start_matches('#');
+        let item = item.split_once(' ').map_or(item, |x| x.1);
+        if item.starts_with("only ") {
+            out.push(format!("obj {kind:?} only-one-side"));
+            continue;
+        }
+        for seg in item.split("; ") {
+            let path = seg.split_once(": ").map_or(seg, |x| x.0);
+            let clean: String = {
+                let mut d = 0;
+                path.chars()
+                    .filter(|c| match c {
+                        '[' => {
+                            d += 1;
+                            false
+                        }
+                        ']' => {
+                            d -= 1;
+                            false
+                        }
+                        _ => d == 0,
+                    })
+                    .collect()
+            };
+            out.push(format!("obj {kind:?}{clean}"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn note_heal(list: &mut Vec<String>, why: impl Into<String>) {
     HEALS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     list.push(why.into());
@@ -1113,6 +1158,16 @@ impl DocState {
             let ops = diff(&self.wb, &st.confirmed.wb);
             if !ops.is_empty() && apply_to_doc(self, &ops, &mut st.keys, None, &std::collections::HashSet::new(), true) {
                 changed = true;
+                for op in &ops {
+                    count_heal_kind(match op {
+                        Op::Cells { items, .. } if items.iter().any(|i| i.2.as_ref().is_some_and(|c| c.formula.is_some())) => {
+                            "ops Cells(formula)".into()
+                        }
+                        Op::Cells { .. } => "ops Cells(other)".into(),
+                        Op::Obj { kind, .. } => format!("ops Obj {kind:?}"),
+                        other => format!("ops {}", format!("{other:?}").split(' ').next().unwrap_or("?")),
+                    });
+                }
                 note_heal(&mut st.healed, format!("ops {ops:?}"));
             }
             // The objects too: each list is the server's.
@@ -1164,6 +1219,9 @@ impl DocState {
                                     _ => String::new(),
                                 })
                                 .collect();
+                            for k in heal_object_keys(kind, &why) {
+                                count_heal_kind(k);
+                            }
                             note_heal(
                                 &mut st.healed,
                                 format!(
@@ -1189,6 +1247,7 @@ impl DocState {
                 self.calc.recalc_all(Arc::make_mut(&mut self.wb));
                 let after: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
                 if before != after {
+                    count_heal_kind("values".into());
                     note_heal(&mut st.healed, "values");
                 }
                 changed = true;
