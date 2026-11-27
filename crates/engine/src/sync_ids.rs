@@ -162,13 +162,27 @@ impl LineIds {
         if count == 0 {
             return;
         }
-        let at = if let Some(spot) = before.and_then(|id| self.spot_of(id)) {
-            self.cut(spot)
-        } else if let Some((k, o)) = after.and_then(|id| self.spot_of(id)) {
-            self.cut((k, o + 1))
+        let (i, off) = self.spot_of_alive(pos).unwrap_or((self.runs.len(), 0));
+        let at = if off > 0 {
+            self.cut((i, off))
         } else {
-            let spot = self.spot_of_alive(pos).unwrap_or((self.runs.len(), 0));
-            self.cut(spot)
+            // The gap: the dead runs between the alive line before `pos` and the one at it.
+            let mut first = i;
+            while first > 0 && !self.runs[first - 1].alive {
+                first -= 1;
+            }
+            let after_spot = after.and_then(|id| self.spot_of(id)).filter(|&(k, o)| {
+                // In the gap, or the alive line just before it (which stays behind either way).
+                (first..i).contains(&k) || (first > 0 && k == first - 1 && o + 1 == self.runs[k].len)
+            });
+            let before_spot = before.and_then(|id| self.spot_of(id)).filter(|&(k, o)| (first..i).contains(&k) || (k == i && o == 0));
+            if let Some((k, o)) = after_spot {
+                self.cut((k, o + 1))
+            } else if let Some(spot) = before_spot {
+                self.cut(spot)
+            } else {
+                first
+            }
         };
         self.runs.insert(at, Run { id: base, len: count, alive: true });
         self.compact();

@@ -257,7 +257,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
     }
     let first = normalized(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
     let mut ref_ids = None;
-    assert_eq!(crate::sync::ID_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed), 0, "seed {seed}: line ids and positions disagreed");
+    assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "seed {seed}: line ids and positions disagreed");
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
         assert_eq!(d.sync_pending(), 0, "seed {seed}: client {i} still has unconfirmed batches");
@@ -672,7 +672,7 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
         }
     }
     assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
-    assert_eq!(crate::sync::ID_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed), 0, "line ids and positions disagreed");
+    assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "line ids and positions disagreed");
 }
 
 #[test]

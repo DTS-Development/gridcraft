@@ -258,6 +258,10 @@ pub struct SyncState {
 
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
 pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The line ids of each sheet's rows (`true`) and columns.
 pub(crate) type Lids = HashMap<(SheetId, bool), LineIds>;
@@ -736,6 +740,8 @@ fn apply_to_doc(
                                     l.debug_runs()
                                 );
                                 ID_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                #[cfg(test)]
+                                ID_MISMATCH_HERE.with(|c| c.set(c.get() + 1));
                             }
                         }
                     } else {
@@ -880,7 +886,10 @@ impl DocState {
     pub(crate) fn sync_line_ids(&self) -> Option<(Lids, Lids)> {
         let st = self.sync.as_ref()?;
         let trim = |l: &Lids| -> Lids {
-            l.iter().filter(|((s, r), v)| **v != LineIds::new(sync_ids::initial_id(*s, *r, 0))).map(|(k, v)| (*k, v.clone())).collect()
+            l.iter()
+                .filter(|((s, r), v)| *s != FALLBACK && **v != LineIds::new(sync_ids::initial_id(*s, *r, 0)))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect()
         };
         Some((trim(&st.lids), trim(&st.clids)))
     }
