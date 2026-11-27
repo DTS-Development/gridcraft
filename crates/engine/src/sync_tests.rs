@@ -586,10 +586,11 @@ fn random_structural_edits_converge() {
         assert_converged(&mut room, seed);
         if std::env::var_os("SYNC_STATS").is_some() && seed + 1 == seeds {
             eprintln!(
-                "STATS heals {} aligned {} object-order aligned {}",
+                "STATS heals {} aligned {} object-order aligned {} resolved-again {}",
                 crate::sync::HEALS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
                 crate::sync::ALIGNS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
-                crate::sync::ORDER_ALIGNS.load(std::sync::atomic::Ordering::Relaxed)
+                crate::sync::ORDER_ALIGNS.load(std::sync::atomic::Ordering::Relaxed),
+                crate::sync::RESOLVED_AGAIN.load(std::sync::atomic::Ordering::Relaxed)
             );
             for (k, n) in crate::sync::HEAL_KINDS.lock().expect("kinds").iter() {
                 eprintln!("HEALKIND {n:4} {k}");

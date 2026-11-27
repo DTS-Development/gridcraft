@@ -272,6 +272,8 @@ thread_local! {
 /// Totals for the tests to report: resync heals and id list alignments.
 pub(crate) static HEALS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How many times a list of objects was put in the confirmed order (nothing else differed).
+/// How many times a list of objects came out different when worked out again on the aligned id lists.
+pub(crate) static RESOLVED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static ORDER_ALIGNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static ALIGNS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1328,6 +1330,39 @@ impl DocState {
                 st.id_aligned += 1;
                 ALIGNS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 st.lids = st.clids.clone();
+                // The ranges that rest on lost ends are worked out again from the lists as they
+                // are now (the dead lines' order can differ from the one they were worked out with).
+                let mut kinds: Vec<(SheetId, ObjKind)> = Vec::new();
+                for rk in st.deads.keys() {
+                    if !kinds.contains(&(rk.0, rk.1)) {
+                        kinds.push((rk.0, rk.1));
+                    }
+                }
+                for (sid, kind) in kinds {
+                    let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == sid) else { continue };
+                    let items = kind.items(&self.wb.sheets[si]);
+                    let ks = sync_obj::keys_for(&mut st.keys, sid, kind, items.len()).clone();
+                    if ks.len() != items.len() {
+                        continue;
+                    }
+                    let cur: Vec<(u64, Json)> = ks.into_iter().zip(items.clone()).collect();
+                    let done = if sync_dead::is_float_kind(kind) {
+                        sync_dead::Lines { deads: &mut st.deads }.finish_floats(sid, kind, cur, &mut st.lids, &self.wb.sheets[si])
+                    } else if sync_dead::is_range_kind(kind) {
+                        sync_dead::Lines { deads: &mut st.deads }.finish(sid, kind, cur, &mut st.lids)
+                    } else {
+                        continue;
+                    };
+                    let now: Vec<Json> = done.iter().map(|x| x.1.clone()).collect();
+                    if now != items {
+                        RESOLVED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                            kind.set_items(sh, now);
+                        }
+                        st.keys.insert((sid, kind), done.into_iter().map(|(k, _)| k).collect());
+                        changed = true;
+                    }
+                }
             }
             // Nothing of mine is on its way: the workbook is what the server has. Edits that were
             // transformed over each other in a different order (the ranges of a formula after a
