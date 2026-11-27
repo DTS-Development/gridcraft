@@ -1448,12 +1448,21 @@ impl DocState {
             for si in 0..self.wb.sheets.len() {
                 let s = self.wb.sheets[si].sync_id;
                 for kind in sync_obj::ALL.into_iter().filter(|k| k.at_keyed()) {
-                    let Some(ck) = st.ckeys.get(&(s, kind)) else { continue };
-                    let items = kind.items(&self.wb.sheets[si]);
-                    let ks = sync_obj::keys_for(&mut st.keys, s, kind, items.len()).clone();
-                    if !ks.iter().any(|k| !ck.contains(k) && !own.contains(k)) {
+                    // Only a sheet whose local keys were ever edited can hold such an object.
+                    let Some(lk) = st.keys.get(&(s, kind)) else { continue };
+                    // The confirmed keys (none listed: the initial ones of the confirmed list).
+                    let ck: Vec<u64> = match st.ckeys.get(&(s, kind)) {
+                        Some(k) => k.clone(),
+                        None => {
+                            let n = st.confirmed.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |c| kind.items(c).len());
+                            sync_obj::keys_for(&mut st.ckeys, s, kind, n).clone()
+                        }
+                    };
+                    if !lk.iter().any(|k| !ck.contains(k) && !own.contains(k)) {
                         continue;
                     }
+                    let items = kind.items(&self.wb.sheets[si]);
+                    let ks = sync_obj::keys_for(&mut st.keys, s, kind, items.len()).clone();
                     let (kk, ii): (Vec<u64>, Vec<Json>) = ks.into_iter().zip(items).filter(|(k, _)| ck.contains(k) || own.contains(k)).unzip();
                     if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
                         kind.set_items(sh, ii);
