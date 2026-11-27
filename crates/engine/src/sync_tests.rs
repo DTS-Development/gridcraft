@@ -257,6 +257,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
     }
     let first = normalized(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
     let mut ref_ids = None;
+    assert_eq!(crate::sync::LIVE_ALIGN_FAULTS.load(std::sync::atomic::Ordering::Relaxed), 0, "seed {seed}: alignment met different alive lines");
     assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "seed {seed}: line ids and positions disagreed");
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();

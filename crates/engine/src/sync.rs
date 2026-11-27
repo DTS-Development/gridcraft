@@ -252,6 +252,8 @@ pub struct SyncState {
     /// The line ids of the local workbook and of the confirmed one.
     lids: Lids,
     clids: Lids,
+    /// How often the dead lines' order was aligned to the confirmed one ("metadata alignment").
+    id_aligned: u64,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
 }
@@ -262,6 +264,9 @@ pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomi
 thread_local! {
     pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// Times the alive lines differed when the id lists were aligned (must stay 0).
+pub(crate) static LIVE_ALIGN_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The line ids of each sheet's rows (`true`) and columns.
 pub(crate) type Lids = HashMap<(SheetId, bool), LineIds>;
@@ -876,6 +881,7 @@ impl DocState {
             clids: Lids::new(),
             keys,
             healed: Vec::new(),
+            id_aligned: 0,
         }));
         Ok(())
     }
@@ -1070,6 +1076,27 @@ impl DocState {
             }
         }
         if result.is_ok() && !st.client.has_pending() && !incoming.is_empty() {
+            // Nothing pending: the id lists are the confirmed ones. Only the order of the dead
+            // lines can differ (the alive lines are what the positions rest on), and it is
+            // metadata no one sees: counted apart from the heals.
+            let keys: Vec<_> = st.lids.keys().chain(st.clids.keys()).copied().collect();
+            let live = |wb: &Workbook, id: SheetId| id != FALLBACK && wb.sheets.iter().any(|x| x.sync_id == id);
+            for k in keys {
+                if !live(&self.wb, k.0) || !live(&st.confirmed.wb, k.0) {
+                    st.lids.remove(&k);
+                    st.clids.remove(&k);
+                    continue;
+                }
+                let (mine, theirs) = (st.lids.get(&k).map(LineIds::alive_runs), st.clids.get(&k).map(LineIds::alive_runs));
+                let initial = LineIds::new(sync_ids::initial_id(k.0, k.1, 0)).alive_runs();
+                if mine.unwrap_or_else(|| initial.clone()) != theirs.unwrap_or(initial) {
+                    LIVE_ALIGN_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if st.lids != st.clids {
+                st.id_aligned += 1;
+                st.lids = st.clids.clone();
+            }
             // Nothing of mine is on its way: the workbook is what the server has. Edits that were
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
