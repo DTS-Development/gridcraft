@@ -729,7 +729,7 @@ fn apply_to_doc(
                     let l = lids_for(lids, *s, *rows);
                     if *insert {
                         if lref.base != 0 {
-                            l.insert((lref.after != 0).then_some(lref.after), Some(lref.before), *at, lref.base, *count);
+                            l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count);
                             if l.rank(lref.base) != Some((*at, true)) {
                                 log::warn!("sync: line ids and positions disagree after an insert at {at}");
                                 #[cfg(test)]
@@ -910,7 +910,7 @@ impl DocState {
             let ids = if insert {
                 let (base, before) = (new_line_base(&mut st.next_id), l.id_at(at).unwrap_or(0));
                 let after = if at > 0 { l.id_at(at - 1).unwrap_or(0) } else { 0 };
-                l.insert((after != 0).then_some(after), Some(before), at, base, count);
+                l.insert((after != 0).then_some(after), at, base, count);
                 LineRef { base, before, after, del: Vec::new() }
             } else {
                 let del = l.ids_at(at, count);

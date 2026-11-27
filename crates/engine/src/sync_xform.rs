@@ -202,17 +202,36 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             map_line(*i, at, count, insert).map(|i| Op::Col { s: *xs, i, line: line.clone() }).into_iter().collect()
         }
         Op::Lines { s: xs, rows: xrows, at: xa, count: xn, insert: xi, holes: xh, ids: xids } if *xs == s && *xrows == rows => {
-            lines_over_lines((*xa, *xn, *xi, xh.clone()), (at, count, insert, holes.to_vec()), x_later)
+            // Two inserts at one index: when the ids say that one stands past a line the other
+            // is in front of, that is the order (positions alone cannot see a dead line between).
+            let both = *xi && insert && *xa == at && xids.base != 0 && by_ids.base != 0;
+            let by_ids_side = if !both {
+                None
+            } else if let Some(o) = cmp_after(xids.after, by_ids.after) {
+                // New lines go right behind the line they follow, so who follows the later
+                // line is behind the other.
+                match o {
+                    std::cmp::Ordering::Less => Some(true),
+                    std::cmp::Ordering::Greater => Some(false),
+                    std::cmp::Ordering::Equal => None,
+                }
+            } else if xids.before != 0 && le_ids(xids.before, by_ids.after) {
+                Some(true)
+            } else if xids.after != 0 && le_ids(by_ids.before, xids.after) {
+                Some(false)
+            } else {
+                None
+            };
+            lines_over_lines((*xa, *xn, *xi, xh.clone()), (at, count, insert, holes.to_vec()), by_ids_side.unwrap_or(x_later))
                 .into_iter()
                 .map(|(a, n, h)| {
                     let mut ids = xids.clone();
                     // Two inserts at one index: the new lines now stand next to the other's, and
                     // the ids remember on which side (the other may be deleted by the time they
                     // are put in the list).
-                    if *xi && insert && *xa == at && ids.base != 0 && by_ids.base != 0 {
-                        if a == *xa {
-                            ids.before = by_ids.base;
-                        } else if a == *xa + count {
+                    if both && by_ids_side.is_none() {
+                        // Only the neighbour the two share is replaced by the other's line.
+                        if a == *xa + count && ids.after == by_ids.after {
                             ids.after = by_ids.base + u64::from(count) - 1;
                         }
                     }
@@ -222,6 +241,31 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         }
         _ => vec![x.clone()],
     }
+}
+
+/// Whether line `a` is known to stand at or before line `b`: they are the same line, or both
+/// lines the sheet started with (their ids follow their order).
+fn le_ids(a: u64, b: u64) -> bool {
+    let first = |i: u64| i >> 62 == 1;
+    a == b || (a != 0 && b != 0 && first(a) && first(b) && a < b)
+}
+
+/// How the lines two inserts follow stand to each other, when it is known: 0 is the start, the
+/// lines the sheet started with are in the order of their ids, anything else only equals itself.
+fn cmp_after(a: u64, b: u64) -> Option<std::cmp::Ordering> {
+    let rank = |i: u64| {
+        if i == 0 {
+            Some(0)
+        } else if i >> 62 == 1 && i >> 63 == 0 {
+            Some(i)
+        } else {
+            None
+        }
+    };
+    if a == b {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    Some(rank(a)?.cmp(&rank(b)?))
 }
 
 /// A line edit: `(at, count, insert, holes)`.
