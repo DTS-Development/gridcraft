@@ -717,7 +717,16 @@ fn big_sheet_timing() {
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
 /// columns) leaves the objects the same everywhere without the resync having to change anything.
 /// One client makes two line edits in a row, the other one: every combination (rows only).
-/// A chart's series formulas are not on line ids yet (the next stage), so a heal of those is let go.
+/// A chart's series formulas are not on line ids yet (the next stage), so a heal of only those is let
+/// go, counted, and held to `CHART_SERIES_LET_GO_MAX`. Any other heal fails.
+/// TEMPORARY (stage 4: remove the filter and the constant).
+const CHART_SERIES_LET_GO_MAX: usize = 26;
+
+/// Whether a heal is about a chart's series alone (not a missing object, anchor or other field).
+fn is_chart_series_heal(h: &str) -> bool {
+    h.starts_with("Chart of sheet") && !h.contains("only ") && h.contains("series") && !h.contains("anchor")
+}
+
 #[test]
 fn every_two_line_edits_against_one_converge_with_the_objects() {
     let edit = |ins: bool, a: u32, n: u32| -> (&'static str, serde_json::Value) {
@@ -733,6 +742,7 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
         }
     }
     let mut failures = Vec::new();
+    let mut let_go = 0usize;
     for &o1 in &ops {
         for &o2 in &ops {
             for &b in &ops {
@@ -748,7 +758,9 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
                     room.flush(first);
                     room.flush(1 - first);
                     room.settle();
-                    let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).filter(|h| !h.contains("Chart")).collect();
+                    let healed: Vec<String> = (0..2).flat_map(|i| room.clients[i].doc().sync_healed()).collect();
+                    let (series, healed): (Vec<String>, Vec<String>) = healed.into_iter().partition(|h| is_chart_series_heal(h));
+                    let_go += series.len();
                     let same = normalized(&room.clients[0].doc().sync_confirmed().expect("c"))
                         == normalized(&room.clients[1].doc().sync_confirmed().expect("c"))
                         && normalized(&room.clients[0].doc().wb) == normalized(&room.clients[1].doc().wb);
@@ -770,6 +782,8 @@ fn every_two_line_edits_against_one_converge_with_the_objects() {
             }
         }
     }
+    eprintln!("chart series heals let go: {let_go} (at most {CHART_SERIES_LET_GO_MAX})");
+    assert!(let_go <= CHART_SERIES_LET_GO_MAX, "chart series heals grew: {let_go}");
     assert!(failures.is_empty(), "{} failures, first:\n{}", failures.len(), failures.iter().take(2000).cloned().collect::<Vec<_>>().join("\n"));
     assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "line ids and positions disagreed");
 }
