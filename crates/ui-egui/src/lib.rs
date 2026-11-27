@@ -1725,6 +1725,37 @@ pub fn cell(r: u32, c: u32) -> CellRef {
     CellRef::new(r, c)
 }
 
+/// Whether the ribbon control named `id` is washed out in a read-only document: anything that is not a
+/// command a read-only document runs, and the buttons that only open a menu or dialog to edit with
+/// (function libraries, names, sort, comments, charts...). The title bar's own controls stay.
+fn read_only_dims(id: &str) -> bool {
+    /// Title-bar controls that are not commands.
+    const KEEP: &[&str] = &["about", "agents", "commandSearch", "comments", "journal", "start", "statistics"];
+    /// Dialogs that only look or move: nothing in them edits the workbook.
+    const KEEP_DIALOGS: &[&str] = &["accessibility", "errorChecking", "evaluateFormula", "find", "goTo", "goToSpecial", "spelling", "zoom"];
+    /// Allowed commands whose ribbon button opens a menu that inserts.
+    const INSERTERS: &[&str] = &[
+        "formulas.dateTime",
+        "formulas.financial",
+        "formulas.logical",
+        "formulas.lookup",
+        "formulas.lookupReference",
+        "formulas.mathTrig",
+        "formulas.moreFunctions",
+        "formulas.recentlyUsed",
+        "formulas.text",
+        "insert.chartRecommendations",
+        "insert.recommendedCharts",
+    ];
+    if KEEP.contains(&id) {
+        return false;
+    }
+    if let Some(dialog) = id.strip_prefix("dialog:") {
+        return !KEEP_DIALOGS.contains(&dialog);
+    }
+    INSERTERS.contains(&id) || !gridcraft_engine::hostlock::read_only_permits(id)
+}
+
 #[cfg(test)]
 mod pending_edit_tests {
     use super::*;
@@ -1765,35 +1796,4 @@ mod pending_edit_tests {
         app.begin_edit(Some("6".into()), false);
         assert_eq!(cell_text(&app).as_deref(), Some("6"), "an allowed input counts");
     }
-}
-
-/// Whether the ribbon control named `id` is washed out in a read-only document: anything that is not a
-/// command a read-only document runs, and the buttons that only open a menu or dialog to edit with
-/// (function libraries, names, sort, comments, charts...). The title bar's own controls stay.
-fn read_only_dims(id: &str) -> bool {
-    /// Title-bar controls that are not commands.
-    const KEEP: &[&str] = &["about", "agents", "commandSearch", "comments", "journal", "start", "statistics"];
-    /// Dialogs that only look or move: nothing in them edits the workbook.
-    const KEEP_DIALOGS: &[&str] = &["accessibility", "errorChecking", "evaluateFormula", "find", "goTo", "goToSpecial", "spelling", "zoom"];
-    /// Allowed commands whose ribbon button opens a menu that inserts.
-    const INSERTERS: &[&str] = &[
-        "formulas.dateTime",
-        "formulas.financial",
-        "formulas.logical",
-        "formulas.lookup",
-        "formulas.lookupReference",
-        "formulas.mathTrig",
-        "formulas.moreFunctions",
-        "formulas.recentlyUsed",
-        "formulas.text",
-        "insert.chartRecommendations",
-        "insert.recommendedCharts",
-    ];
-    if KEEP.contains(&id) {
-        return false;
-    }
-    if let Some(dialog) = id.strip_prefix("dialog:") {
-        return !KEEP_DIALOGS.contains(&dialog);
-    }
-    INSERTERS.contains(&id) || !gridcraft_engine::hostlock::read_only_permits(id)
 }
