@@ -271,6 +271,8 @@ thread_local! {
 
 /// Totals for the tests to report: resync heals and id list alignments.
 pub(crate) static HEALS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many times a list of objects was put in the confirmed order (nothing else differed).
+pub(crate) static ORDER_ALIGNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static ALIGNS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Times the alive lines differed when the id lists were aligned (must stay 0).
@@ -1177,6 +1179,17 @@ impl DocState {
                             sync_dead::copy_ranges(kind, it, &now_items[n]);
                         }
                     }
+                    // An object that is back (its lines came back, the ids say so) is not in the
+                    // replay, which has no ids: it is not a new object.
+                    let mut pks = pks;
+                    for (n, k) in nks.iter().enumerate() {
+                        if !pks.contains(k) && st.deads.contains_key(&(s, kind, *k)) {
+                            let at = n.min(items.len());
+                            items.insert(at, now_items[n].clone());
+                            pks.insert(at, *k);
+                        }
+                    }
+                    pk.insert((s, kind), pks);
                     if let Some(sh) = Arc::make_mut(&mut probe.wb).sheet_mut(pi) {
                         kind.set_items(sh, items);
                     }
@@ -1404,19 +1417,26 @@ impl DocState {
                                     _ => String::new(),
                                 })
                                 .collect();
-                            for k in heal_object_keys(kind, &why) {
-                                count_heal_kind(k);
+                            if why.is_empty() {
+                                // The same objects under the same keys, only listed in another order
+                                // (one that came back goes last here, where the order of the others
+                                // put it elsewhere): metadata, counted apart from the heals.
+                                ORDER_ALIGNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                for k in heal_object_keys(kind, &why) {
+                                    count_heal_kind(k);
+                                }
+                                note_heal(
+                                    &mut st.healed,
+                                    format!(
+                                        "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
+                                        csh.sync_id,
+                                        self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                        st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
+                                        why.join(" | ")
+                                    ),
+                                );
                             }
-                            note_heal(
-                                &mut st.healed,
-                                format!(
-                                    "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
-                                    csh.sync_id,
-                                    self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
-                                    st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
-                                    why.join(" | ")
-                                ),
-                            );
                         }
                         if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
                             kind.copy(sh, csh);

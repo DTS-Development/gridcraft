@@ -285,13 +285,9 @@ impl Lines<'_> {
                 (false, None) => {}
             }
         }
-        // The hidden ones move too.
-        let hidden: Vec<(SheetId, ObjKind, u64)> = self
-            .deads
-            .iter()
-            .filter(|(rk, r)| rk.0 == op.s && rk.1 == kind && r.hidden.is_some() && !seen.contains(&rk.2))
-            .map(|(rk, _)| *rk)
-            .collect();
+        // The ones not in the list move too (hidden, or not shown for want of an item).
+        let hidden: Vec<(SheetId, ObjKind, u64)> =
+            self.deads.iter().filter(|(rk, _)| rk.0 == op.s && rk.1 == kind && !seen.contains(&rk.2)).map(|(rk, _)| *rk).collect();
         for rk in hidden {
             if let Some(rec) = self.deads.get_mut(&rk) {
                 rec.parts.iter_mut().for_each(|p| {
