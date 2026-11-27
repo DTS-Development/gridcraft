@@ -1133,7 +1133,10 @@ impl DocState {
                             let mut mine = kind.items(sh);
                             if mine.len() == v.len() {
                                 for (m, x) in mine.iter_mut().zip(&v) {
-                                    if let Some(a) = x.1.get("anchor") {
+                                    // Only the ones with a record: the others are as the command left them.
+                                    if st.deads.contains_key(&(s, kind, x.0))
+                                        && let Some(a) = x.1.get("anchor")
+                                    {
                                         m["anchor"] = a.clone();
                                     }
                                 }

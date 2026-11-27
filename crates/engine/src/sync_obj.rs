@@ -384,7 +384,6 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
                     ks[p] = key;
                 }
                 // A merged area that is there already is the same area.
-                None if kind == ObjKind::Merge && items.contains(&item) => return false,
                 None => {
                     // The filter is one per sheet.
                     if kind == ObjKind::Filter {
