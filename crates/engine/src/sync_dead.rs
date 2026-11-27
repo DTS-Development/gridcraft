@@ -169,6 +169,13 @@ fn resolve(e: End, is_end: bool, l: &LineIds) -> Option<i64> {
     }
 }
 
+fn plain(e: End) -> Option<i64> {
+    match e {
+        End::At(v) => Some(i64::from(v)),
+        End::Dead(_) => None,
+    }
+}
+
 /// Moves the alive ends of `part` for `op`; an end whose line `op` deletes becomes dead. Returns
 /// whether one did.
 fn step_part(part: &mut Part, op: &LineOp) -> bool {
@@ -258,6 +265,17 @@ impl Lines<'_> {
                     if died {
                         self.deads.insert(rk, Rec { parts, hidden: None, float });
                         tracked = true;
+                    } else if !op.insert && !op.holes.is_empty() && !is_float_kind(kind) {
+                        // Lines a delete leaves stand at its start: the ranges that have only those
+                        // (or none of the deleted ones) are worked out here, not by the plain move.
+                        let shown: Vec<[i64; 4]> =
+                            parts.iter().filter_map(|p| Some([plain(p[0][0])?, plain(p[0][1])?, plain(p[1][0])?, plain(p[1][1])?])).collect();
+                        if shown.len() == parts.len() {
+                            let mut item = moved.clone().unwrap_or_else(|| it.clone());
+                            write_parts(kind, &mut item, &shown);
+                            out.push((k, item));
+                            continue;
+                        }
                     }
                 }
             }
@@ -419,7 +437,21 @@ pub fn note_obj(deads: &mut Deads, s: SheetId, kind: ObjKind, key: u64, edit: &O
 
 /// The ids of the lines an object's range ends stand on, in the order of its ranges (row start,
 /// row end, column start, column end); empty when the object has no such ranges or a line has no id.
-pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids) -> Vec<u64> {
+pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids, sh: Option<&Sheet>) -> Vec<u64> {
+    if is_float_kind(kind) {
+        // The near cell and the far corner (row start, row end, column start, column end), and the
+        // far corner's offsets in its cell.
+        let (Some(sh), Some(a)) = (sh, anchor_of(item)) else { return Vec::new() };
+        let (tc, tr, tdx, tdy) = crate::cmd::sheet::anchor_corner(sh, &a);
+        let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+        let ids = [rl.id_at(a.cell.row), rl.id_at(tr), cl.id_at(a.cell.col), cl.id_at(tc)];
+        if ids.iter().any(Option::is_none) {
+            return Vec::new();
+        }
+        let mut out: Vec<u64> = ids.into_iter().flatten().collect();
+        out.extend([u64::from(tdx.to_bits()), u64::from(tdy.to_bits())]);
+        return out;
+    }
     let Some(parts) = read_parts(kind, item) else { return Vec::new() };
     let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
     let mut out = Vec::with_capacity(parts.len() * 4);
@@ -435,7 +467,38 @@ pub fn ends_of(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids) -> Vec<u64> 
 
 /// Works an object's ranges out from the ids its op carried: ends on alive lines are those
 /// lines' places, ends on dead lines are kept as such (the object is hidden when nothing is left).
-pub fn apply_ends(deads: &mut Deads, lids: &mut Lids, s: SheetId, kind: ObjKind, key: u64, ends: &[u64], cur: Vec<(u64, Json)>) -> Vec<(u64, Json)> {
+pub fn apply_ends(
+    deads: &mut Deads,
+    lids: &mut Lids,
+    s: SheetId,
+    kind: ObjKind,
+    key: u64,
+    ends: &[u64],
+    cur: Vec<(u64, Json)>,
+    sh: &Sheet,
+) -> Vec<(u64, Json)> {
+    if is_float_kind(kind) {
+        let Some(it) = cur.iter().find(|(k, _)| *k == key).map(|x| &x.1) else { return cur };
+        let (Some(a), true) = (anchor_of(it), ends.len() == 6) else {
+            deads.remove(&(s, kind, key));
+            return cur;
+        };
+        let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+        let end = |id: u64, l: &LineIds| match l.rank(id) {
+            Some((n, true)) => End::At(n),
+            _ => End::Dead(id),
+        };
+        let part = [[end(ends[0], &rl), end(ends[1], &rl)], [end(ends[2], &cl), end(ends[3], &cl)]];
+        let float = (f32::from_bits(ends[4] as u32), f32::from_bits(ends[5] as u32), a.mode == AnchorMode::MoveAndSize);
+        deads.insert((s, kind, key), Rec { parts: vec![part], hidden: None, float: Some(float) });
+        let done = Lines { deads }.finish_floats(s, kind, cur, lids, sh);
+        // Nothing of it is dead: the numbers are enough.
+        let dead = part.iter().flatten().any(|e| matches!(e, End::Dead(_)));
+        if !dead {
+            deads.remove(&(s, kind, key));
+        }
+        return done;
+    }
     let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
     let end = |id: u64, l: &LineIds| match l.rank(id) {
         Some((n, true)) => End::At(n),

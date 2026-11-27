@@ -817,7 +817,7 @@ fn apply_to_doc(
                 }
                 for (kind, kept) in left {
                     let have_recs = deads.as_deref().is_some_and(|dd| dd.keys().any(|rk| rk.0 == *s && rk.1 == kind));
-                    if have_recs && sync_dead::is_range_kind(kind) {
+                    if (have_recs || (!*insert && !holes.is_empty())) && sync_dead::is_range_kind(kind) {
                         // The ranges of these objects are the ones worked out from the ids.
                         if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
                             kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
@@ -862,14 +862,14 @@ fn apply_to_doc(
                     changed = true;
                 }
                 if !ends.is_empty()
-                    && sync_dead::is_range_kind(*kind)
+                    && (sync_dead::is_range_kind(*kind) || sync_dead::is_float_kind(*kind))
                     && let (Some(dd), Some(ll)) = (deads.as_deref_mut(), lids.as_deref_mut())
                     && let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s)
                 {
                     // The ranges of an object that came with ids are the ones the ids give here.
                     let items = kind.items(&d.wb.sheets[si]);
                     let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
-                    let done = sync_dead::apply_ends(dd, ll, *s, *kind, *key, ends, ks.into_iter().zip(items).collect());
+                    let done = sync_dead::apply_ends(dd, ll, *s, *kind, *key, ends, ks.into_iter().zip(items).collect(), &d.wb.sheets[si]);
                     if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
                         kind.set_items(sh, done.iter().map(|x| x.1.clone()).collect());
                     }
@@ -926,13 +926,13 @@ fn apply_to_doc(
 pub(crate) static HEAL_KINDS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Gives the object ops that set a range the ids of its ends (the author's lines).
-fn fill_ends(ops: &mut [Op], lids: &Lids) {
+fn fill_ends(ops: &mut [Op], lids: &Lids, wb: &Workbook) {
     for op in ops {
         if let Op::Obj { s, kind, edit: ObjEdit::Put { item, props, ends }, .. } = op
-            && sync_dead::is_range_kind(*kind)
+            && (sync_dead::is_range_kind(*kind) || sync_dead::is_float_kind(*kind))
             && props.as_ref().is_none_or(|p| p.iter().any(|f| sync_dead::is_range_field(f)))
         {
-            *ends = sync_dead::ends_of(*kind, item, *s, lids);
+            *ends = sync_dead::ends_of(*kind, item, *s, lids, wb.sheets.iter().find(|x| x.sync_id == *s).map(|x| &**x));
         }
     }
 }
@@ -1180,7 +1180,7 @@ impl DocState {
                 }
                 let mut renum = Vec::new();
                 let mut extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
-                fill_ends(&mut extra, &st.lids);
+                fill_ends(&mut extra, &st.lids, &self.wb);
                 if !extra.is_empty() && renum.is_empty() {
                     st.keys = pk;
                     ops.extend(extra);
@@ -1204,7 +1204,7 @@ impl DocState {
         if !Arc::ptr_eq(&st.last, &self.wb) {
             let mut renum = Vec::new();
             let mut ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
-            fill_ends(&mut ops, &st.lids);
+            fill_ends(&mut ops, &st.lids, &self.wb);
             for op in &ops {
                 if let Op::Obj { s, kind, key, edit } = op {
                     sync_dead::note_obj(&mut st.deads, *s, *kind, *key, edit);

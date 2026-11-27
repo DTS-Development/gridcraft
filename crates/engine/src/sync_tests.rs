@@ -265,7 +265,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
         // The resync at an idle moment is a safety net: the ops alone must have made them equal.
         if std::env::var_os("SYNC_HEAL_REPORT").is_some() {
             for h in d.sync_healed() {
-                eprintln!("HEAL seed {seed} client {i}: {}", h.chars().skip(1500).take(2500).collect::<String>());
+                eprintln!("HEAL seed {seed} client {i}: {}", h.split_once("]]: ").map_or(h.as_str(), |x| x.1).chars().take(400).collect::<String>());
             }
         } else if std::env::var_os("SYNC_STRICT").is_some() {
             assert!(d.sync_healed().is_empty(), "seed {seed}: client {i} was healed by the resync: {:?}", d.sync_healed());
@@ -535,6 +535,8 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             let (a, b) = (CellRef::parse(&cell(rng)).expect("ref"), CellRef::parse(&cell(rng)).expect("ref"));
             let tag = rng.below(100);
             let d = c.doc();
+            // The editor sees every change as it happens: a command before this edit is collected first.
+            d.sync_collect();
             if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
                 {
                     sh.edit_ranges.retain(|e| e.title != format!("e{}", tag % 3));
@@ -551,6 +553,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             let at = CellRef::parse(&cell(rng)).expect("ref");
             let tag = rng.below(4) as u8;
             let d = c.doc();
+            d.sync_collect();
             if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
                 sh.cell_pictures.insert(at, Arc::new(gridcraft_model::CellPicture { data: vec![tag, 1, 2], mime: "image/png".into(), alt: format!("p{tag}") }));
             }

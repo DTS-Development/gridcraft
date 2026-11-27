@@ -143,7 +143,11 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         && let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props, ends } } = x
     {
         if !ends.is_empty() {
-            return vec![x.clone()];
+            // Where it is stands on ids; the formulas in it still follow the edit.
+            let mut item = item.clone();
+            let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
+            sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
+            return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone() } }];
         }
         {
             // An object sees it as the replay does: the whole span goes, then the lines that
@@ -219,9 +223,11 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             if out.is_empty() { vec![] } else { vec![Op::Cells { s: *xs, items: out }] }
         }
         Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props, ends } } => {
-            // The ends of a range stand on line ids: no line edit moves them as numbers.
+            // The ends of a range stand on line ids: no line edit moves them as numbers (the formulas in it follow).
             if !ends.is_empty() {
-                return vec![x.clone()];
+                let mut item = item.clone();
+                sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
+                return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone() } }];
             }
             let mut item = item.clone();
             if *xs != s {
