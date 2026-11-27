@@ -546,6 +546,7 @@ pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn style_names_map_to_weight_and_slant() {
         assert_eq!(style_weight("Bold"), 700.0);
@@ -578,6 +579,7 @@ mod tests {
         assert!(!is_bound(&k));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn damaged_or_non_font_files_contribute_nothing() {
         assert!(file_faces(b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff").is_empty());

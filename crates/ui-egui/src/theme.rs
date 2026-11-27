@@ -628,7 +628,7 @@ pub(crate) fn embedded_hangul_families() -> &'static [String] {
     })
 }
 
-/// The Korean face a web build embeds (see `build.rs`); `None` without `CRAFT_FONTS_DIR`.
+// The Korean face a web build embeds (see `build.rs`); `None` without `CRAFT_FONTS_DIR`.
 #[cfg(target_arch = "wasm32")]
 include!(concat!(env!("OUT_DIR"), "/korean_font.rs"));
 
