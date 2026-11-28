@@ -33,6 +33,13 @@ pub fn start_language(host_build: bool, browser: Language, requested: Option<&st
     }
 }
 
+/// Whether the page leaves the About dialog out. Only the PPM build (`host_build`) listens, and only
+/// to `?about=off` (also `0`, `false`, `no`): the framing page shows the open-source notices itself
+/// and wants no version / contributors / community dialog on its screen. Anything else keeps it.
+pub fn about_hidden(host_build: bool, requested: Option<&str>) -> bool {
+    host_build && requested.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+}
+
 /// Is the parent on the page's own origin? `parent` is what the page could read of the parent's
 /// origin: `None` when the browser refused (a page from another origin).
 pub fn same_origin(parent: Option<&str>, own: &str) -> bool {
@@ -265,6 +272,17 @@ mod tests {
     fn the_ppm_build_starts_in_korean_whatever_the_browser_says() {
         for browser in Language::ALL {
             assert_eq!(start_language(true, browser, None), Language::Ko);
+        }
+    }
+
+    #[test]
+    fn only_the_ppm_build_leaves_about_out_and_only_when_asked() {
+        for off in ["off", "OFF", "0", "false", "no", " off "] {
+            assert!(about_hidden(true, Some(off)), "{off:?}");
+            assert!(!about_hidden(false, Some(off)), "the upstream build keeps About: {off:?}");
+        }
+        for keep in [None, Some(""), Some("on"), Some("1"), Some("true"), Some("yes"), Some("hide")] {
+            assert!(!about_hidden(true, keep), "{keep:?}");
         }
     }
 

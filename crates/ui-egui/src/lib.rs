@@ -63,6 +63,10 @@ pub struct UiState {
     pub system_theme: bool,
     pub ribbon_tab: String,
     pub ribbon_collapsed: bool,
+    /// The page that frames a host build asked for no About dialog (`?about=off`): its button is
+    /// not drawn and the dialog (version, contributors, models, community link) does not open.
+    /// The host shows the open-source notices on its own screen.
+    pub about_hidden: bool,
     pub formula_bar_expanded: bool,
     pub status_bar: bool,
     /// Motion in the UI: the selection outline glides to a new selection (View ▸ Animations).
@@ -109,6 +113,7 @@ impl Default for UiState {
             system_theme: false,
             ribbon_tab: "Home".into(),
             ribbon_collapsed: false,
+            about_hidden: false,
             formula_bar_expanded: false,
             status_bar: true,
             animations: true,
@@ -928,6 +933,10 @@ impl SheetApp {
         }
         // A read-only document has nothing to confirm in these: the washed-out buttons open nothing.
         if self.session.read_only() && READ_ONLY_NO_DIALOGS.contains(&name) {
+            return;
+        }
+        // The framing page asked for no About dialog.
+        if name == "about" && self.ui.about_hidden {
             return;
         }
         // Comments and notes are written in the chrome the host hid.
