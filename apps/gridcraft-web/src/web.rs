@@ -68,6 +68,8 @@ pub fn start() {
                         query_param("lang").as_deref(),
                     );
                     SheetApp::setup_context_for_language(&cc.egui_ctx, false, app.ui.language);
+                    // `?about=off` on the PPM page: no About button or dialog (see `about_hidden`).
+                    app.ui.about_hidden = crate::gate::about_hidden(gridcraft_engine::hostlock::HOST_BUILD, query_param("about").as_deref());
                     if let Some(bridge) = &app_bridge {
                         if let Some(author) = query_param("author") {
                             crate::host::Bridge::set_author(&mut app, &author);

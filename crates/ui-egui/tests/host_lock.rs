@@ -524,3 +524,22 @@ fn a_pipe_in_the_link_to_confirm_is_shown_whole() {
         assert!(h.query_by_label_contains(url).is_some(), "{language:?}: the whole address is shown");
     }
 }
+
+/// `?about=off`: the About dialog does not open (its button in the Automate tab is not drawn either);
+/// without it the dialog opens as before, and other dialogs are not affected.
+#[test]
+fn a_page_that_asked_for_no_about_gets_no_about_dialog() {
+    for hidden in [false, true] {
+        let (mut h, _, _, _) = locked_harness();
+        h.state_mut().ui.about_hidden = hidden;
+        h.state_mut().ui.ribbon_tab = "Automate".into();
+        h.run_steps(3);
+        h.state_mut().open_dialog("about", json!({}));
+        h.run_steps(2);
+        assert_eq!(h.state().dialog.is_none(), hidden, "the About dialog (hidden: {hidden})");
+        h.state_mut().dialog = None;
+        h.state_mut().open_dialog("journal", json!({}));
+        h.run_steps(2);
+        assert!(h.state().dialog.is_some(), "the action journal still opens (hidden: {hidden})");
+    }
+}
