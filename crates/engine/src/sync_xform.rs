@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
-use crate::sync::{LineRef, Op, SheetId, WireFormula, host_name};
+use crate::sync::{LineRef, Op, SheetId, SheetProp, WireFormula, host_name, next_sheet_name};
 use crate::sync_anchor;
 use crate::sync_obj::{self, ObjEdit};
 
@@ -59,6 +59,20 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             _ => {}
         }
     }
+    // Two sheets given one name at once (two copies of a sheet, two renames): the one ordered first
+    // keeps it, the later one is renamed `Name (2)` (Excel refuses a file with two sheets of one
+    // name). The first one as it applies after the later carries that rename, put first so that
+    // no two sheets have one name even for a moment.
+    if let (Some((xs, xn)), Some((bs, bn))) = (sheet_name_of(x), sheet_name_of(by))
+        && xs != bs
+        && xn.eq_ignore_ascii_case(bn)
+    {
+        return if x_later {
+            vec![with_sheet_name(x, next_sheet_name(xn))]
+        } else {
+            vec![Op::Prop { s: bs, p: SheetProp::Name(next_sheet_name(bn)) }, x.clone()]
+        };
+    }
     // A change to an object another op has removed is gone with it.
     if let (Op::Obj { s, kind, key, edit: ObjEdit::Put { props: Some(_), .. } }, Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Del }) = (x, by)
         && s == s2
@@ -77,6 +91,28 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             _ => vec![x.clone()],
         },
         _ => vec![x.clone()],
+    }
+}
+
+/// The sheet an op names and the name it gives it (a new sheet, a rename).
+fn sheet_name_of(op: &Op) -> Option<(SheetId, &str)> {
+    match op {
+        Op::SheetAdd { id, shell, .. } => shell.get("name").and_then(|v| v.as_str()).map(|n| (*id, n)),
+        Op::Prop { s, p: SheetProp::Name(n) } => Some((*s, n.as_str())),
+        _ => None,
+    }
+}
+
+/// `op` (see [`sheet_name_of`]) giving its sheet `name` instead.
+fn with_sheet_name(op: &Op, name: String) -> Op {
+    match op {
+        Op::SheetAdd { id, after, shell } => {
+            let mut shell = shell.clone();
+            shell["name"] = serde_json::Value::String(name);
+            Op::SheetAdd { id: *id, after: *after, shell }
+        }
+        Op::Prop { s, .. } => Op::Prop { s: *s, p: SheetProp::Name(name) },
+        other => other.clone(),
     }
 }
 
@@ -156,7 +192,13 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             let mut item = item.clone();
             let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
-            if *xs == s {
+            if *xs == s && kind.at_keyed() {
+                // A cell's own object stays with its cell when its line is one that stands.
+                match sync_obj::keep_at_item(&item, rows, at, count, holes) {
+                    Some(moved) => item = moved,
+                    None => return vec![],
+                }
+            } else if *xs == s {
                 match sync_obj::shift_item(*kind, &item, rows, at, count, false).and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true)) {
                     Some(moved) => item = moved,
                     None => return vec![],

@@ -329,6 +329,22 @@ pub fn shift_item(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, i
     kind.items(&sh).into_iter().next()
 }
 
+/// The cell of a per-cell object (see [`ObjKind::at_keyed`]), in the order its map keeps them.
+pub fn at_cell(item: &Json) -> Option<gridcraft_core::CellRef> {
+    serde_json::from_value(item.get("at")?.clone()).ok()
+}
+
+/// A per-cell object (see [`ObjKind::at_keyed`]) after the span `at..at + count` is deleted but
+/// for the lines `holes` (which stand at `at`); `None` when its cell's line goes.
+pub fn keep_at_item(item: &Json, rows: bool, at: u32, count: u32, holes: &[(u32, u32)]) -> Option<Json> {
+    let field = if rows { "row" } else { "col" };
+    let Some(v) = item.get("at").and_then(|a| a.get(field)).and_then(Json::as_u64) else { return Some(item.clone()) };
+    let v = gridcraft_formula::adjust::map_index_keep(u32::try_from(v).ok()?, at, count, holes)?;
+    let mut item = item.clone();
+    item["at"][field] = Json::from(v);
+    Some(item)
+}
+
 /// Formulas of an object on sheet `host` after a line edit of sheet `target` (room ids).
 pub fn adjust_texts(kind: ObjKind, item: &mut Json, host: SheetId, target: SheetId, rows: bool, at: u32, count: u32, insert: bool) {
     let (_, edit) = axis_edit(rows, at, count, insert);

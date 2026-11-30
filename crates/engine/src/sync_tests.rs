@@ -100,6 +100,13 @@ impl Room {
             .collect();
         self.clients[i].seen = end;
         let out = self.clients[i].doc().sync_apply(&incoming).expect("apply");
+        // No two sheets have one name, confirmed or not (formulas find sheets by name).
+        let d = self.clients[i].doc();
+        for wb in [Some((*d.wb).clone()), d.sync_confirmed()].into_iter().flatten() {
+            let mut names: Vec<String> = wb.sheets.iter().map(|x| x.name.to_lowercase()).collect();
+            names.sort();
+            assert!(names.windows(2).all(|w| w[0] != w[1]), "c{i}: two sheets of one name: {names:?}");
+        }
         self.submit(i, out);
     }
     fn flush(&mut self, i: usize) {
@@ -541,12 +548,20 @@ fn random_edits_converge() {
 }
 
 /// Edits that also move rows, columns and sheets.
-/// The editor keeps sheet names unique in one document; two people adding a sheet at the same
-/// moment can still end up with one name (formulas that point at it are then ambiguous), so the
-/// fuzz gives every new sheet a random name of its own.
+/// A new sheet mostly gets a random name of its own. A copy keeps its `Name (2)` half of the
+/// time, so two people copying one sheet at once give two sheets one name (the room tells them
+/// apart, see `two_copies_of_one_sheet_get_different_names`).
 fn unique_names(rng: &mut Rng, c: &mut Client) {
-    let new: Vec<usize> =
-        c.doc().wb.sheets.iter().enumerate().filter(|(_, s)| s.sync_id != 1 && s.name.starts_with("Sheet")).map(|(i, _)| i).collect();
+    let copies = rng.below(2) == 0;
+    let new: Vec<usize> = c
+        .doc()
+        .wb
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.sync_id != 1 && (s.name.starts_with("Sheet") || (copies && s.name.ends_with(')'))))
+        .map(|(i, _)| i)
+        .collect();
     for i in new {
         drop(c.s.execute("sheet.rename", json!({"sheet": i, "name": format!("N{}", rng.below(1_000_000))})));
     }
@@ -901,5 +916,66 @@ fn a_table_change_reaches_a_table_whose_range_is_deleted() {
             assert_eq!(cols(&d.wb), cols(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
         }
         assert_eq!(cols(&room.clients[0].doc().wb), cols(&room.clients[1].doc().wb), "first {first}");
+    }
+}
+
+/// Two people copy the same sheet at once: both copies would be `Sheet1 (2)`. The one ordered
+/// first keeps the name, the other becomes `Sheet1 (3)`, on every client, and a row put into one
+/// copy never moves the formulas of the other (formulas follow sheets by name).
+#[test]
+fn two_copies_of_one_sheet_get_different_names() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        let ex = |room: &mut Room, i: usize, c: &str, p: serde_json::Value| room.clients[i].s.execute(c, p).expect("run");
+        ex(&mut room, 0, "sheet.move", json!({"sheet": 0, "to": 1, "copy": true}));
+        ex(&mut room, 1, "sheet.move", json!({"sheet": 0, "to": 1, "copy": true}));
+        ex(&mut room, 0, "cell.set", json!({"cell": "B2", "sheet": 1, "input": "=D4*2"}));
+        ex(&mut room, 1, "cell.set", json!({"cell": "B2", "sheet": 1, "input": "=D4*2"}));
+        room.flush(first);
+        // The other one sees the first copy while its own is not confirmed yet, and puts a row into its copy.
+        room.deliver(1 - first, usize::MAX);
+        ex(&mut room, 1 - first, "home.insertRows", json!({"rows": "2:2", "sheet": 1}));
+        room.settle();
+        assert_converged(&mut room, 0);
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            let mut names: Vec<(String, Option<String>)> =
+                d.wb.sheets
+                    .iter()
+                    .map(|sh| {
+                        let f = sh.cells.iter().find_map(|(_, c)| c.formula.as_ref().map(|f| f.text.clone()));
+                        (sh.name.clone(), f)
+                    })
+                    .collect();
+            names.sort();
+            // One copy got the row (its formula moved), the other did not.
+            let f: Vec<Option<&str>> = names.iter().map(|x| x.1.as_deref()).collect();
+            assert_eq!(names.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["Sheet1", "Sheet1 (2)", "Sheet1 (3)"], "first {first} c{i}");
+            assert!(f[1..].contains(&Some("D5*2")) && f[1..].contains(&Some("D4*2")), "first {first} c{i}: {names:?}");
+        }
+    }
+}
+
+/// A link put into a column someone inserted, while another person deletes the columns around
+/// where the new ones land: the new columns stand (the delete did not see them), and so does the
+/// link in one of them, on every client, with no correction afterwards.
+#[test]
+fn a_link_in_a_column_a_concurrent_delete_spares_stays() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("home.insertColumns", json!({"cols": "B:D"})).expect("insert");
+        room.clients[0].s.execute("insert.link", json!({"cell": "D2", "target": "https://e.com/kept"})).expect("link");
+        room.clients[1].s.execute("home.deleteColumns", json!({"cols": "B:E"})).expect("delete");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, 0);
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            let links: Vec<(CellRef, String)> = d.wb.sheets[0].hyperlinks.iter().map(|(c, h)| (*c, h.target.clone())).collect();
+            assert!(links.iter().any(|(_, t)| t == "https://e.com/kept"), "first {first} c{i}: {links:?}");
+        }
     }
 }

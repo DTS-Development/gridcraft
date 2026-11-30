@@ -235,6 +235,27 @@ pub(crate) fn host_name(id: SheetId) -> String {
     format!("#{id}")
 }
 
+/// The name after `name` in Excel's way of naming a copy: `Name (2)`, `Name (3)`... (a name that
+/// already ends in ` (k)` goes on to `k + 1`), shortened so it fits in 31 characters.
+pub(crate) fn next_sheet_name(name: &str) -> String {
+    let (base, k) = match name.strip_suffix(')').and_then(|x| x.rsplit_once(" (")) {
+        Some((b, d)) if !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => (b, d.parse::<u64>().map_or(2, |k| k.saturating_add(1))),
+        _ => (name, 2),
+    };
+    let suffix = format!(" ({k})");
+    let keep = 31usize.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", base.chars().take(keep).collect::<String>().trim_end())
+}
+
+/// `name`, or the first name after it no sheet of `wb` but `own` has (see [`next_sheet_name`]).
+fn free_sheet_name(wb: &Workbook, own: SheetId, name: &str) -> String {
+    let mut name = name.to_string();
+    while wb.sheets.iter().any(|x| x.sync_id != own && x.name.eq_ignore_ascii_case(&name)) {
+        name = next_sheet_name(&name);
+    }
+    name
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncState {
     /// The ordered-stream client: unconfirmed batches and the transform material.
@@ -634,6 +655,9 @@ fn apply_list_op(wb: &mut Workbook, op: &Op) {
             wb.sheets.retain(|s| s.sync_id != FALLBACK);
             if let Ok(mut sh) = serde_json::from_value::<Sheet>(shell.clone()) {
                 sh.sync_id = *id;
+                // Concurrent names are told apart by the transform; this keeps a name the author
+                // could not see taken from being given twice all the same.
+                sh.name = free_sheet_name(wb, *id, &sh.name);
                 wb.sheets.push(Arc::new(sh));
             }
         }
@@ -811,7 +835,8 @@ fn apply_to_doc(
             Op::Prop { s, p: SheetProp::Name(name) } => {
                 flush(d, &mut run, &mut t);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
-                let r = crate::cmd::commit(d, |cx| crate::cmd::sheet::rename_sheet_core(cx, si, name));
+                let name = free_sheet_name(&d.wb, *s, name);
+                let r = crate::cmd::commit(d, |cx| crate::cmd::sheet::rename_sheet_core(cx, si, &name));
                 if let Err(e) = r {
                     log::warn!("sync: a replayed rename failed: {e}");
                 }
@@ -874,6 +899,10 @@ fn apply_to_doc(
                     let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
                     let cur: Vec<(u64, Json)> = ks.into_iter().zip(items).collect();
                     let shift = |it: &Json| {
+                        if held > 0 && kind.at_keyed() {
+                            // A cell's own object stays with its cell when its line is one that stands.
+                            return sync_obj::keep_at_item(it, *rows, *at, *count, holes);
+                        }
                         let mut kept = sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert);
                         if held > 0 {
                             kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
@@ -905,7 +934,15 @@ fn apply_to_doc(
                 if let Err(e) = r {
                     log::warn!("sync: a replayed line edit failed: {e}");
                 }
-                for (kind, kept) in left {
+                for (kind, mut kept) in left {
+                    if held > 0 && kind.at_keyed() {
+                        // The command drops the objects of the lines that stand; they are put back
+                        // where their cells went (in the map's order, which the keys follow).
+                        kept.sort_by_key(|(_, it)| sync_obj::at_cell(it));
+                        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                            kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
+                        }
+                    }
                     let tracked = tracking && sync_anchor::is_range_kind(kind) && anchors.as_deref().is_some_and(|an| an.any(*s, kind));
                     // The command's own result stands (a table's new column is named by it) when it
                     // kept the same objects; the ranges are the ones worked out from the ids below.
