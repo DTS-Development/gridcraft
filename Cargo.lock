@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "craft-collab-ot"
 version = "0.1.0"
-source = "git+https://github.com/DTS-Development/craft-collab-ot.git?rev=957e46f551a0dc92feb4773bcd50a19ba83edb05#957e46f551a0dc92feb4773bcd50a19ba83edb05"
+source = "git+https://github.com/DTS-Development/craft-collab-ot.git?rev=e124790a33136c1fb09860e0f51d72f9fe86ad15#e124790a33136c1fb09860e0f51d72f9fe86ad15"
 dependencies = [
  "serde",
  "serde_json",
