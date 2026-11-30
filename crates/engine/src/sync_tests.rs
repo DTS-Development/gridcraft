@@ -1145,16 +1145,20 @@ fn a_row_put_in_after_seeing_a_range_end_go_stays_outside_for_both() {
 
 /// Two people at the same time: one deletes the last row of the ranges, the other (not having
 /// seen it) puts a row in at that row. The new row was inside the ranges for the one who put it
-/// in, so it stays inside, on both, in either server order.
+/// in, so the range objects keep it, on both, in either server order. Formulas follow their own
+/// adjust path, where the delete takes the end: `SUM(B2:B4)` becomes `SUM(B2:B3)` (an intended
+/// difference; one person's edits give the plain sheet's result for both).
 #[test]
 fn a_row_put_in_at_a_range_end_deleted_at_the_same_time_stays_inside() {
     let wb = parity_base();
     let del = ("home.deleteRows", json!({"rows": "4:4"}));
     let ins = ("home.insertRows", json!({"rows": "4:4"}));
-    // In a plain sheet the insert first, then the delete of the row the end moved to. Formulas
-    // are left out: they follow their own adjust path (the delete ordered first takes the end).
-    let no_formulas = |s: String| s.lines().filter(|l| !l.starts_with("formulas")).collect::<Vec<_>>().join("\n");
-    let want = no_formulas(plain_result(&wb, &[ins.clone(), ("home.deleteRows", json!({"rows": "5:5"}))]));
+    // The range objects: as in a plain sheet with the insert first, then the delete of the row
+    // the end moved to.
+    let plain = plain_result(&wb, &[ins.clone(), ("home.deleteRows", json!({"rows": "5:5"}))]);
+    let formula = "\"CellRef { row: 0, col: 11 }=SUM(B2:B4)\"";
+    assert!(plain.contains(formula));
+    let want = plain.replace(formula, "\"CellRef { row: 0, col: 11 }=SUM(B2:B3)\"");
     for first in 0..2 {
         let mut room = Room::with(wb.clone(), 2);
         room.clients[0].s.execute(del.0, del.1.clone()).expect("delete");
@@ -1164,8 +1168,8 @@ fn a_row_put_in_at_a_range_end_deleted_at_the_same_time_stays_inside() {
         room.settle();
         for i in 0..2 {
             let d = room.clients[i].doc();
-            assert_eq!(no_formulas(ranges_of(&d.wb)), want, "first {first} client {i}");
-            assert_eq!(no_formulas(ranges_of(&d.sync_confirmed().expect("confirmed"))), want, "first {first} client {i} confirmed");
+            assert_eq!(ranges_of(&d.wb), want, "first {first} client {i}");
+            assert_eq!(ranges_of(&d.sync_confirmed().expect("confirmed")), want, "first {first} client {i} confirmed");
         }
     }
 }
