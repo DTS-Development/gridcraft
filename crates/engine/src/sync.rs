@@ -919,7 +919,8 @@ fn apply_to_doc(
                 if let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref()) {
                     for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_range_kind(*k) || sync_anchor::is_float_kind(*k)) {
                         settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, kind);
-                    }                    settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors);
+                    }
+                    settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors);
                 }
                 structural = true;
                 changed = true;

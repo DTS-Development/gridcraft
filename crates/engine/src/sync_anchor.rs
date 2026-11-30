@@ -284,7 +284,7 @@ fn slot_text(slot: &Slot, own: SheetId, lids: &Lids, names: &HashMap<SheetId, St
     let named = slot.meta >> 5 & 1 == 1;
     let name = names.get(&t);
     if gone || (named && name.is_none()) || (!named && t != own) {
-            return Some("#REF!".to_string());
+        return Some("#REF!".to_string());
     }
     let flag = |n: u32| slot.meta >> n & 1 == 1;
     let a = RAnchor { row: r[0] as u32, col: r[2] as u32, row_abs: flag(1), col_abs: flag(2) };
@@ -507,7 +507,15 @@ pub fn settle(an: &mut Anchors, conf: Option<&Anchors>, s: SheetId, kind: ObjKin
 /// [`settle`] for the floating objects: the near cell, and the size they have when they follow the
 /// cells, worked out from the ids on the sheet `sh` as the edit left it (a delete that held
 /// lines, a dead end, or two edits that crossed all come out the same this way).
-pub fn settle_floats(an: &Anchors, s: SheetId, kind: ObjKind, mut cur: Vec<(u64, Json)>, lids: &Lids, sh: &Sheet, names: &HashMap<SheetId, String>) -> Vec<(u64, Json)> {
+pub fn settle_floats(
+    an: &Anchors,
+    s: SheetId,
+    kind: ObjKind,
+    mut cur: Vec<(u64, Json)>,
+    lids: &Lids,
+    sh: &Sheet,
+    names: &HashMap<SheetId, String>,
+) -> Vec<(u64, Json)> {
     let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
     for (k, it) in cur.iter_mut() {
         let Some(rec) = an.recs.get(&(s, kind, *k)) else { continue };
