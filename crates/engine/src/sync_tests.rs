@@ -72,7 +72,9 @@ fn base() -> Workbook {
 
 impl Room {
     fn new(n: usize) -> Room {
-        let wb = base();
+        Room::with(base(), n)
+    }
+    fn with(wb: Workbook, n: usize) -> Room {
         let ids: Vec<u64> = (1..=wb.sheets.len() as u64).collect();
         let clients = (0..n)
             .map(|k| {
@@ -976,6 +978,194 @@ fn a_link_in_a_column_a_concurrent_delete_spares_stays() {
             assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
             let links: Vec<(CellRef, String)> = d.wb.sheets[0].hyperlinks.iter().map(|(c, h)| (*c, h.target.clone())).collect();
             assert!(links.iter().any(|(_, t)| t == "https://e.com/kept"), "first {first} c{i}: {links:?}");
+        }
+    }
+}
+
+/// Where the ranges and formulas of the first sheet stand: what one person's edits must leave the
+/// same with simultaneous editing on as with it off.
+fn ranges_of(wb: &Workbook) -> String {
+    let sh = &wb.sheets[0];
+    let r = |x: &gridcraft_core::RangeRef| x.a1();
+    let mut merges: Vec<String> = sh.merges.iter().map(r).collect();
+    merges.sort();
+    let formulas: Vec<String> = sh.cells.iter().filter_map(|(c, x)| x.formula.as_ref().map(|f| format!("{c:?}={}", f.text))).collect();
+    let series: Vec<String> =
+        sh.charts.iter().flat_map(|c| c.series.iter().map(|x| format!("{:?}|{:?}|{}", x.name, x.categories, x.values))).collect();
+    format!(
+        "merges {merges:?}\ncf {:?}\nvalidation {:?}\ntables {:?}\nfilter {:?}\nprint {:?} {:?} {:?}\nseries {series:?}\nanchors {:?}\nsparklines {:?}\nnotes {:?}\nlinks {:?}\nedit {:?}\nformulas {formulas:?}\nnames {:?}",
+        sh.cond_formats.iter().map(|c| c.ranges.iter().map(r).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        sh.validations.iter().map(|c| c.ranges.iter().map(r).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        sh.tables.iter().map(|t| r(&t.range)).collect::<Vec<_>>(),
+        sh.autofilter.as_ref().map(|f| r(&f.range)),
+        sh.print.print_area.as_ref().map(r),
+        sh.print.title_rows,
+        sh.print.title_cols,
+        sh.charts.iter().map(|c| (c.anchor.cell, c.anchor.mode)).collect::<Vec<_>>(),
+        sh.sparklines.iter().map(|x| (x.cell, x.source.clone())).collect::<Vec<_>>(),
+        sh.comments.keys().collect::<Vec<_>>(),
+        sh.hyperlinks.keys().collect::<Vec<_>>(),
+        sh.edit_ranges.iter().map(|e| e.ranges.iter().map(r).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        wb.names.iter().map(|n| format!("{}={}", n.name, n.formula)).collect::<Vec<_>>(),
+    )
+}
+
+/// The base document with every kind of range a line edit moves: also a print area, print
+/// titles, a sparkline, a name and formulas over ranges.
+fn parity_base() -> Workbook {
+    let mut s = Session::new();
+    s.add_document(DocState::new(base(), None, "t".into()));
+    for (c, p) in [
+        ("pageLayout.printArea", json!({"range": "B2:F8"})),
+        ("pageLayout.printTitles", json!({"rows": "2:3", "cols": "B:C"})),
+        ("insert.sparkline", json!({"range": "A1:C1", "location": "K2"})),
+        ("formulas.defineName", json!({"name": "Block", "refersTo": "=Sheet1!$B$3:$D$5"})),
+        ("range.setValues", json!({"range": "L1", "values": [["=SUM(B2:B4)"], ["=SUM(A3:C5)"], ["=B4+C3"], ["=SUM(B4:D4)"]]})),
+    ] {
+        s.execute(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    (*s.doc().expect("doc").wb).clone()
+}
+
+/// One person, simultaneous editing off and on: the same line edits leave every range and formula
+/// in the same place, while the edits are unconfirmed and after (a line put in next to a deleted
+/// one is outside a range that ended on it, as in a plain sheet).
+#[test]
+fn one_person_edits_the_same_with_sync_on_and_off() {
+    let seeds: u64 = std::env::var("PARITY_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
+    let wb = parity_base();
+    let mut bad = Vec::new();
+    for seed in 0..seeds {
+        let mut rng = Rng(seed * 7919 + 17);
+        let mut plain = Session::new();
+        plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let mut room = Room::with(wb.clone(), 1);
+        let mut steps = Vec::new();
+        for step in 0..12 {
+            let a = 1 + rng.below(9);
+            let b = a + rng.below(2);
+            let col = |x: u64| (b'A' + x as u8) as char;
+            let (c, p) = match rng.below(4) {
+                0 => ("home.insertRows", json!({"rows": format!("{a}:{b}")})),
+                1 => ("home.deleteRows", json!({"rows": format!("{a}:{b}")})),
+                2 => ("home.insertColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                _ => ("home.deleteColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+            };
+            steps.push(format!("{c} {p}"));
+            let x = plain.execute(c, p.clone()).is_ok();
+            let y = room.clients[0].s.execute(c, p).is_ok();
+            assert_eq!(x, y, "seed {seed} step {step}: {steps:?}");
+            // Sometimes the edit goes out and comes back confirmed, sometimes it waits with others.
+            if rng.below(2) == 0 {
+                room.flush(0);
+                if rng.below(2) == 0 {
+                    room.deliver(0, usize::MAX);
+                }
+            }
+            let want = ranges_of(&plain.doc().expect("doc").wb);
+            let got = ranges_of(&room.clients[0].doc().wb);
+            if want != got {
+                bad.push(format!("seed {seed} step {step} local {steps:?}\n{}", show_diff(&want, &got)));
+                break;
+            }
+        }
+        room.settle();
+        let want = ranges_of(&plain.doc().expect("doc").wb);
+        let d = room.clients[0].doc();
+        let (got, conf) = (ranges_of(&d.wb), ranges_of(&d.sync_confirmed().expect("confirmed")));
+        for (what, g) in [("settled", got), ("confirmed", conf)] {
+            if want != g && bad.last().is_none_or(|l| !l.starts_with(&format!("seed {seed} "))) {
+                bad.push(format!("seed {seed} {what} {steps:?}\n{}", show_diff(&want, &g)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {seeds} runs differ; first:\n{}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
+}
+
+/// The lines of `a` and `b` that differ (sync off, sync on).
+fn show_diff(a: &str, b: &str) -> String {
+    a.lines().zip(b.lines()).filter(|(x, y)| x != y).map(|(x, y)| format!("  off {x}\n  on  {y}")).collect::<Vec<_>>().join("\n")
+}
+
+/// The case that showed the difference: a row deleted at the end of ranges, then a row put in
+/// at its place. Without sync the new row is outside them, and so with it, confirmed or not.
+#[test]
+fn a_row_put_in_where_a_range_end_was_deleted_stays_outside() {
+    let wb = parity_base();
+    for confirm_between in [false, true] {
+        let mut plain = Session::new();
+        plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let mut room = Room::with(wb.clone(), 1);
+        for (c, p) in [("home.deleteRows", json!({"rows": "4:4"})), ("home.insertRows", json!({"rows": "4:4"}))] {
+            plain.execute(c, p.clone()).expect("plain");
+            room.clients[0].s.execute(c, p).expect("sync");
+            if confirm_between {
+                room.settle();
+            }
+        }
+        assert_eq!(ranges_of(&plain.doc().expect("doc").wb), ranges_of(&room.clients[0].doc().wb), "confirm between {confirm_between}");
+        room.settle();
+        let d = room.clients[0].doc();
+        assert_eq!(ranges_of(&plain.doc().expect("doc").wb), ranges_of(&d.sync_confirmed().expect("confirmed")), "confirm between {confirm_between}");
+        let f = d.wb.sheets[0].cells.get(CellRef::new(0, 11)).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
+        assert_eq!(f.as_deref(), Some("SUM(B2:B3)"));
+    }
+}
+
+/// The plain-sheet result of edits made one after the other.
+fn plain_result(wb: &Workbook, edits: &[(&str, serde_json::Value)]) -> String {
+    let mut plain = Session::new();
+    plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+    for (c, p) in edits {
+        plain.execute(c, p.clone()).expect("plain");
+    }
+    ranges_of(&plain.doc().expect("doc").wb)
+}
+
+/// Two people: one deletes the last row of the ranges, the other puts a row in where it was after
+/// seeing it go. Every range ends where it would in a plain sheet (the new row is outside), on
+/// both, whoever's edit the server orders first among the later ones.
+#[test]
+fn a_row_put_in_after_seeing_a_range_end_go_stays_outside_for_both() {
+    let wb = parity_base();
+    let del = ("home.deleteRows", json!({"rows": "4:4"}));
+    let ins = ("home.insertRows", json!({"rows": "4:4"}));
+    let want = plain_result(&wb, &[del.clone(), ins.clone()]);
+    let mut room = Room::with(wb, 2);
+    room.clients[0].s.execute(del.0, del.1).expect("delete");
+    room.settle();
+    room.clients[1].s.execute(ins.0, ins.1).expect("insert");
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(ranges_of(&d.wb), want, "client {i}");
+        assert_eq!(ranges_of(&d.sync_confirmed().expect("confirmed")), want, "client {i} confirmed");
+    }
+}
+
+/// Two people at the same time: one deletes the last row of the ranges, the other (not having
+/// seen it) puts a row in at that row. The new row was inside the ranges for the one who put it
+/// in, so it stays inside, on both, in either server order.
+#[test]
+fn a_row_put_in_at_a_range_end_deleted_at_the_same_time_stays_inside() {
+    let wb = parity_base();
+    let del = ("home.deleteRows", json!({"rows": "4:4"}));
+    let ins = ("home.insertRows", json!({"rows": "4:4"}));
+    // In a plain sheet the insert first, then the delete of the row the end moved to. Formulas
+    // are left out: they follow their own adjust path (the delete ordered first takes the end).
+    let no_formulas = |s: String| s.lines().filter(|l| !l.starts_with("formulas")).collect::<Vec<_>>().join("\n");
+    let want = no_formulas(plain_result(&wb, &[ins.clone(), ("home.deleteRows", json!({"rows": "5:5"}))]));
+    for first in 0..2 {
+        let mut room = Room::with(wb.clone(), 2);
+        room.clients[0].s.execute(del.0, del.1.clone()).expect("delete");
+        room.clients[1].s.execute(ins.0, ins.1.clone()).expect("insert");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert_eq!(no_formulas(ranges_of(&d.wb)), want, "first {first} client {i}");
+            assert_eq!(no_formulas(ranges_of(&d.sync_confirmed().expect("confirmed"))), want, "first {first} client {i} confirmed");
         }
     }
 }

@@ -38,7 +38,7 @@ use serde_json::Value as Json;
 
 use crate::DocState;
 use crate::sync_anchor::{self, Anchors};
-use crate::sync_ids::{self, LineIds};
+use crate::sync_ids::{self, LineIds, PENDING, Stamp};
 use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
 
 /// A sheet's identity in the room.
@@ -214,11 +214,30 @@ pub struct LineRef {
     /// The line the author saw just before the new ones (0: none).
     pub after: u64,
     pub del: Vec<(u64, u32)>,
+    /// The author (the first id of their lease), the last server order they had seen, and their
+    /// own count of edits: what a range end on a deleted line needs to tell a line put in by
+    /// someone who saw it go from one put in by someone who did not (see [`LineIds::resolve`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub by: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seen: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub n: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl LineRef {
     fn is_empty(&self) -> bool {
         self.base == 0 && self.before == 0 && self.after == 0 && self.del.is_empty()
+    }
+
+    /// The edit as the id lists record it, ordered `rev` by the server ([`PENDING`] + `n` while
+    /// it is mine and not confirmed).
+    pub(crate) fn stamp(&self, rev: u64) -> Stamp {
+        Stamp { by: self.by, seen: self.seen, n: self.n, rev }
     }
 }
 
@@ -268,6 +287,8 @@ pub struct SyncState {
     struct_log: Vec<Op>,
     /// The next id this client may hand out (its leased range), for sheets and objects.
     next_id: u64,
+    /// Who I am in the line edits I make: the first id of my lease.
+    by: u64,
     /// Keys of the objects of the local workbook and of the confirmed one.
     keys: Keys,
     ckeys: Keys,
@@ -781,7 +802,10 @@ fn sheet_names(wb: &Workbook) -> HashMap<SheetId, String> {
 /// Whether two id lists put the lines the same way (a sheet that has no list yet has its initial one).
 fn lids_same(a: &Lids, b: &Lids) -> bool {
     let initial = |k: &(SheetId, bool)| LineIds::new(sync_ids::initial_id(k.0, k.1, 0));
-    a.keys().chain(b.keys()).filter(|k| k.0 != FALLBACK).all(|k| a.get(k).cloned().unwrap_or_else(|| initial(k)) == b.get(k).cloned().unwrap_or_else(|| initial(k)))
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| k.0 != FALLBACK)
+        .all(|k| a.get(k).cloned().unwrap_or_else(|| initial(k)).same_lines(&b.get(k).cloned().unwrap_or_else(|| initial(k))))
 }
 
 /// The id lists of the local model: the confirmed lists with my unconfirmed line edits put on them
@@ -792,12 +816,13 @@ pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
         match op {
             Op::Lines { s, rows, insert, at, count, ids, .. } => {
                 let list = lids_for(&mut l, *s, *rows);
+                let st = ids.stamp(PENDING + ids.n);
                 if *insert {
                     if ids.base != 0 {
-                        list.insert((ids.after != 0).then_some(ids.after), *at, ids.base, *count);
+                        list.insert((ids.after != 0).then_some(ids.after), *at, ids.base, *count, st);
                     }
                 } else {
-                    list.delete_ids(&ids.del);
+                    list.delete_ids(&ids.del, st);
                 }
             }
             Op::SheetDelete { id } => l.retain(|(s, _), _| s != id),
@@ -815,6 +840,7 @@ fn apply_to_doc(
     mut anchors: Option<&mut Anchors>,
     gate: &mut sync_obj::Gate,
     calc: bool,
+    rev: u64,
 ) -> bool {
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
@@ -866,7 +892,7 @@ fn apply_to_doc(
                     let pre = if *insert && lref.base != 0 && anchors.is_some() { Some(l.clone()) } else { None };
                     if *insert {
                         if lref.base != 0 {
-                            l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count);
+                            l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count, lref.stamp(rev));
                             if l.rank(lref.base) != Some((*at, true)) {
                                 log::warn!("sync: line ids and positions disagree after an insert at {at}");
                                 #[cfg(test)]
@@ -882,7 +908,7 @@ fn apply_to_doc(
                             }
                         }
                     } else {
-                        l.delete_ids(&lref.del);
+                        l.delete_ids(&lref.del, lref.stamp(rev));
                     }
                     if let (Some(pre), Some(an)) = (pre, anchors.as_deref_mut()) {
                         sync_anchor::insert_into_hidden(an, *s, *rows, &pre, lids, lref.base, *count);
@@ -1199,6 +1225,7 @@ impl DocState {
             last: self.wb.clone(),
             struct_log: Vec::new(),
             next_id: id_base.max(1),
+            by: id_base.max(1),
             ckeys: keys.clone(),
             lids: Lids::new(),
             clids: Lids::new(),
@@ -1237,16 +1264,21 @@ impl DocState {
             && s != 0
         {
             // The ids the edit carries, and the local list with them.
+            // `n` counts up across all my edits (the id lease does), so it orders them.
+            let (by, seen, n) = (st.by, st.client.rev(), st.next_id);
             let l = lids_for(&mut st.lids, s, rows);
             let ids = if insert {
                 let (base, before) = (new_line_base(&mut st.next_id), l.id_at(at).unwrap_or(0));
                 let after = if at > 0 { l.id_at(at - 1).unwrap_or(0) } else { 0 };
-                l.insert((after != 0).then_some(after), at, base, count);
-                LineRef { base, before, after, del: Vec::new() }
+                let ids = LineRef { base, before, after, del: Vec::new(), by, seen, n };
+                l.insert((after != 0).then_some(after), at, base, count, ids.stamp(PENDING + n));
+                ids
             } else {
+                st.next_id += 1;
                 let del = l.ids_at(at, count);
-                l.delete_ids(&del);
-                LineRef { base: 0, before: 0, after: 0, del }
+                let ids = LineRef { base: 0, before: 0, after: 0, del, by, seen, n };
+                l.delete_ids(&ids.del, ids.stamp(PENDING + n));
+                ids
             };
             st.struct_log.push(Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids });
         }
@@ -1327,6 +1359,7 @@ impl DocState {
                     None,
                     &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &Default::default(), None),
                     false,
+                    0,
                 );
                 // The ranges of the objects that lost an end are the ones the ids give (the
                 // replay here has no ids): they are not a change to send.
@@ -1493,7 +1526,7 @@ impl DocState {
             }
             let none = std::collections::HashSet::new();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
-            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.canchors), &mut gate, false);
+            apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.canchors), &mut gate, false, entry.rev);
             let own: std::collections::HashSet<u64> = st
                 .client
                 .pending()
@@ -1501,7 +1534,7 @@ impl DocState {
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
-            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true) {
+            if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, entry.rev) {
                 changed = true;
             }
             // An object of mine that the transform of my unconfirmed add dropped (its cell went with a
@@ -1611,6 +1644,7 @@ impl DocState {
                     None,
                     &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &Default::default(), None),
                     true,
+                    0,
                 )
             {
                 changed = true;

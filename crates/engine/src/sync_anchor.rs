@@ -159,14 +159,11 @@ fn lids_of(l: &Lids, s: SheetId, rows: bool) -> LineIds {
 }
 
 /// Where the ranges of `p` stand on the id lists, `[row start, row end, col start, col end]`:
-/// a start on its line or the alive one behind it, an end on its line or the alive one before.
+/// a start on its line or the alive one behind it, an end on its line or the alive one before
+/// (see [`LineIds::resolve`]).
 /// `None` when an id is not in the lists.
 fn place(p: &Part, rl: &LineIds, cl: &LineIds) -> Option<[i64; 4]> {
-    let at = |id: u64, l: &LineIds, is_end: bool| -> Option<i64> {
-        let (n, alive) = l.rank(id)?;
-        Some(if alive || !is_end { i64::from(n) } else { i64::from(n) - 1 })
-    };
-    Some([at(p[0][0], rl, false)?, at(p[0][1], rl, true)?, at(p[1][0], cl, false)?, at(p[1][1], cl, true)?])
+    Some([rl.resolve(p[0][0], false)?, rl.resolve(p[0][1], true)?, cl.resolve(p[1][0], false)?, cl.resolve(p[1][1], true)?])
 }
 
 /// The anchor of a floating object, when it follows the cells.
@@ -528,7 +525,8 @@ pub fn settle_floats(
         }
         let (Some(p), Some((tdx, tdy, size))) = (rec.parts.first(), rec.float) else { continue };
         let Some(a) = anchor_of(it) else { continue };
-        let near = (rl.rank(p[0][0]).map_or(0, |x| x.0), cl.rank(p[1][0]).map_or(0, |x| x.0));
+        let near_of = |id: u64, l: &LineIds| l.resolve(id, false).map_or(0, |v| u32::try_from(v).unwrap_or(0));
+        let near = (near_of(p[0][0], &rl), near_of(p[1][0], &cl));
         // A far corner whose line is gone collapses onto the near cell.
         let far = |id: u64, l: &LineIds, n: u32| match l.rank(id) {
             Some((v, true)) => v,
