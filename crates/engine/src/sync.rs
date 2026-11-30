@@ -1660,7 +1660,9 @@ impl DocState {
                 }
                 note_heal(&mut st.healed, format!("ops {ops:?}"));
             }
-            // The objects too: each list is the server's.
+            // The objects too: the ops alone make each list the server's. One that is not is
+            // reported (the tests assert there is none) and left as it is: the person's view does
+            // not jump to a copy of the server's list.
             for csh in st.confirmed.wb.sheets.iter() {
                 if csh.sync_id == FALLBACK {
                     continue;
@@ -1668,12 +1670,13 @@ impl DocState {
                 let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == csh.sync_id) else { continue };
                 for kind in sync_obj::ALL {
                     let local_keys = st.keys.get(&(csh.sync_id, kind)).cloned();
-                    if let Some(k) = st.ckeys.get(&(csh.sync_id, kind)) {
-                        st.keys.insert((csh.sync_id, kind), k.clone());
+                    if kind.same(&self.wb.sheets[si], csh) {
+                        if let Some(k) = st.ckeys.get(&(csh.sync_id, kind)) {
+                            st.keys.insert((csh.sync_id, kind), k.clone());
+                        } else {
+                            st.keys.remove(&(csh.sync_id, kind));
+                        }
                     } else {
-                        st.keys.remove(&(csh.sync_id, kind));
-                    }
-                    if !kind.same(&self.wb.sheets[si], csh) {
                         {
                             let (l, r) = (kind.items(&self.wb.sheets[si]), kind.items(csh));
                             // Pair by object key when both lists carry them (else by position), so a
@@ -1751,10 +1754,6 @@ impl DocState {
                                 );
                             }
                         }
-                        if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
-                            kind.copy(sh, csh);
-                        }
-                        changed = true;
                     }
                 }
             }

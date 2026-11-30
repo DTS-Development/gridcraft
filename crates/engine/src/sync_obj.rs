@@ -144,26 +144,6 @@ impl ObjKind {
         }
     }
 
-    /// Makes this kind of list of `dst` a copy of `src`'s.
-    pub fn copy(self, dst: &mut Sheet, src: &Sheet) {
-        match self {
-            ObjKind::Merge => dst.merges = src.merges.clone(),
-            ObjKind::CondFormat => dst.cond_formats = src.cond_formats.clone(),
-            ObjKind::Validation => dst.validations = src.validations.clone(),
-            ObjKind::Table => dst.tables = src.tables.clone(),
-            ObjKind::Chart => dst.charts = src.charts.clone(),
-            ObjKind::Image => dst.images = src.images.clone(),
-            ObjKind::Shape => dst.shapes = src.shapes.clone(),
-            ObjKind::Sparkline => dst.sparklines = src.sparklines.clone(),
-            ObjKind::Slicer => dst.slicers = src.slicers.clone(),
-            ObjKind::Filter => dst.autofilter = src.autofilter.clone(),
-            ObjKind::Comment => dst.comments = src.comments.clone(),
-            ObjKind::Link => dst.hyperlinks = src.hyperlinks.clone(),
-            ObjKind::EditRange => dst.edit_ranges = src.edit_ranges.clone(),
-            ObjKind::Picture => dst.cell_pictures = src.cell_pictures.clone(),
-        }
-    }
-
     /// Objects of these kinds are one per cell: a second one at the cell is the same object.
     pub fn at_keyed(self) -> bool {
         matches!(self, ObjKind::Comment | ObjKind::Link | ObjKind::Picture)
