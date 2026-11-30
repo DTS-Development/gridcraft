@@ -511,6 +511,88 @@ pub fn bind_uploaded(fonts: &mut egui::FontDefinitions, base: &[String], tail: &
     bound
 }
 
+/// Faces of the Office-compatible set fetched at run time (a build that leaves the set out, see
+/// `build.rs`): family, style (`Regular`, `Bold`, `Italic`, `Bold Italic`) and the font data.
+static LAZY: std::sync::Mutex<Vec<(String, String, std::sync::Arc<egui::FontData>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Families a cell asked for that the web app hasn't fetched yet, and every family ever asked for
+/// (so each is fetched once, also when the fetch fails).
+static LAZY_WANTED: std::sync::Mutex<(Vec<String>, Vec<String>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Note that a cell names `family`, one the build left out. The first call for a family queues it
+/// for [`take_wanted`]; later ones do nothing.
+pub fn want_lazy(family: &str) {
+    let mut w = LAZY_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.1.iter().any(|f| f == family) {
+        w.1.push(family.to_string());
+        w.0.push(family.to_string());
+    }
+}
+
+/// The families queued by [`want_lazy`] since the last call. The web app fetches their faces and
+/// hands them to [`add_lazy`].
+pub fn take_wanted() -> Vec<String> {
+    std::mem::take(&mut LAZY_WANTED.lock().unwrap_or_else(|e| e.into_inner()).0)
+}
+
+/// Keeps the fetched `faces` (`(style, font file bytes)`) of `family` for the next font set and
+/// returns how many were taken. Data egui can't read is skipped (epaint panics on it), and so is a
+/// style the family already has. The font set is rebuilt once, when at least one face was taken.
+pub fn add_lazy(family: &str, faces: Vec<(String, Vec<u8>)>) -> usize {
+    let mut taken = 0;
+    {
+        let mut all = LAZY.lock().unwrap_or_else(|e| e.into_inner());
+        for (style, bytes) in faces {
+            if all.iter().any(|(f, s, _)| f == family && *s == style) || !crate::theme::font_parses(&bytes, 0) {
+                continue;
+            }
+            all.push((family.to_string(), style, std::sync::Arc::new(egui::FontData::from_owned(bytes))));
+            taken += 1;
+        }
+    }
+    if taken > 0 {
+        UPLOADED_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    taken
+}
+
+/// Bind the fetched families as [`bind_embedded`] binds the embedded ones: the same role keys
+/// ([`office_role_key`]), so a cell finds them exactly as in a build that embeds the set. `base_of`
+/// gives a family's default chain (the monospaced families use the monospaced defaults). A family
+/// whose Regular face hasn't arrived binds nothing.
+pub fn bind_lazy(fonts: &mut egui::FontDefinitions, base_of: &dyn Fn(&str) -> Vec<String>, tail: &[String]) -> Vec<String> {
+    let all = LAZY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut families: Vec<&str> = Vec::new();
+    for (family, _, _) in &all {
+        if !families.contains(&family.as_str()) {
+            families.push(family);
+        }
+    }
+    let mut bound = Vec::new();
+    for family in families {
+        let faces: Vec<&(String, String, std::sync::Arc<egui::FontData>)> = all.iter().filter(|(f, _, _)| f == family).collect();
+        let Some(regular) = faces.iter().find(|(_, style, _)| style == "Regular") else { continue };
+        let base = base_of(family);
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let style = match (bold, italic) {
+                (false, false) => "Regular",
+                (true, false) => "Bold",
+                (false, true) => "Italic",
+                (true, true) => "Bold Italic",
+            };
+            let face = faces.iter().find(|(_, s, _)| s == style).unwrap_or(regular);
+            let key = format!("office-src:{family}:{}", face.1);
+            // Shared with the registry: a rebuild of the font set copies nothing.
+            fonts.font_data.entry(key.clone()).or_insert_with(|| face.2.clone());
+            let role = office_role_key(family, bold, italic);
+            let chain: Vec<String> = std::iter::once(key).chain(base.iter().cloned()).chain(tail.iter().cloned()).collect();
+            fonts.families.insert(egui::FontFamily::Name(role.clone().into()), chain);
+            bound.push(role);
+        }
+    }
+    bound
+}
+
 /// The role families currently bound to font data. `cell_family` consults this, so it never names a
 /// family egui hasn't been given.
 static BOUND: OnceLock<std::sync::RwLock<HashSet<String>>> = OnceLock::new();
@@ -720,5 +802,38 @@ mod tests {
         assert_eq!(office_family("검은고딕"), "Black Han Sans");
         assert_eq!(office_family("나눔고딕"), "NanumGothic");
         assert_eq!(office_family("나눔명조"), "NanumMyeongjo");
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    /// Fetched faces bind under the embedded set's role keys, each style with its own face; a family
+    /// without its Regular binds nothing, and unreadable data or a repeated style is not taken.
+    #[test]
+    fn fetched_faces_bind_like_the_embedded_set() {
+        let regular = include_bytes!("../../../ppm/fonts-ko/fonts/carlito/Carlito-Regular.ttf").to_vec();
+        let bold = include_bytes!("../../../ppm/fonts-ko/fonts/carlito/Carlito-Bold.ttf").to_vec();
+        want_lazy("Carlito");
+        want_lazy("Carlito");
+        assert_eq!(take_wanted(), vec!["Carlito".to_string()]);
+        assert!(take_wanted().is_empty(), "a family is queued once");
+        let base_of = |_: &str| vec!["base".to_string()];
+        let tail = vec!["tail".to_string()];
+        assert_eq!(add_lazy("Carlito", vec![("Bold".into(), bold.clone()), ("Italic".into(), b"not a font".to_vec())]), 1);
+        let mut fonts = egui::FontDefinitions::default();
+        assert!(bind_lazy(&mut fonts, &base_of, &tail).iter().all(|k| !k.starts_with("office:Carlito:")), "no Regular yet: nothing bound");
+        let before = uploaded_generation();
+        assert_eq!(add_lazy("Carlito", vec![("Regular".into(), regular), ("Bold".into(), bold)]), 1, "the Bold is already there");
+        assert_eq!(uploaded_generation(), before + 1, "one rebuild per family");
+        let bound = bind_lazy(&mut fonts, &base_of, &tail);
+        for (b, i, want) in [(false, false, "Regular"), (true, false, "Bold"), (false, true, "Regular"), (true, true, "Regular")] {
+            let role = office_role_key("Carlito", b, i);
+            assert!(bound.contains(&role));
+            let chain = &fonts.families[&egui::FontFamily::Name(role.into())];
+            assert_eq!(chain, &vec![format!("office-src:Carlito:{want}"), "base".to_string(), "tail".to_string()]);
+            assert!(fonts.font_data.contains_key(&chain[0]));
+        }
     }
 }

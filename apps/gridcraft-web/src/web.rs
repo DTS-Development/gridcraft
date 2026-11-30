@@ -131,6 +131,7 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        fetch_wanted_fonts(ctx);
         self.app.logic(ctx);
     }
 
@@ -245,6 +246,42 @@ fn copy_html(html: &str, text: &str) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+/// A build that leaves the Office-compatible font set out of the wasm (`CRAFT_FONTS_EMBED=base`)
+/// fetches a family's faces from beside the app (`fonts/…`, same origin) the first time a cell
+/// names it, then rebuilds the font set. Until then, and when a fetch fails, the text is drawn with
+/// the fallback face. Does nothing in a build that embeds the set.
+fn fetch_wanted_fonts(ctx: &egui::Context) {
+    for family in gridcraft_ui_egui::fonts::take_wanted() {
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut faces = Vec::new();
+            for (style, path) in gridcraft_ui_egui::theme::lazy_faces(&family) {
+                match fetch_bytes(path).await {
+                    Ok(bytes) => faces.push((style.to_string(), bytes)),
+                    Err(e) => log::warn!("font {family} {style}: couldn't fetch {path}: {e}"),
+                }
+            }
+            let taken = gridcraft_ui_egui::fonts::add_lazy(&family, faces);
+            log::info!("font {family}: {taken} face(s) fetched");
+            if taken > 0 {
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+/// The bytes at `url` (relative to the page).
+async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let js = |e: JsValue| format!("{e:?}");
+    let window = web_sys::window().ok_or("no window")?;
+    let resp: web_sys::Response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url)).await.map_err(js)?.dyn_into().map_err(js)?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let buf = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().map_err(js)?).await.map_err(js)?;
+    Ok(js_sys::Uint8Array::new(&buf).to_vec())
 }
 
 /// Opens `bytes` (a PDF) as an object URL in a hidden iframe and calls the iframe's own

@@ -214,6 +214,11 @@ fn resolve_cell_family(name: &str, bold: bool, italic: bool) -> FontFamily {
     if crate::fonts::is_bound(&office) {
         return FontFamily::Name(office.into());
     }
+    // A build that leaves the set out fetches the family now (once); this text is drawn with a
+    // fallback until its faces arrive and the font set is rebuilt.
+    if lazy_family(family) {
+        crate::fonts::want_lazy(family);
+    }
     // A Korean face that isn't bound falls to NanumGothic, which draws Hangul.
     if family != "NanumGothic" && crate::fonts::is_korean_family(family) {
         let gothic = crate::fonts::office_role_key("NanumGothic", bold, italic);
@@ -470,6 +475,9 @@ pub fn font_definitions_with(language: crate::i18n::Language, used: &[String]) -
         bound.extend(crate::fonts::bind_family(&mut fonts, &family));
     }
     bound.extend(bind_office(&mut fonts, &base_prop, &base_mono, &fallback));
+    // Faces of the set fetched at run time (a build that leaves the set out): bound under the same keys.
+    let base_of = |family: &str| if matches!(family, "Liberation Mono" | "NanumGothicCoding") { base_mono.clone() } else { base_prop.clone() };
+    bound.extend(crate::fonts::bind_lazy(&mut fonts, &base_of, &fallback));
     // Fonts the host uploaded come last, so they replace an installed font of the same name.
     bound.extend(crate::fonts::bind_uploaded(&mut fonts, &base_prop, &fallback));
     // Interface text (formula bar, name box, dialogs) falls back to the cell font before the
@@ -528,6 +536,16 @@ fn load_fallback(fonts: &mut FontDefinitions, han: HanOrder) -> Vec<String> {
 // The Office-compatible faces a web build embeds (see `build.rs`); empty elsewhere and without
 // `CRAFT_FONTS_DIR`.
 include!(concat!(env!("OUT_DIR"), "/office_fonts.rs"));
+
+/// Is `family` one the build left out of the wasm, to be fetched when a document names it?
+pub fn lazy_family(family: &str) -> bool {
+    LAZY_FONTS.iter().any(|f| f.0 == family)
+}
+
+/// The faces of a left-out `family`: `(style, path under the font set, e.g. fonts/carlito/Carlito-Bold.ttf)`.
+pub fn lazy_faces(family: &str) -> Vec<(&'static str, &'static str)> {
+    LAZY_FONTS.iter().filter(|f| f.0 == family).map(|f| (f.1, f.2)).collect()
+}
 
 /// Binds the embedded Office-compatible families as cell fonts (see [`crate::fonts::office_family`]),
 /// plus NanumGothic from the Korean fallback face (and the embedded Bold), and returns their role
@@ -624,7 +642,16 @@ pub(crate) fn embedded_hangul_families() -> &'static [String] {
         let korean = KOREAN_FONT.map(|b| ("NanumGothic", b));
         #[cfg(not(target_arch = "wasm32"))]
         let korean: Option<(&str, &[u8])> = None;
-        hangul_families(OFFICE_FONTS.iter().map(|f| (f.0, f.2)).chain(korean))
+        let mut out = hangul_families(OFFICE_FONTS.iter().map(|f| (f.0, f.2)).chain(korean));
+        // The left-out Korean families are offered too: picking one fetches it. Their files aren't
+        // here to ask, so they are judged by name.
+        for f in LAZY_FONTS.iter().filter(|f| crate::fonts::is_korean_family(f.0)) {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(f.0)) {
+                out.push(f.0.to_string());
+            }
+        }
+        out.sort_by_key(|a| a.to_lowercase());
+        out
     })
 }
 

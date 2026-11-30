@@ -43,12 +43,15 @@ fn embed_office_fonts() {
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     // `CRAFT_FONTS_EMBED=base`: only the fallback faces (`KOREAN_FONT`, `JAPANESE_FONT`) and
     // NanumGothic's Bold are embedded and the rest of this set is left out. The set is most of the
-    // wasm (tens of MB); a host that wants a small first download builds this way and sends the faces
-    // a document needs with `gridcraft:add-fonts`. The Bold stays because the common Korean document
+    // wasm (tens of MB); a host that wants a small first download builds this way, and the web app
+    // fetches a left-out family from beside itself when a document names it (`LAZY_FONTS`). The Bold stays because the common Korean document
     // fonts (Malgun Gothic, Gulim, Dotum …) draw as NanumGothic: without it their bold text isn't bold.
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_EMBED");
     let base_only = std::env::var("CRAFT_FONTS_EMBED").is_ok_and(|v| v == "base");
     let mut src = String::from("pub static OFFICE_FONTS: &[(&str, &str, &[u8])] = &[\n");
+    // The faces left out (`family`, `style`, path under the font set): the web app fetches them from
+    // beside itself when a document names the family (see `fonts::want_lazy`).
+    let mut lazy = String::from("pub static LAZY_FONTS: &[(&str, &str, &str)] = &[\n");
     if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|_| wasm).map(std::path::PathBuf::from) {
         let manifest = dir.join("fonts/manifest.txt");
         match std::fs::read_to_string(&manifest) {
@@ -61,7 +64,16 @@ fn embed_office_fonts() {
                     };
                     // NanumGothic Regular is already embedded as `KOREAN_FONT`; its Bold comes with the set.
                     let nanum_bold = (*family, *style) == ("NanumGothic", "Bold");
-                    if (!OFFICE_FAMILIES.contains(family) || base_only) && !nanum_bold {
+                    if OFFICE_FAMILIES.contains(family) && base_only && !nanum_bold {
+                        match dir.join(file).canonicalize() {
+                            Ok(_) => {
+                                let _ = writeln!(lazy, "    ({family:?}, {style:?}, {file:?}),");
+                            }
+                            Err(e) => println!("cargo::error={file}: {e}"),
+                        }
+                        continue;
+                    }
+                    if !OFFICE_FAMILIES.contains(family) && !nanum_bold {
                         continue;
                     }
                     match dir.join(file).canonicalize() {
@@ -77,6 +89,8 @@ fn embed_office_fonts() {
         }
     }
     src.push_str("];\n");
+    lazy.push_str("];\n");
+    src.push_str(&lazy);
     // The families the set holds, so the app binds exactly these (one list, here).
     let _ = writeln!(src, "pub const OFFICE_FAMILIES: &[&str] = &{OFFICE_FAMILIES:?};");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("office_fonts.rs");
