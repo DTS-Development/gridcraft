@@ -1001,7 +1001,7 @@ fn ranges_of(wb: &Workbook) -> String {
         sh.print.print_area.as_ref().map(r),
         sh.print.title_rows,
         sh.print.title_cols,
-        sh.charts.iter().map(|c| (c.anchor.cell, c.anchor.mode)).collect::<Vec<_>>(),
+        sh.charts.iter().map(|c| (c.anchor.cell, c.anchor.mode, c.anchor.width.round() as i64, c.anchor.height.round() as i64)).collect::<Vec<_>>(),
         sh.sparklines.iter().map(|x| (x.cell, x.source.clone())).collect::<Vec<_>>(),
         sh.comments.keys().collect::<Vec<_>>(),
         sh.hyperlinks.keys().collect::<Vec<_>>(),
@@ -1166,6 +1166,95 @@ fn a_row_put_in_at_a_range_end_deleted_at_the_same_time_stays_inside() {
             let d = room.clients[i].doc();
             assert_eq!(no_formulas(ranges_of(&d.wb)), want, "first {first} client {i}");
             assert_eq!(no_formulas(ranges_of(&d.sync_confirmed().expect("confirmed"))), want, "first {first} client {i} confirmed");
+        }
+    }
+}
+
+/// A chart that moves and sizes with the cells: the row and the column of its far corner deleted,
+/// then lines put in where they were. Its place and size are the plain sheet's, with the edits
+/// unconfirmed and after.
+#[test]
+fn a_chart_whose_far_corner_line_was_deleted_sizes_as_in_a_plain_sheet() {
+    let wb = parity_base();
+    let sh = &wb.sheets[0];
+    let a = sh.charts[0].anchor;
+    let (tc, tr, _, _) = crate::cmd::sheet::anchor_corner(sh, &a);
+    let col = |x: u32| (b'A' + x as u8) as char;
+    let edits = [
+        ("home.deleteRows", json!({"rows": format!("{}:{}", tr + 1, tr + 1)})),
+        ("home.deleteColumns", json!({"cols": format!("{}:{}", col(tc), col(tc))})),
+        ("home.insertRows", json!({"rows": format!("{}:{}", tr + 1, tr + 2)})),
+        ("home.insertColumns", json!({"cols": format!("{}:{}", col(tc), col(tc))})),
+    ];
+    let want = plain_result(&wb, &edits);
+    let anchors = |s: &str| s.lines().find(|l| l.starts_with("anchors")).map(str::to_string);
+    // The edits change the chart's size (else the test shows nothing).
+    assert_ne!(anchors(&want), anchors(&ranges_of(&wb)));
+    for confirm_between in [false, true] {
+        let mut room = Room::with(wb.clone(), 1);
+        for (c, p) in &edits {
+            room.clients[0].s.execute(c, p.clone()).expect("sync");
+            if confirm_between {
+                room.settle();
+            }
+        }
+        assert_eq!(ranges_of(&room.clients[0].doc().wb), want, "confirm between {confirm_between}");
+        room.settle();
+        let d = room.clients[0].doc();
+        assert_eq!(ranges_of(&d.wb), want, "confirm between {confirm_between} settled");
+        assert_eq!(ranges_of(&d.sync_confirmed().expect("confirmed")), want, "confirm between {confirm_between} confirmed");
+    }
+}
+
+/// What simultaneous editing keeps for itself (line ids, who made an edit and when) stays out of
+/// the saved file: after one person's line edits, the file saved from the sync model (local and
+/// confirmed) is the one saved from a plain sheet with the same edits, sheet by sheet.
+#[test]
+fn a_file_saved_with_sync_on_is_the_plain_one() {
+    use std::io::Read;
+    let parts = |wb: &Workbook| {
+        let bytes = gridcraft_xlsx::write_xlsx(wb).expect("write");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+        let mut out = std::collections::BTreeMap::new();
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).expect("entry");
+            let mut text = String::new();
+            f.read_to_string(&mut text).expect("text");
+            out.insert(f.name().to_string(), text);
+        }
+        out
+    };
+    let wb = parity_base();
+    for seed in 0..40u64 {
+        let mut rng = Rng(seed * 7919 + 17);
+        let mut plain = Session::new();
+        plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let mut room = Room::with(wb.clone(), 1);
+        for _ in 0..8 {
+            let a = 1 + rng.below(9);
+            let b = a + rng.below(2);
+            let col = |x: u64| (b'A' + x as u8) as char;
+            let (c, p) = match rng.below(4) {
+                0 => ("home.insertRows", json!({"rows": format!("{a}:{b}")})),
+                1 => ("home.deleteRows", json!({"rows": format!("{a}:{b}")})),
+                2 => ("home.insertColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                _ => ("home.deleteColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+            };
+            plain.execute(c, p.clone()).ok();
+            room.clients[0].s.execute(c, p).ok();
+            if rng.below(2) == 0 {
+                room.settle();
+            }
+        }
+        let want = parts(&plain.doc().expect("doc").wb);
+        let local = parts(&room.clients[0].doc().wb);
+        room.settle();
+        let conf = parts(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
+        for (what, got) in [("local", local), ("confirmed", conf)] {
+            for (name, text) in &want {
+                assert_eq!(got.get(name), Some(text), "seed {seed} {what} {name}");
+            }
+            assert_eq!(got.len(), want.len(), "seed {seed} {what}");
         }
     }
 }
