@@ -42,6 +42,8 @@ impl Client {
 #[derive(Default)]
 struct Server {
     log: Vec<(usize, u64, u64, Vec<Op>)>,
+    /// Orders (revs) of entries put in by hand that the checks must turn down.
+    bad: Vec<u64>,
 }
 
 struct Room {
@@ -101,7 +103,17 @@ impl Room {
             .map(|(k, (from, _seq, base, ops))| Entry { rev: (start + k + 1) as u64, base: *base, own: *from == i, ops: ops.clone() })
             .collect();
         self.clients[i].seen = end;
+        // What the clients send passes the checks the others make (holes and ids that transforms
+        // made included); only the entries put in by hand are turned down.
+        for e in incoming.iter().filter(|e| !self.server.bad.contains(&e.rev)) {
+            if let Err(why) = crate::sync_check::check_ops(&e.ops) {
+                panic!("c{i}: rev {} fails the checks: {why}: {:?}", e.rev, e.ops);
+            }
+        }
         let out = self.clients[i].doc().sync_apply(&incoming).expect("apply");
+        let turned_down = self.clients[i].doc().sync_take_rejected();
+        let want = incoming.iter().filter(|e| self.server.bad.contains(&e.rev)).count();
+        assert_eq!(turned_down.len(), want, "c{i}: {turned_down:?}");
         // No two sheets have one name, confirmed or not (formulas find sheets by name).
         let d = self.clients[i].doc();
         for wb in [Some((*d.wb).clone()), d.sync_confirmed()].into_iter().flatten() {
@@ -1260,5 +1272,89 @@ fn a_file_saved_with_sync_on_is_the_plain_one() {
             }
             assert_eq!(got.len(), want.len(), "seed {seed} {what}");
         }
+    }
+}
+
+#[test]
+fn a_name_whose_number_cannot_go_up_still_gets_a_free_one() {
+    use crate::sync::{free_sheet_name, next_sheet_name};
+    let top = "a (18446744073709551615)";
+    assert_ne!(next_sheet_name(top), top);
+    assert_ne!(next_sheet_name("a (4294967295)"), "a (4294967295)");
+    // Two sheets that hold the name (and every name after it) already: still a name, and a free one.
+    let mut wb = base();
+    let names = [top.to_string(), next_sheet_name(top), "a (4294967295)".into(), "a (2)".into(), "a (3)".into()];
+    for (i, n) in names.iter().enumerate() {
+        let mut sh = gridcraft_model::Sheet::new(n.clone());
+        sh.sync_id = 10 + i as u64;
+        wb.sheets.push(Arc::new(sh));
+    }
+    let got = free_sheet_name(&wb, 99, top);
+    assert!(wb.sheets.iter().all(|s| !s.name.eq_ignore_ascii_case(&got)), "{got}");
+    assert!(got.chars().count() <= 31);
+}
+
+#[test]
+fn a_bad_edit_is_turned_down_by_everyone_and_the_room_goes_on() {
+    use crate::sync::{LineRef, SheetProp};
+    let mut room = Room::new(3);
+    room.clients[0].s.execute("range.setValues", json!({"range": "A1", "values": [[7]]})).expect("edit");
+    room.flush(0);
+    // Ops no editor makes: holes four billion lines long, a name Excel refuses, ids past the lease.
+    let bad = vec![
+        vec![Op::Lines { s: 1, rows: true, at: 0, count: 1, insert: false, holes: vec![(0, u32::MAX)], ids: LineRef::default() }],
+        vec![Op::Cells { s: 1, items: vec![] }, Op::Prop { s: 1, p: SheetProp::Name("a:b".into()) }],
+        vec![Op::Lines {
+            s: 1,
+            rows: true,
+            at: 0,
+            count: 1,
+            insert: false,
+            holes: vec![],
+            ids: LineRef { del: vec![(1, u32::MAX)], ..LineRef::default() },
+        }],
+    ];
+    for ops in bad {
+        let base = room.server.log.len() as u64;
+        room.server.log.push((usize::MAX, 0, base, ops));
+        room.server.bad.push(room.server.log.len() as u64);
+    }
+    room.clients[1].s.execute("range.setValues", json!({"range": "B1", "values": [[8]]})).expect("edit");
+    room.clients[2].s.execute("home.insertRows", json!({"rows": "1:1"})).expect("rows");
+    assert_converged(&mut room, 0);
+    for i in 0..3 {
+        let wb = room.clients[i].doc().sync_confirmed().expect("confirmed");
+        assert_eq!(wb.sheets[0].name, "Sheet1");
+        assert_eq!(wb.sheets[0].cells.get(CellRef::new(1, 0)).map(|c| c.value.clone()), Some(Value::Number(7.0)));
+        assert_eq!(wb.sheets[0].cells.get(CellRef::new(1, 1)).map(|c| c.value.clone()), Some(Value::Number(8.0)));
+    }
+}
+
+#[test]
+fn a_new_sheet_takes_only_its_shell_and_reused_line_ids_are_turned_down() {
+    use crate::sync::LineRef;
+    let mut room = Room::new(2);
+    // A shell with cells and a merge in it: they come as ops of their own, never with the shell.
+    let mut full = gridcraft_model::Sheet::new("X".to_string());
+    full.cells.set(CellRef::new(0, 0), gridcraft_model::Cell { value: Value::Number(5.0), ..Default::default() });
+    full.merges.push(gridcraft_core::RangeRef::new(CellRef::new(0, 0), CellRef::new(1, 1)));
+    let shell = serde_json::to_value(&full).expect("shell");
+    room.server.log.push((usize::MAX, 0, 0, vec![Op::SheetAdd { id: 50, after: Some(1), shell }]));
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "1:1"})).expect("rows");
+    room.settle();
+    // The same ids put in again, somewhere else: nobody takes it.
+    let Some(Op::Lines { ids, .. }) = room.server.log.iter().flat_map(|e| e.3.iter()).find(|o| matches!(o, Op::Lines { .. })).cloned() else {
+        panic!("no line edit")
+    };
+    let rev = room.server.log.len() as u64;
+    let again = Op::Lines { s: 1, rows: true, at: 1, count: 1, insert: true, holes: vec![], ids: LineRef { by: 7, n: 9, ..ids } };
+    room.server.log.push((usize::MAX, 0, rev, vec![again]));
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let wb = room.clients[i].doc().sync_confirmed().expect("confirmed");
+        let x = wb.sheets.iter().find(|s| s.sync_id == 50).expect("new sheet");
+        assert_eq!((x.cells.iter().count(), x.merges.len()), (0, 0));
+        // A2 (the 4 of the seed after the row put in at 1) is still on row 3.
+        assert_eq!(wb.sheets[0].cells.get(CellRef::new(2, 0)).map(|c| c.value.clone()), Some(Value::Number(4.0)));
     }
 }

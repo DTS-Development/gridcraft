@@ -257,8 +257,11 @@ pub(crate) fn host_name(id: SheetId) -> String {
 /// The name after `name` in Excel's way of naming a copy: `Name (2)`, `Name (3)`... (a name that
 /// already ends in ` (k)` goes on to `k + 1`), shortened so it fits in 31 characters.
 pub(crate) fn next_sheet_name(name: &str) -> String {
+    // The number stays in u32 and starts at 2 again past it, so the name always changes.
     let (base, k) = match name.strip_suffix(')').and_then(|x| x.rsplit_once(" (")) {
-        Some((b, d)) if !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => (b, d.parse::<u64>().map_or(2, |k| k.saturating_add(1))),
+        Some((b, d)) if !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => {
+            (b, d.parse::<u32>().ok().and_then(|k| k.checked_add(1)).filter(|k| *k >= 2).unwrap_or(2))
+        }
         _ => (name, 2),
     };
     let suffix = format!(" ({k})");
@@ -267,12 +270,19 @@ pub(crate) fn next_sheet_name(name: &str) -> String {
 }
 
 /// `name`, or the first name after it no sheet of `wb` but `own` has (see [`next_sheet_name`]).
-fn free_sheet_name(wb: &Workbook, own: SheetId, name: &str) -> String {
-    let mut name = name.to_string();
-    while wb.sheets.iter().any(|x| x.sync_id != own && x.name.eq_ignore_ascii_case(&name)) {
-        name = next_sheet_name(&name);
+/// The names tried are bounded: past them the sheet's id makes the name.
+pub(crate) fn free_sheet_name(wb: &Workbook, own: SheetId, name: &str) -> String {
+    let taken = |n: &str| wb.sheets.iter().any(|x| x.sync_id != own && x.name.eq_ignore_ascii_case(n));
+    let mut next = name.to_string();
+    for _ in 0..=wb.sheets.len() {
+        if !taken(&next) {
+            return next;
+        }
+        next = next_sheet_name(&next);
     }
-    name
+    let suffix = format!(" ({own})");
+    let keep = 31usize.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", name.chars().take(keep).collect::<String>().trim_end())
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +312,8 @@ pub struct SyncState {
     healed: Vec<String>,
     /// What the person should be told (status bar): taken with [`DocState::sync_take_notices`].
     notices: Vec<String>,
+    /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
+    rejected: Vec<String>,
 }
 
 /// Told to the person whose merge lost to one the server ordered first.
@@ -500,17 +512,20 @@ fn diff_sheet(old: &Workbook, old_ids: &Ids, o: &Sheet, new: &Workbook, new_ids:
 
 /// The sheet without what travels as registers.
 fn shell_of(sh: &Sheet) -> Json {
-    let mut s = Sheet::new(sh.name.clone());
-    s.name = sh.name.clone();
     let mut copy = sh.clone();
-    copy.cells = s.cells;
-    copy.rows.clear();
-    copy.cols.clear();
-    // The objects follow as ops of their own.
-    for kind in sync_obj::ALL {
-        kind.set_items(&mut copy, Vec::new());
-    }
+    strip_shell(&mut copy);
     serde_json::to_value(&copy).unwrap_or(Json::Null)
+}
+
+/// A sheet without what follows a new sheet as ops of its own: cells, rows, columns and objects.
+/// The receiver strips a shell the same way, whatever it carries.
+fn strip_shell(sh: &mut Sheet) {
+    sh.cells = Default::default();
+    sh.rows.clear();
+    sh.cols.clear();
+    for kind in sync_obj::ALL {
+        kind.set_items(sh, Vec::new());
+    }
 }
 
 /// What changed between `old` and `new`, as ops: sheets added, deleted and moved first, then the
@@ -675,6 +690,7 @@ fn apply_list_op(wb: &mut Workbook, op: &Op) {
             }
             wb.sheets.retain(|s| s.sync_id != FALLBACK);
             if let Ok(mut sh) = serde_json::from_value::<Sheet>(shell.clone()) {
+                strip_shell(&mut sh);
                 sh.sync_id = *id;
                 // Concurrent names are told apart by the transform; this keeps a name the author
                 // could not see taken from being given twice all the same.
@@ -892,6 +908,12 @@ fn apply_to_doc(
                     let pre = if *insert && lref.base != 0 && anchors.is_some() { Some(l.clone()) } else { None };
                     if *insert {
                         if lref.base != 0 {
+                            // Ids someone else's list holds already: taken by nobody (an editor hands
+                            // out each lease once), so the edit is turned down here and everywhere.
+                            if l.rank(lref.base).is_some() {
+                                log::warn!("sync: a line insert reuses ids the sheet has");
+                                continue;
+                            }
                             l.insert((lref.after != 0).then_some(lref.after), *at, lref.base, *count, lref.stamp(rev));
                             if l.rank(lref.base) != Some((*at, true)) {
                                 log::warn!("sync: line ids and positions disagree after an insert at {at}");
@@ -1234,6 +1256,7 @@ impl DocState {
             keys,
             healed: Vec::new(),
             notices: Vec::new(),
+            rejected: Vec::new(),
         }));
         Ok(())
     }
@@ -1257,11 +1280,13 @@ impl DocState {
     }
 
     /// A command just inserted or deleted lines (rows when `rows`): reported so the other clients
-    /// replay it instead of seeing every moved cell.
+    /// replay it instead of seeing every moved cell. The stand-in sheet left when every sheet is
+    /// deleted is not shared (nor are its cells).
     pub(crate) fn sync_log_lines(&mut self, sheet: usize, rows: bool, at: u32, count: u32, insert: bool) {
         let s = self.wb.sheets.get(sheet).map_or(0, |s| s.sync_id);
         if let Some(st) = self.sync.as_mut()
             && s != 0
+            && s != FALLBACK
         {
             // The ids the edit carries, and the local list with them.
             // `n` counts up across all my edits (the id lease does), so it orders them.
@@ -1448,6 +1473,12 @@ impl DocState {
         }
     }
 
+    /// The edits of others turned down since the last call (`rev: why`), for the host's log (see
+    /// [`crate::sync_check`]).
+    pub fn sync_take_rejected(&mut self) -> Vec<String> {
+        self.sync.as_mut().map(|st| std::mem::take(&mut st.rejected)).unwrap_or_default()
+    }
+
     /// What the person should be told since the last call (the status bar shows it).
     pub fn sync_take_notices(&mut self) -> Vec<String> {
         self.sync.as_mut().map(|st| std::mem::take(&mut st.notices)).unwrap_or_default()
@@ -1514,6 +1545,18 @@ impl DocState {
                     if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = o { Some((*s, *key)) } else { None }
                 })
                 .collect();
+            // An entry with an op that fails the checks is taken in with none (every editor turns
+            // the same ones down, so the room stays in step and goes on).
+            let emptied;
+            let entry = match crate::sync_check::check_ops(&entry.ops) {
+                Ok(()) => entry,
+                Err(e) => {
+                    log::warn!("sync: an edit ordered {} was turned down: {e}", entry.rev);
+                    st.rejected.push(format!("{}: {e}", entry.rev));
+                    emptied = Entry { rev: entry.rev, base: entry.base, own: entry.own, ops: Vec::new() };
+                    &emptied
+                }
+            };
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {

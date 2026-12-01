@@ -23,6 +23,7 @@ pub mod sample;
 pub mod selection;
 pub mod sync;
 mod sync_anchor;
+pub mod sync_check;
 #[allow(dead_code)] // used from the next step on
 mod sync_ids;
 mod sync_obj;

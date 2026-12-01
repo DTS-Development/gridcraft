@@ -335,7 +335,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Workboo
         let key = (im.id, im.data.len());
         let mut cache = TEXTURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !cache.contains_key(&key)
-            && let Ok(img) = image::load_from_memory(&im.data)
+            && let Some(img) = decode_limited(&im.data)
         {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -532,4 +532,16 @@ pub fn hit(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Option<(&'static s
         }
     }
     None
+}
+
+/// A picture decoded within bounds (16384 pixels a side, 256 MiB, room for an 8192 × 8192 picture
+/// decoded to RGBA): a picture another editor puts in is not trusted to be small.
+fn decode_limited(data: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
 }

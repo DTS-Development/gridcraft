@@ -169,6 +169,16 @@ impl Workbook {
     /// Validates a sheet name like Excel: 1–31 chars, none of `: \ / ? * [ ]`, not starting or
     /// ending with `'`, unique (case-insensitive) unless it is `except`'s own name.
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        Self::sheet_name_rules(name)?;
+        if let Some(i) = self.sheet_index(name)
+            && Some(i) != except
+        {
+            return Err("That name is already taken. Try a different one.".into());
+        }
+        Ok(())
+    }
+    /// The rules of [`Workbook::check_sheet_name`] that don't depend on the other sheets.
+    pub fn sheet_name_rules(name: &str) -> Result<(), String> {
         let n = name.chars().count();
         if n == 0 {
             return Err("A sheet name can't be blank.".into());
@@ -184,11 +194,6 @@ impl Workbook {
         }
         if name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
-        }
-        if let Some(i) = self.sheet_index(name)
-            && Some(i) != except
-        {
-            return Err("That name is already taken. Try a different one.".into());
         }
         Ok(())
     }

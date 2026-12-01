@@ -1,0 +1,211 @@
+//! The checks an op from another editor passes before it is taken in. The server orders ops and
+//! does not read them, so an op may be anything that parses: one with a span past the grid, holes
+//! out of order, or a run of ids four billion long would stall or crash every editor in the room.
+//!
+//! The checks read the op alone (no document state), so every editor turns the same ops down. An
+//! entry with an op that fails is taken in with no ops (see [`crate::DocState::sync_apply`]): its
+//! server order still counts, so the room goes on, and a saved copy never stops before it.
+
+use gridcraft_core::{MAX_COLS, MAX_ROWS};
+
+use crate::sync::{FALLBACK, LineRef, Op, SheetId, SheetProp, WireLine};
+use crate::sync_anchor;
+use crate::sync_obj::ObjEdit;
+
+/// Sheet ids, keys and leases stay below this (a line id holds a sheet id in 40 bits, see
+/// [`crate::sync_ids::initial_id`]; the server hands ids out below 2^53).
+pub const MAX_ID: u64 = 1 << 40;
+
+/// The most a position or a count may be on the wire. Above the grid: an edit moved over other
+/// edits can stand past its end (the grid drops it when applied); far below `u32::MAX`, so the
+/// sums the transform makes do not wrap.
+pub const MAX_WIRE: u32 = 1 << 24;
+
+/// Whether every op of an entry may be taken in.
+pub fn check_ops(ops: &[Op]) -> Result<(), String> {
+    ops.iter().try_for_each(check_op)
+}
+
+/// Whether `op` may be taken in (see the module comment).
+pub fn check_op(op: &Op) -> Result<(), String> {
+    match op {
+        Op::Cells { s, items } => {
+            sheet(*s)?;
+            items.iter().try_for_each(|(r, c, _)| pos(*r, "row").and(pos(*c, "column")))
+        }
+        Op::Row { s, i, line } | Op::Col { s, i, line } => {
+            sheet(*s)?;
+            pos(*i, "line")?;
+            line.as_ref().map_or(Ok(()), wire_line)
+        }
+        Op::Prop { s, p } => {
+            sheet(*s)?;
+            prop(p)
+        }
+        Op::Lines { s, at, count, insert, holes, ids, .. } => {
+            sheet(*s)?;
+            lines(*at, *count, *insert, holes, ids)
+        }
+        Op::SheetAdd { id, after, shell } => {
+            sheet(*id)?;
+            if let Some(a) = after {
+                sheet(*a)?;
+            }
+            let name = shell.get("name").and_then(|v| v.as_str()).ok_or("a new sheet has no name")?;
+            sheet_name(name)
+        }
+        Op::SheetDelete { id } => sheet(*id),
+        Op::SheetMove { id, after } => {
+            sheet(*id)?;
+            after.map_or(Ok(()), sheet)
+        }
+        Op::Obj { s, kind, edit, .. } => {
+            sheet(*s)?;
+            if let ObjEdit::Put { ends, .. } = edit
+                && sync_anchor::is_float_kind(*kind)
+                && ends.len() >= 6
+            {
+                // A floating object's offsets in its corner cells, as f32 bits.
+                for e in &ends[4..6] {
+                    let v = u32::try_from(*e).map(f32::from_bits).map_err(|_| "an object offset is not a number")?;
+                    finite(v, "an object offset")?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn sheet(id: SheetId) -> Result<(), String> {
+    if id == 0 || id == FALLBACK || id >= MAX_ID { Err(format!("bad sheet id {id}")) } else { Ok(()) }
+}
+
+fn pos(v: u32, what: &str) -> Result<(), String> {
+    if v >= MAX_WIRE { Err(format!("a {what} past the grid: {v}")) } else { Ok(()) }
+}
+
+fn finite(v: f32, what: &str) -> Result<(), String> {
+    if v.is_finite() && v >= 0.0 { Ok(()) } else { Err(format!("{what} is not a size: {v}")) }
+}
+
+fn wire_line(l: &WireLine) -> Result<(), String> {
+    l.size.map_or(Ok(()), |v| finite(v, "a line size"))
+}
+
+fn prop(p: &SheetProp) -> Result<(), String> {
+    match p {
+        SheetProp::Name(n) => sheet_name(n),
+        SheetProp::Freeze(Some((r, c))) if *r > MAX_ROWS || *c > MAX_COLS => Err("a freeze past the grid".into()),
+        SheetProp::ColWidth(v) | SheetProp::RowHeight(v) => finite(*v, "a default size"),
+        _ => Ok(()),
+    }
+}
+
+/// The rules a sheet name keeps (a name already taken is told apart by the editors, see
+/// [`crate::sync::next_sheet_name`]).
+pub fn sheet_name(name: &str) -> Result<(), String> {
+    gridcraft_model::Workbook::sheet_name_rules(name)
+}
+
+/// A line edit: the span, the holes in it (sorted, apart, inside it) and the ids it carries.
+fn lines(at: u32, count: u32, insert: bool, holes: &[(u32, u32)], ids: &LineRef) -> Result<(), String> {
+    pos(at, "line")?;
+    if count > MAX_WIRE || at.checked_add(count).is_none_or(|e| e > MAX_WIRE) {
+        return Err(format!("a line span past the grid: {at} + {count}"));
+    }
+    if insert && !holes.is_empty() {
+        return Err("an insert with holes".into());
+    }
+    let mut from = 0u32;
+    for &(off, len) in holes {
+        let end = off.checked_add(len).filter(|e| len > 0 && off >= from && *e <= count).ok_or("holes out of order or past the span")?;
+        from = end;
+    }
+    if ids.base != 0 && (ids.base >> 63 != 1 || ids.base & ((1 << 22) - 1) != 0 || (ids.base >> 22) & ((1 << 41) - 1) >= MAX_ID) {
+        return Err("a line id lease of the wrong form".into());
+    }
+    if insert && !ids.del.is_empty() {
+        return Err("an insert that deletes ids".into());
+    }
+    let mut total = 0u64;
+    for &(first, len) in &ids.del {
+        if len == 0 || first.checked_add(u64::from(len)).is_none() {
+            return Err("a deleted id run of the wrong form".into());
+        }
+        total += u64::from(len);
+    }
+    // Not bounded by `count`: a delete moved over another one keeps the ids the author saw, the
+    // lines already gone included. The author never sees more lines than an axis has.
+    if total > u64::from(crate::sync_ids::AXIS_LEN) {
+        return Err("more deleted ids than an axis has".into());
+    }
+    if ids.by >= MAX_ID || ids.n >= MAX_ID {
+        return Err("an edit count out of range".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lines(at: u32, count: u32, insert: bool, holes: Vec<(u32, u32)>, ids: LineRef) -> Op {
+        Op::Lines { s: 1, rows: true, at, count, insert, holes, ids }
+    }
+    fn del(runs: Vec<(u64, u32)>) -> LineRef {
+        LineRef { del: runs, ..LineRef::default() }
+    }
+
+    #[test]
+    fn holes_must_be_sorted_apart_and_inside_the_span() {
+        let ok = |h: Vec<(u32, u32)>| check_op(&lines(0, 10, false, h, LineRef::default())).is_ok();
+        assert!(ok(vec![(0, 2), (4, 6)]));
+        assert!(!ok(vec![(0, u32::MAX)]));
+        assert!(!ok(vec![(4, 2), (0, 2)]));
+        assert!(!ok(vec![(0, 3), (2, 2)]));
+        assert!(!ok(vec![(3, 0)]));
+        assert!(!ok(vec![(9, 2)]));
+        assert!(!ok(vec![(u32::MAX, 2)]));
+        assert!(check_op(&lines(0, 3, true, vec![(0, 1)], LineRef::default())).is_err());
+    }
+
+    #[test]
+    fn spans_and_ids_stay_in_range() {
+        assert!(check_op(&lines(5, 3, false, vec![], del(vec![(7, 3)]))).is_ok());
+        assert!(check_op(&lines(u32::MAX, 1, true, vec![], LineRef::default())).is_err());
+        assert!(check_op(&lines(1, u32::MAX, true, vec![], LineRef::default())).is_err());
+        assert!(check_op(&lines(MAX_WIRE - 1, 2, true, vec![], LineRef::default())).is_err());
+        assert!(check_op(&lines(0, 1, false, vec![], del(vec![(1, u32::MAX)]))).is_err());
+        assert!(check_op(&lines(0, 1, false, vec![], del(vec![(1, 4), (9, 4)]))).is_ok());
+        assert!(check_op(&lines(0, 1, false, vec![], del(vec![(u64::MAX, 2)]))).is_err());
+        assert!(check_op(&lines(0, 1, false, vec![], del(vec![(4, 0)]))).is_err());
+        let base = |b: u64| check_op(&lines(0, 1, true, vec![], LineRef { base: b, ..LineRef::default() })).is_ok();
+        assert!(base((1 << 63) | (5 << 22)));
+        assert!(!base(u64::MAX));
+        assert!(!base(5 << 22));
+        assert!(!base((1 << 63) | (5 << 22) | 1));
+    }
+
+    #[test]
+    fn sheets_names_and_sizes_keep_the_rules() {
+        assert!(check_op(&Op::SheetDelete { id: 0 }).is_err());
+        assert!(check_op(&Op::SheetDelete { id: FALLBACK }).is_err());
+        assert!(check_op(&Op::SheetMove { id: 2, after: Some(MAX_ID) }).is_err());
+        let name = |n: &str| check_op(&Op::Prop { s: 1, p: SheetProp::Name(n.into()) }).is_ok();
+        assert!(name("Plan (2)"));
+        for bad in ["", "a:b", "x".repeat(40).as_str(), "'a", "History"] {
+            assert!(!name(bad), "{bad}");
+        }
+        let add = |shell| check_op(&Op::SheetAdd { id: 3, after: None, shell }).is_ok();
+        assert!(add(json!({"name": "New"})));
+        assert!(!add(json!({"name": "a/b"})));
+        assert!(!add(json!({})));
+        assert!(check_op(&Op::Prop { s: 1, p: SheetProp::ColWidth(f32::NAN) }).is_err());
+        assert!(check_op(&Op::Prop { s: 1, p: SheetProp::RowHeight(-1.0) }).is_err());
+        assert!(check_op(&Op::Prop { s: 1, p: SheetProp::Freeze(Some((MAX_ROWS + 1, 0))) }).is_err());
+        let line = WireLine { size: Some(f32::INFINITY), hidden: false, outline: 0, collapsed: false, custom: true, style: None };
+        assert!(check_op(&Op::Row { s: 1, i: 0, line: Some(line) }).is_err());
+        assert!(check_op(&Op::Cells { s: 1, items: vec![(u32::MAX, 0, None)] }).is_err());
+    }
+}

@@ -202,27 +202,50 @@ impl LineIds {
     /// Marks the lines dead by the edit `by`. Ids that are not here are left alone, and so are
     /// lines that are dead already (the first delete is the one they died of).
     pub fn delete_ids(&mut self, ids: &[(u64, u32)], by: Stamp) {
-        for &(first, len) in ids {
-            let (mut id, mut left) = (first, len);
-            while left > 0 {
-                let Some(spot) = self.spot_of(id) else {
-                    id += 1;
-                    left -= 1;
-                    continue;
-                };
-                let n = (self.runs[spot.0].len - spot.1).min(left);
-                if self.runs[spot.0].alive {
-                    let at = self.cut(spot);
-                    if self.runs[at].len > n {
-                        self.cut((at, n));
-                    }
-                    self.runs[at].alive = false;
-                    self.runs[at].death = by;
-                }
-                id += u64::from(n);
-                left -= n;
+        // The runs of ids sorted and joined, so each run of the list is matched in one pass (an
+        // id that is not here costs nothing, however long its run).
+        let mut spans: Vec<(u64, u64)> = ids.iter().filter(|r| r.1 > 0).map(|&(first, len)| (first, first.saturating_add(u64::from(len)))).collect();
+        spans.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (a, b) in spans {
+            match joined.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => joined.push((a, b)),
             }
         }
+        if joined.is_empty() {
+            return;
+        }
+        let mut out: Vec<Run> = Vec::with_capacity(self.runs.len() + 2 * joined.len());
+        for r in self.runs.drain(..) {
+            let end = r.id.saturating_add(u64::from(r.len));
+            let mut k = joined.partition_point(|x| x.1 <= r.id);
+            if !r.alive || k == joined.len() || joined[k].0 >= end {
+                out.push(r);
+                continue;
+            }
+            let mut at = r.id;
+            let piece = |from: u64, to: u64, dead: bool| Run {
+                id: from,
+                len: (to - from) as u32,
+                alive: !dead,
+                death: if dead { by } else { r.death },
+                ..r.clone()
+            };
+            while k < joined.len() && joined[k].0 < end {
+                let (a, b) = (joined[k].0.max(at), joined[k].1.min(end));
+                if a > at {
+                    out.push(piece(at, a, false));
+                }
+                out.push(piece(a, b, true));
+                at = b;
+                k += 1;
+            }
+            if at < end {
+                out.push(piece(at, end, false));
+            }
+        }
+        self.runs = out;
         self.compact();
     }
 
@@ -461,5 +484,25 @@ mod tests {
         p.insert(Some(id(1)), 2, 100, 1, Stamp { rev: PENDING + 2, ..b(2) });
         p.delete_ids(&[(id(3), 1)], Stamp { rev: PENDING + 3, ..b(3) });
         assert_eq!(p.resolve(id(3), true), Some(2));
+    }
+
+    #[test]
+    fn a_long_run_of_unknown_ids_is_passed_in_one_step() {
+        let mut l = ids();
+        l.insert(Some(id(1)), 2, 1 << 63, 3, me(1, 1));
+        // Four billion ids, none of them here but a few: done at once, not one id at a time (it
+        // took seconds that way, and minutes with a few such runs).
+        l.delete_ids(&[(1, u32::MAX), (id(4), 2), ((1 << 63) + 1, 1)], me(2, 2));
+        assert_eq!((l.rank(id(4)), l.rank(id(5)), l.rank(id(6))), (Some((6, false)), Some((6, false)), Some((6, true))));
+        assert_eq!(l.rank((1 << 63) + 1), Some((3, false)));
+        assert_eq!(l.alive_runs()[..3], [(id(0), 2), (1 << 63, 1), ((1 << 63) + 2, 1)]);
+        // Runs of ids out of order and overlapping each other do the same as one by one.
+        let mut a = ids();
+        let mut b = ids();
+        a.delete_ids(&[(id(9), 3), (id(2), 4), (id(4), 2)], me(1, 1));
+        for r in [(id(9), 3), (id(2), 4), (id(4), 2)] {
+            b.delete_ids(&[r], me(1, 1));
+        }
+        assert_eq!(a, b);
     }
 }

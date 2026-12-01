@@ -117,13 +117,13 @@ fn with_sheet_name(op: &Op, name: String) -> Op {
 }
 
 fn map_insert(i: u32, at: u32, n: u32) -> u32 {
-    if i >= at { i + n } else { i }
+    if i >= at { i.saturating_add(n) } else { i }
 }
 
 fn map_delete(i: u32, at: u32, n: u32) -> Option<u32> {
     if i < at {
         Some(i)
-    } else if i >= at + n {
+    } else if i >= at.saturating_add(n) {
         Some(i - n)
     } else {
         None
@@ -321,7 +321,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     if both && by_ids_side.is_none() {
                         // Only the neighbour the two share is replaced by the other's line.
                         if a == *xa + count && ids.after == by_ids.after {
-                            ids.after = by_ids.base + u64::from(count) - 1;
+                            ids.after = (by_ids.base + u64::from(count)).saturating_sub(1);
                         }
                     }
                     Op::Lines { s: *xs, rows, at: a, count: n, insert: *xi, holes: h, ids }
@@ -366,12 +366,12 @@ fn deleted_runs(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut from = 0;
     for &(off, len) in holes {
         if off > from {
-            out.push((at + from, off - from));
+            out.push((at.saturating_add(from), off - from));
         }
-        from = off + len;
+        from = off.saturating_add(len);
     }
     if count > from {
-        out.push((at + from, count - from));
+        out.push((at.saturating_add(from), count - from));
     }
     out
 }
@@ -390,7 +390,7 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
     match (x_insert, by_insert) {
         (true, true) => {
             // Two inserts at one index: the later-ordered one goes first (stays at `a`).
-            let a2 = if p < a || (p == a && !x_later) { a + m } else { a };
+            let a2 = if p < a || (p == a && !x_later) { a.saturating_add(m) } else { a };
             vec![(a2, n, vec![])]
         }
         (true, false) => {
@@ -399,9 +399,9 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
         }
         (false, true) => {
             if p < a {
-                return vec![(a + m, n, xh)];
+                return vec![(a.saturating_add(m), n, xh)];
             }
-            if p > a + n {
+            if p > a.saturating_add(n) {
                 return vec![(a, n, xh)];
             }
             // New lines inside or touching the span stand as holes in it, and the delete goes
@@ -409,34 +409,34 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
             let q = p - a;
             let mut holes: Vec<(u32, u32)> = Vec::new();
             for (off, len) in xh {
-                if off + len <= q {
+                if off.saturating_add(len) <= q {
                     holes.push((off, len));
                 } else if off >= q {
-                    holes.push((off + m, len));
+                    holes.push((off.saturating_add(m), len));
                 } else {
                     holes.push((off, q - off));
-                    holes.push((q + m, off + len - q));
+                    holes.push((q.saturating_add(m), off.saturating_add(len) - q));
                 }
             }
             holes.push((q, m));
-            vec![(a, n + m, merge_runs(holes))]
+            vec![(a, n.saturating_add(m), merge_runs(holes))]
         }
         (false, false) => {
             let gone = deleted_runs(p, m, &bh);
-            let (lo, hi) = (a - removed_below(&gone, a), a + n - removed_below(&gone, a + n));
+            let (lo, hi) = (a - removed_below(&gone, a), a.saturating_add(n) - removed_below(&gone, a.saturating_add(n)));
             // The lines this delete still has to remove, where they stand after `by`.
             let mut left: Vec<(u32, u32)> = Vec::new();
             for (s, l) in deleted_runs(a, n, &xh) {
                 let mut at = s;
-                let end = s + l;
+                let end = s.saturating_add(l);
                 for &(gs, gl) in &gone {
-                    if gs >= end || gs + gl <= at {
+                    if gs >= end || gs.saturating_add(gl) <= at {
                         continue;
                     }
                     if gs > at {
                         left.push((at, gs - at));
                     }
-                    at = (gs + gl).min(end).max(at);
+                    at = gs.saturating_add(gl).min(end).max(at);
                 }
                 if at < end {
                     left.push((at, end - at));
@@ -453,7 +453,7 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
                 if s > from {
                     holes.push((from - lo, s - from));
                 }
-                from = s + l;
+                from = s.saturating_add(l);
             }
             if hi > from {
                 holes.push((from - lo, hi - from));
@@ -470,7 +470,7 @@ fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
     for (s, l) in runs {
         match out.last_mut() {
-            Some(last) if last.0 + last.1 >= s => last.1 = (last.0 + last.1).max(s + l) - last.0,
+            Some(last) if last.0.saturating_add(last.1) >= s => last.1 = last.0.saturating_add(last.1).max(s.saturating_add(l)) - last.0,
             _ => out.push((s, l)),
         }
     }
