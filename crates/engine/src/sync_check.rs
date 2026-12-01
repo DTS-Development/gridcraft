@@ -97,6 +97,18 @@ fn prop(p: &SheetProp) -> Result<(), String> {
         SheetProp::Name(n) => sheet_name(n),
         SheetProp::Freeze(Some((r, c))) if *r > MAX_ROWS || *c > MAX_COLS => Err("a freeze past the grid".into()),
         SheetProp::ColWidth(v) | SheetProp::RowHeight(v) => finite(*v, "a default size"),
+        SheetProp::PrintArea(Some(r)) => {
+            pos(r.start.row, "row").and(pos(r.end.row, "row")).and(pos(r.start.col, "column")).and(pos(r.end.col, "column"))
+        }
+        SheetProp::Print(p) => {
+            p.margins.iter().try_for_each(|v| finite(*v, "a margin"))?;
+            let lines = [p.title_rows, p.title_cols].into_iter().flatten().flat_map(|(a, b)| [a, b]);
+            lines.chain(p.row_breaks.iter().copied()).chain(p.col_breaks.iter().copied()).try_for_each(|v| pos(v, "line"))?;
+            if p.row_breaks.len() + p.col_breaks.len() > crate::sync_ids::AXIS_LEN as usize {
+                return Err("too many page breaks".into());
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

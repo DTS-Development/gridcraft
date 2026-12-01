@@ -32,7 +32,7 @@ use craft_collab_ot::client::{Batch, Entry, SyncClient};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Cell, Color, Formula, LineInfo, Sheet, Style, Visibility, Workbook};
+use gridcraft_model::{Cell, Color, Formula, LineInfo, PrintSettings, Sheet, SheetProtection, Style, Visibility, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -92,6 +92,11 @@ pub enum SheetProp {
     Rtl(bool),
     ColWidth(f32),
     RowHeight(f32),
+    /// The print area: a range of the sheet, so line edits move it (see [`crate::sync_xform`]).
+    PrintArea(Option<RangeRef>),
+    /// The rest of the page setup (titles, margins, breaks, header and footer): no line edit moves it.
+    Print(Box<PrintSettings>),
+    Protection(Option<Box<SheetProtection>>),
 }
 
 impl SheetProp {
@@ -108,6 +113,9 @@ impl SheetProp {
             SheetProp::Rtl(_) => 8,
             SheetProp::ColWidth(_) => 9,
             SheetProp::RowHeight(_) => 10,
+            SheetProp::PrintArea(_) => 11,
+            SheetProp::Print(_) => 12,
+            SheetProp::Protection(_) => 13,
         }
     }
     fn read(sh: &Sheet) -> Vec<SheetProp> {
@@ -123,6 +131,9 @@ impl SheetProp {
             SheetProp::Rtl(sh.right_to_left),
             SheetProp::ColWidth(sh.default_col_width),
             SheetProp::RowHeight(sh.default_row_height),
+            SheetProp::PrintArea(sh.print.print_area),
+            SheetProp::Print(Box::new(PrintSettings { print_area: None, ..sh.print.clone() })),
+            SheetProp::Protection(sh.protection.clone().map(Box::new)),
         ]
     }
     fn write(&self, sh: &mut Sheet) {
@@ -138,6 +149,9 @@ impl SheetProp {
             SheetProp::Rtl(v) => sh.right_to_left = *v,
             SheetProp::ColWidth(v) => sh.default_col_width = *v,
             SheetProp::RowHeight(v) => sh.default_row_height = *v,
+            SheetProp::PrintArea(v) => sh.print.print_area = *v,
+            SheetProp::Print(v) => sh.print = PrintSettings { print_area: sh.print.print_area, ..(**v).clone() },
+            SheetProp::Protection(v) => sh.protection = v.as_deref().cloned(),
         }
     }
 }
@@ -878,7 +892,11 @@ fn apply_to_doc(
                 flush(d, &mut run, &mut t);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let name = free_sheet_name(&d.wb, *s, name);
-                let r = crate::cmd::commit(d, |cx| crate::cmd::sheet::rename_sheet_core(cx, si, &name));
+                let r = crate::cmd::commit(d, |cx| {
+                    // The formulas it rewrites may be on a protected sheet: the author was allowed the rename.
+                    cx.protection_checked = true;
+                    crate::cmd::sheet::rename_sheet_core(cx, si, &name)
+                });
                 if let Err(e) = r {
                     log::warn!("sync: a replayed rename failed: {e}");
                 }

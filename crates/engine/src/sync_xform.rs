@@ -145,6 +145,21 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 
 #[allow(clippy::too_many_arguments)]
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
+    // The print area moves as the replay moves it (a delete with holes: the span goes, then the
+    // lines that stand come back at its start); one whose lines all go is cleared, not dropped.
+    if let Op::Prop { s: xs, p: SheetProp::PrintArea(Some(r)) } = x
+        && *xs == s
+    {
+        let axis = if rows { Axis::Rows } else { Axis::Cols };
+        let map = crate::cmd::sheet::map_range;
+        let held: u32 = holes.iter().map(|h| h.1).sum();
+        let moved = if holes.is_empty() {
+            map(*r, &if insert { Edit::Insert { axis, at, count } } else { Edit::Delete { axis, at, count } })
+        } else {
+            map(*r, &Edit::Delete { axis, at, count }).and_then(|r| map(r, &Edit::Insert { axis, at, count: held }))
+        };
+        return vec![Op::Prop { s, p: SheetProp::PrintArea(moved) }];
+    }
     // A change to something other than where a range object is stands whether or not the range
     // goes: the object may only be hidden (its ends are ids), and the change must reach it.
     if let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props: Some(p), ends } } = x

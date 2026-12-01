@@ -162,6 +162,7 @@ fn normalized(wb: &Workbook) -> String {
             continue;
         }
         out.push(format!("sheet {} {:?} freeze {:?}", sh.sync_id, sh.name, sh.freeze));
+        out.push(format!("  print {:?} protected {}", sh.print, sh.protection.is_some()));
         for (at, c) in sh.cells.iter() {
             let f = c.formula.as_ref().map(|f| format!("={}{:?}", f.text, f.array));
             let v = if f.is_some() { String::new() } else { format!("{:?}", c.value) };
@@ -589,7 +590,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(26) {
+    match rng.below(29) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -663,6 +664,13 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
                 sh.cell_pictures.insert(at, Arc::new(gridcraft_model::CellPicture { data: vec![tag, 1, 2], mime: "image/png".into(), alt: format!("p{tag}") }));
             }
+        }
+        // Sheet settings that are not cells: the print area moves with lines, the rest does not.
+        26 => drop(c.s.execute("pageLayout.printArea", json!({"range": format!("{}:{}", cell(rng), cell(rng)), "clear": rng.below(4) == 0}))),
+        27 => drop(c.s.execute("pageLayout.orientation", json!({"orientation": if rng.below(2) == 0 { "landscape" } else { "portrait" }}))),
+        28 => {
+            let on = c.doc().wb.active().is_some_and(|sh| sh.protection.is_some());
+            drop(c.s.execute(if on { "review.unprotectSheet" } else { "review.protectSheet" }, json!({})));
         }
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
@@ -1356,5 +1364,58 @@ fn a_new_sheet_takes_only_its_shell_and_reused_line_ids_are_turned_down() {
         assert_eq!((x.cells.iter().count(), x.merges.len()), (0, 0));
         // A2 (the 4 of the seed after the row put in at 1) is still on row 3.
         assert_eq!(wb.sheets[0].cells.get(CellRef::new(2, 0)).map(|c| c.value.clone()), Some(Value::Number(4.0)));
+    }
+}
+
+#[test]
+fn print_settings_and_protection_of_a_sheet_travel_and_the_print_area_follows_lines() {
+    let mut room = Room::new(2);
+    let c0 = &mut room.clients[0].s;
+    c0.execute("pageLayout.printArea", json!({"range": "B3:D6"})).expect("area");
+    c0.execute("pageLayout.orientation", json!({"orientation": "landscape"})).expect("orientation");
+    c0.execute("review.protectSheet", json!({})).expect("protect");
+    // At the same time the other one puts rows in above the area.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "1:2"})).expect("rows");
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        for wb in [(*d.wb).clone(), d.sync_confirmed().expect("confirmed")] {
+            let sh = &wb.sheets[0];
+            assert_eq!(sh.print.print_area.map(|r| r.a1()), Some("B5:D8".to_string()), "client {i}");
+            assert_eq!(sh.print.orientation, gridcraft_model::Orientation::Landscape, "client {i}");
+            assert!(sh.protection.is_some(), "client {i}");
+        }
+    }
+    // A print area whose lines are deleted at the same time goes, as in a plain sheet.
+    room.clients[0].s.execute("review.unprotectSheet", json!({})).expect("unprotect");
+    room.settle();
+    assert!(room.clients[1].doc().wb.sheets[0].protection.is_none());
+    room.clients[1].s.execute("pageLayout.printArea", json!({"range": "A20:B21"})).expect("area");
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "19:23"})).expect("rows");
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets[0].print.print_area, None, "client {i}");
+        assert_eq!(d.sync_confirmed().expect("confirmed").sheets[0].print.print_area, None, "client {i}");
+    }
+}
+
+#[test]
+fn a_rename_reaches_formulas_on_a_protected_sheet() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    s.execute("cell.set", json!({"cell": "A1", "sheet": 0, "input": "=Sheet2!A1+1"})).expect("formula");
+    let mut wb = (*s.doc().expect("doc").wb).clone();
+    wb.active_sheet = 0;
+    let mut room = Room::with(wb, 2);
+    // Protected at the same time as the rename: the renamer was allowed it.
+    room.clients[0].s.execute("review.protectSheet", json!({})).expect("protect");
+    room.clients[1].s.execute("sheet.rename", json!({"sheet": 1, "name": "Data"})).expect("rename");
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets[1].name, "Data", "client {i}");
+        assert!(d.sync_healed().is_empty(), "client {i}: {:?}", d.sync_healed());
     }
 }
