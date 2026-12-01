@@ -61,6 +61,15 @@ pub fn check_op(op: &Op) -> Result<(), String> {
         }
         Op::Obj { s, kind, edit, .. } => {
             sheet(*s)?;
+            if let ObjEdit::Put { sizes, .. } = edit
+                && !sizes.is_empty()
+            {
+                // The author's sizes of the lines under a floating object: no more than two axes have.
+                if !sync_anchor::is_float_kind(*kind) || sizes.len() > 2 * crate::sync_ids::AXIS_LEN as usize {
+                    return Err("line sizes on an object that has none, or too many".into());
+                }
+                sizes.iter().try_for_each(|(_, b)| finite(f32::from_bits(*b), "a line size"))?;
+            }
             if let ObjEdit::Put { ends, .. } = edit
                 && sync_anchor::is_float_kind(*kind)
                 && ends.len() >= 6
@@ -219,5 +228,10 @@ mod tests {
         let line = WireLine { size: Some(f32::INFINITY), hidden: false, outline: 0, collapsed: false, custom: true, style: None };
         assert!(check_op(&Op::Row { s: 1, i: 0, line: Some(line) }).is_err());
         assert!(check_op(&Op::Cells { s: 1, items: vec![(u32::MAX, 0, None)] }).is_err());
+        let put = |kind, sizes| check_op(&Op::Obj { s: 1, kind, key: 5, edit: ObjEdit::Put { item: json!({}), props: None, ends: vec![], sizes } }).is_ok();
+        assert!(put(crate::sync_obj::ObjKind::Chart, vec![(7, 20f32.to_bits())]));
+        assert!(!put(crate::sync_obj::ObjKind::Chart, vec![(7, f32::NAN.to_bits())]));
+        assert!(!put(crate::sync_obj::ObjKind::Chart, vec![(7, (-1f32).to_bits())]));
+        assert!(!put(crate::sync_obj::ObjKind::Merge, vec![(7, 20f32.to_bits())]));
     }
 }

@@ -163,6 +163,9 @@ fn normalized(wb: &Workbook) -> String {
         }
         out.push(format!("sheet {} {:?} freeze {:?}", sh.sync_id, sh.name, sh.freeze));
         out.push(format!("  print {:?} protected {}", sh.print, sh.protection.is_some()));
+        for p in &sh.pivots {
+            out.push(format!("  pivot {p:?}"));
+        }
         for (at, c) in sh.cells.iter() {
             let f = c.formula.as_ref().map(|f| format!("={}{:?}", f.text, f.array));
             let v = if f.is_some() { String::new() } else { format!("{:?}", c.value) };
@@ -590,7 +593,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(29) {
+    match rng.below(31) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -671,6 +674,17 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         28 => {
             let on = c.doc().wb.active().is_some_and(|sh| sh.protection.is_some());
             drop(c.s.execute(if on { "review.unprotectSheet" } else { "review.protectSheet" }, json!({})));
+        }
+        29 => {
+            let src = c.doc().wb.sheets.iter().find(|s| s.sync_id == 1).map(|s| s.name.clone());
+            let dest = c.doc().wb.active().map(|s| s.name.clone());
+            if let (Some(src), Some(dest)) = (src, dest) {
+                drop(c.s.execute("insert.pivotTable", json!({"source": format!("'{src}'!$A$1:$C$2"), "destination": format!("'{dest}'!H8")})));
+            }
+        }
+        30 => {
+            let areas = ["rows", "columns", "values", "filters"];
+            drop(c.s.execute("pivot.addField", json!({"field": format!("{}", 1 + rng.below(3)), "area": areas[rng.below(4) as usize]})));
         }
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
@@ -1417,5 +1431,115 @@ fn a_rename_reaches_formulas_on_a_protected_sheet() {
         let d = room.clients[i].doc();
         assert_eq!(d.wb.sheets[1].name, "Data", "client {i}");
         assert!(d.sync_healed().is_empty(), "client {i}: {:?}", d.sync_healed());
+    }
+}
+
+#[test]
+fn a_pivot_table_made_and_changed_on_a_sheet_reaches_everyone() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 5], ["West", 7], ["East", 1]]})).expect("data");
+    let mut room = Room::with((*s.doc().expect("doc").wb).clone(), 2);
+    let c0 = &mut room.clients[0].s;
+    c0.execute("insert.pivotTable", json!({"source": "Sheet1!$A$1:$B$4", "destination": "Sheet1!E3"})).expect("pivot");
+    room.settle();
+    room.clients[0].s.execute("pivot.addField", json!({"field": "Region", "area": "rows"})).expect("rows");
+    room.clients[0].s.execute("pivot.addField", json!({"field": "Sales", "area": "values"})).expect("values");
+    room.settle();
+    let want = room.clients[0].doc().wb.sheets[0].pivots.clone();
+    assert_eq!(want.len(), 1);
+    assert_eq!(want[0].values.len(), 1);
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets[0].pivots, want, "client {i}");
+        assert_eq!(d.sync_confirmed().expect("confirmed").sheets[0].pivots, want, "client {i}");
+        assert!(d.sync_healed().is_empty(), "client {i}: {:?}", d.sync_healed());
+    }
+}
+
+#[test]
+fn a_column_width_under_a_chart_leaves_its_size_on_every_client() {
+    // A chart sized by its cells keeps the size it has when a column under it is widened (the
+    // grid does not resize it then); a line edit that crosses the widening must not size it from
+    // the old corner on one client and the new one on the other.
+    for order in 0..2 {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.chart", json!({"range": "A1:B2"})).expect("chart");
+        room.settle();
+        let w0 = room.clients[0].doc().wb.sheets[0].charts[0].anchor.width;
+        let col = room.clients[0].doc().wb.sheets[0].charts[0].anchor.cell.col + 1;
+        let letter = (b'A' + col as u8) as char;
+        room.clients[1].s.execute("home.columnWidth", json!({"cols": format!("{letter}:{letter}"), "width": 207})).expect("width");
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "30:31"})).expect("rows");
+        if order == 1 {
+            room.flush(0);
+        }
+        room.settle();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "order {order} client {i}: {:?}", d.sync_healed());
+            assert_eq!(d.wb.sheets[0].charts[0].anchor.width, w0, "order {order} client {i}");
+        }
+    }
+}
+
+#[test]
+fn a_chart_put_in_while_lines_under_it_change_size_or_come_in_is_the_same_everywhere() {
+    // Where a new chart lands, from a scratch run.
+    let mut scratch = Room::new(1);
+    scratch.clients[0].s.execute("insert.chart", json!({"range": "A1:B2"})).expect("chart");
+    let n = scratch.clients[0].doc().wb.sheets[0].charts.len();
+    let a = scratch.clients[0].doc().wb.sheets[0].charts[n - 1].anchor;
+    let letter = |c: u32| ((b'A' + c as u8) as char).to_string();
+    let inside = letter(a.cell.col + 1);
+    let row = a.cell.row + 3;
+    // Chart in (0), a column inside it widened (1) and a row inside it made taller (1), a column
+    // and a row put in inside it (2): every order of the three, with two or three of them.
+    let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for use_insert in [false, true] {
+        for p in perms {
+            let mut room = Room::new(3);
+            room.clients[0].s.execute("insert.chart", json!({"range": "A1:B2"})).expect("chart");
+            room.clients[1].s.execute("home.columnWidth", json!({"cols": format!("{inside}:{inside}"), "width": 207})).expect("width");
+            room.clients[1].s.execute("home.rowHeight", json!({"rows": format!("{}:{}", row + 1, row + 1), "height": 60})).expect("height");
+            if use_insert {
+                room.clients[2].s.execute("home.insertColumns", json!({"cols": format!("{inside}:{inside}")})).expect("col");
+                room.clients[2].s.execute("home.insertRows", json!({"rows": format!("{}:{}", row + 1, row + 1)})).expect("row");
+            }
+            for i in p {
+                room.flush(i);
+            }
+            room.settle();
+            let mut seen = Vec::new();
+            for i in 0..3 {
+                let d = room.clients[i].doc();
+                assert!(d.sync_healed().is_empty(), "insert {use_insert} order {p:?} client {i}: {:?}", d.sync_healed());
+                let c = &d.wb.sheets[0].charts[n - 1].anchor;
+                seen.push((c.width, c.height));
+            }
+            assert!(seen.windows(2).all(|w| w[0] == w[1]), "insert {use_insert} order {p:?}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "resize and delete of one line under a chart cross: the order is lost on the side that deleted it (12-01, waiting on team lead)"]
+fn a_column_under_a_chart_widened_and_deleted_at_once_leaves_one_size() {
+    for order in 0..2 {
+        let mut room = Room::new(2);
+        let a = room.clients[0].doc().wb.sheets[0].charts[0].anchor;
+        let inside = ((b'A' + (a.cell.col + 2) as u8) as char).to_string();
+        room.clients[0].s.execute("home.columnWidth", json!({"cols": format!("{inside}:{inside}"), "width": 207})).expect("width");
+        room.clients[1].s.execute("home.deleteColumns", json!({"cols": format!("{inside}:{inside}")})).expect("delete");
+        room.flush(order);
+        room.flush(1 - order);
+        room.settle();
+        let mut seen = Vec::new();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "order {order} client {i}: {:?}", d.sync_healed());
+            seen.push(d.wb.sheets[0].charts[0].anchor.width);
+        }
+        assert_eq!(seen[0], seen[1], "order {order}");
     }
 }

@@ -769,6 +769,44 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
 /// One sheet's `kind` objects worked out again from their anchors on `lids`: the numbers, which
 /// ones are hidden and which come back.
 /// Returns whether the sheet's list changed.
+/// A floating object sized by its cells that came with its author's line sizes gets the size its
+/// author gave it (see [`sync_anchor::author_size`]), and its far corner is set again from that.
+fn fit_to_author(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, si: usize, (kind, key): (ObjKind, u64), (author, sizes): (&Json, &[(u64, u32)])) {
+    let Some(sh) = d.wb.sheets.get(si) else { return };
+    let s = sh.sync_id;
+    let Some((w, h)) = sync_anchor::author_size(an, (s, kind, key), author, sizes, lids, sh) else { return };
+    let mut items = kind.items(sh);
+    let ks = sync_obj::keys_for(keys, s, kind, items.len()).clone();
+    let Some(n) = ks.iter().position(|k| *k == key) else { return };
+    let Some(anchor) = items.get_mut(n).and_then(|it| it.get_mut("anchor")) else { return };
+    if anchor.get("width").and_then(Json::as_f64) == Some(f64::from(w)) && anchor.get("height").and_then(Json::as_f64) == Some(f64::from(h)) {
+        return;
+    }
+    anchor["width"] = Json::from(w);
+    anchor["height"] = Json::from(h);
+    let item = items[n].clone();
+    let wb = Arc::make_mut(&mut d.wb);
+    if let Some(sh) = wb.sheet_mut(si) {
+        kind.set_items(sh, items);
+    }
+    sync_anchor::set_far(an, (s, kind, key), &item, lids, &d.wb);
+}
+
+/// The sheet whose line sizes an op changes (a line, or the default size of a line).
+fn sized_sheet(op: &Op) -> Option<SheetId> {
+    match op {
+        Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, p: SheetProp::ColWidth(_) | SheetProp::RowHeight(_) } => Some(*s),
+        _ => None,
+    }
+}
+
+/// [`sync_anchor::refit_floats`] on the sheets with these ids.
+fn refit_sheets(wb: &Workbook, sheets: &[SheetId], an: &mut Anchors, keys: &mut Keys, lids: &Lids) {
+    for sh in wb.sheets.iter().filter(|x| sheets.contains(&x.sync_id)) {
+        sync_anchor::refit_floats(an, wb, sh, keys, lids);
+    }
+}
+
 fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
     settle_kind_wb(&mut d.wb, keys, lids, an, conf, si, kind)
 }
@@ -877,9 +915,17 @@ fn apply_to_doc(
     let (mut structural, mut changed) = (false, false);
     let mut merged: Vec<(SheetId, u64)> = Vec::new();
     let mut run: Vec<&Op> = Vec::new();
-    let flush = |d: &mut DocState, run: &mut Vec<&Op>, t: &mut Touched| {
-        if !run.is_empty() {
-            apply_registers(Arc::make_mut(&mut d.wb), run.drain(..), t);
+    // Applies the register ops gathered so far; the objects sized by cells on a sheet whose line
+    // sizes changed get their far corners set again (see [`sync_anchor::refit_floats`]).
+    let flush = |d: &mut DocState, run: &mut Vec<&Op>, t: &mut Touched, an: Option<&mut Anchors>, ll: Option<&Lids>, keys: &mut Keys| {
+        if run.is_empty() {
+            return;
+        }
+        let mut sized: Vec<SheetId> = run.iter().copied().filter_map(sized_sheet).collect();
+        apply_registers(Arc::make_mut(&mut d.wb), run.drain(..), t);
+        sized.dedup();
+        if let (Some(an), Some(ll)) = (an, ll) {
+            refit_sheets(&d.wb, &sized, an, keys, ll);
         }
     };
     for op in ops {
@@ -889,7 +935,7 @@ fn apply_to_doc(
                 changed = true;
             }
             Op::Prop { s, p: SheetProp::Name(name) } => {
-                flush(d, &mut run, &mut t);
+                flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let name = free_sheet_name(&d.wb, *s, name);
                 let r = crate::cmd::commit(d, |cx| {
@@ -908,7 +954,7 @@ fn apply_to_doc(
                 changed = true;
             }
             Op::Lines { s, rows, at, count, insert, holes, ids: lref } => {
-                flush(d, &mut run, &mut t);
+                flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let (axis, limit) = if *rows { (Axis::Rows, MAX_ROWS) } else { (Axis::Cols, MAX_COLS) };
                 if *count == 0 || *at >= limit || at.checked_add(*count).is_none_or(|e| e > limit) {
@@ -1029,7 +1075,7 @@ fn apply_to_doc(
                 changed = true;
             }
             Op::Obj { s, kind, key, edit } => {
-                flush(d, &mut run, &mut t);
+                flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let ends: &[u64] = match edit {
                     ObjEdit::Put { ends, .. } => ends,
                     ObjEdit::Del => &[],
@@ -1040,7 +1086,7 @@ fn apply_to_doc(
                     continue;
                 }
                 if !hidden && sync_obj::apply(Arc::make_mut(&mut d.wb), keys, *s, *kind, *key, edit, gate.own) {
-                    structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter);
+                    structural |= matches!(kind, ObjKind::Table | ObjKind::Slicer | ObjKind::Filter | ObjKind::Pivot);
                     changed = true;
                 }
                 // A removed merge may let one it kept away come back.
@@ -1063,6 +1109,11 @@ fn apply_to_doc(
                     if !(*kind == ObjKind::Merge && matches!(edit, ObjEdit::Put { props: None, .. }) && gate.mode != sync_obj::GateMode::Off) {
                         settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, *kind);
                     }
+                    if let ObjEdit::Put { sizes, .. } = edit
+                        && !sizes.is_empty()
+                    {
+                        fit_to_author(d, keys, ll, an, si, (*kind, *key), (item, sizes));
+                    }
                     structural |= matches!(kind, ObjKind::Table | ObjKind::Filter);
                     changed = true;
                 }
@@ -1071,7 +1122,7 @@ fn apply_to_doc(
                 }
             }
             Op::SheetAdd { .. } | Op::SheetDelete { .. } | Op::SheetMove { .. } => {
-                flush(d, &mut run, &mut t);
+                flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 if let (Op::SheetDelete { id }, Some(l)) = (op, lids.as_deref_mut()) {
                     l.retain(|(s, _), _| s != id);
                 }
@@ -1081,7 +1132,7 @@ fn apply_to_doc(
             }
         }
     }
-    flush(d, &mut run, &mut t);
+    flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
     // The merges this batch put, checked once all of its ops are in (a merge command puts the new
     // area before it takes the old ones out): each against the ones that stood before and the earlier ones.
     for (n, (s, key)) in merged.iter().enumerate() {
@@ -1159,11 +1210,12 @@ pub(crate) static HEAL_KINDS: std::sync::Mutex<std::collections::BTreeMap<String
 /// Gives the object ops that set a range the ids of its ends (the author's lines).
 fn fill_ends(ops: &mut [Op], lids: &Lids, wb: &Workbook) {
     for op in ops {
-        if let Op::Obj { s, kind, edit: ObjEdit::Put { item, props, ends }, .. } = op
+        if let Op::Obj { s, kind, edit: ObjEdit::Put { item, props, ends, sizes }, .. } = op
             && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind))
             && props.as_ref().is_none_or(|p| p.iter().any(|f| sync_anchor::is_range_field(f)))
         {
             *ends = sync_anchor::ends_of(*kind, item, *s, lids, wb);
+            *sizes = if ends.first().is_some_and(|e| *e != 0) { sync_anchor::span_sizes(*kind, item, *s, lids, wb) } else { Vec::new() };
         }
     }
 }
@@ -1467,6 +1519,9 @@ impl DocState {
             let mut ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
             fill_ends(&mut ops, &st.lids, &self.wb);
             note_local(&mut st.anchors, &ops);
+            let mut sized: Vec<SheetId> = ops.iter().filter_map(sized_sheet).collect();
+            sized.dedup();
+            refit_sheets(&self.wb, &sized, &mut st.anchors, &mut st.keys, &st.lids);
             if !renum.is_empty() {
                 sync_obj::renumber(Arc::make_mut(&mut self.wb), &renum);
             }

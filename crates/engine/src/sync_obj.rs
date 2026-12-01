@@ -1,5 +1,6 @@
 //! Simultaneous editing of a sheet's objects: merged areas, conditional formats, validations,
-//! tables, charts, images, shapes, sparklines, slicers and the filter.
+//! tables, charts, images, shapes, sparklines, slicers, the filter and pivot tables (whose source
+//! text travels as it is and which no line edit moves, as in a plain sheet).
 //!
 //! An object is a JSON value that lives under a key in its sheet's list of that kind. The key is
 //! a room-wide id: a client gives a new object one from its leased range, and the objects a
@@ -39,9 +40,10 @@ pub enum ObjKind {
     Link,
     EditRange,
     Picture,
+    Pivot,
 }
 
-pub const ALL: [ObjKind; 14] = [
+pub const ALL: [ObjKind; 15] = [
     ObjKind::Merge,
     ObjKind::CondFormat,
     ObjKind::Validation,
@@ -56,6 +58,7 @@ pub const ALL: [ObjKind; 14] = [
     ObjKind::Link,
     ObjKind::EditRange,
     ObjKind::Picture,
+    ObjKind::Pivot,
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +71,12 @@ pub enum ObjEdit {
         /// end, column start, column end; 0 = unknown), for the kinds whose ends are ids.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ends: Vec<u64>,
+        /// A floating object sized by its cells: the sizes (`f32` bits) its author saw of the
+        /// lines under it, by line id. A receiver that has other sizes for some of them (a resize
+        /// the author had not seen) keeps the author's size of the object, as the grid keeps it
+        /// when a line under it is resized; lines the author had not seen add theirs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sizes: Vec<(u64, u32)>,
     },
     Del,
 }
@@ -97,6 +106,7 @@ impl ObjKind {
             ObjKind::Link => a.hyperlinks == b.hyperlinks,
             ObjKind::EditRange => a.edit_ranges == b.edit_ranges,
             ObjKind::Picture => a.cell_pictures == b.cell_pictures,
+            ObjKind::Pivot => a.pivots == b.pivots,
         }
     }
 
@@ -119,6 +129,7 @@ impl ObjKind {
             ObjKind::Link => at_items(&sh.hyperlinks),
             ObjKind::EditRange => json(&sh.edit_ranges),
             ObjKind::Picture => at_items(&sh.cell_pictures),
+            ObjKind::Pivot => json(&sh.pivots),
         }
     }
 
@@ -141,6 +152,7 @@ impl ObjKind {
             ObjKind::Link => sh.hyperlinks = at_map(items),
             ObjKind::EditRange => sh.edit_ranges = parse(items),
             ObjKind::Picture => sh.cell_pictures = at_map(items),
+            ObjKind::Pivot => sh.pivots = parse(items),
         }
     }
 
@@ -152,7 +164,7 @@ impl ObjKind {
     /// Objects of these kinds carry an `id` of their own: a change to one is a change of the
     /// same object, not a new one.
     fn has_id(self) -> bool {
-        matches!(self, ObjKind::Table | ObjKind::Chart | ObjKind::Image | ObjKind::Shape | ObjKind::Slicer)
+        matches!(self, ObjKind::Table | ObjKind::Chart | ObjKind::Image | ObjKind::Shape | ObjKind::Slicer | ObjKind::Pivot)
     }
 }
 
@@ -571,7 +583,7 @@ pub fn diff(
                     add_far(sh, kind, &mut item);
                     changed.push("far".into());
                 }
-                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed), ends: Vec::new() } });
+                ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed), ends: Vec::new(), sizes: Vec::new() } });
             }
         }
         for (i, u) in used.iter().enumerate() {
@@ -596,7 +608,7 @@ pub fn diff(
                         renum.push(Renum::Id(sid, kind, old, new));
                     }
                     add_far(sh, kind, &mut item);
-                    ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None, ends: Vec::new() } });
+                    ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None, ends: Vec::new(), sizes: Vec::new() } });
                     k
                 }
             };

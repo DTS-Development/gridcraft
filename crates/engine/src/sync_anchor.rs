@@ -351,6 +351,88 @@ pub fn ensure_sheet(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crat
     }
 }
 
+/// The sizes (`f32` bits) of the lines under a floating object sized by its cells, by line id:
+/// the rows from its near cell's to its far corner's (that one not included), then the columns.
+pub fn span_sizes(kind: ObjKind, item: &Json, s: SheetId, lids: &Lids, wb: &Workbook) -> Vec<(u64, u32)> {
+    let Some(sh) = wb.sheets.iter().find(|x| x.sync_id == s) else { return Vec::new() };
+    let Some(a) = anchor_of(item).filter(|a| is_float_kind(kind) && a.mode == AnchorMode::MoveAndSize) else { return Vec::new() };
+    let (rl, cl) = (lids_of(lids, s, true), lids_of(lids, s, false));
+    let (tc, tr, _, _) = crate::cmd::sheet::anchor_corner(sh, &a);
+    let rows = (a.cell.row..tr).map(|r| rl.id_at(r).map(|id| (id, sh.row_height(r).to_bits())));
+    let cols = (a.cell.col..tc).map(|c| cl.id_at(c).map(|id| (id, sh.col_width(c).to_bits())));
+    rows.chain(cols).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The size a floating object sized by its cells has here when it came as `author` (its anchor as
+/// its author made it) with the author's line sizes: the author's size, plus the lines under it
+/// the author had not seen, less the ones the author saw that are gone. `None` when it is not
+/// sized by cells or its far corner's line is gone (the ids alone place it then).
+pub fn author_size(an: &Anchors, (s, kind, key): (SheetId, ObjKind, u64), author: &Json, sizes: &[(u64, u32)], lids: &Lids, sh: &Sheet) -> Option<(f32, f32)> {
+    let rec = an.recs.get(&(s, kind, key)).filter(|r| r.hidden.is_none())?;
+    let (p, (_, _, true)) = (rec.parts.first()?, rec.float?) else { return None };
+    let a = anchor_of(author)?;
+    let known: HashMap<u64, u32> = sizes.iter().copied().collect();
+    let mut out = [f64::from(a.height), f64::from(a.width)];
+    for (axis, rows) in [(0, true), (1, false)] {
+        let l = lids_of(lids, s, rows);
+        // The near cell stands where `settle_floats` puts it (one whose line is gone too).
+        let pn = u32::try_from(l.resolve(p[axis][0], false)?).ok()?;
+        let Some((pf, true)) = l.rank(p[axis][1]) else { return None };
+        for pos in pn..pf {
+            let id = l.id_at(pos)?;
+            if !known.contains_key(&id) {
+                out[axis] += f64::from(if rows { sh.row_height(pos) } else { sh.col_width(pos) });
+            }
+        }
+        for (id, bits) in &known {
+            // A line of this axis (its list has it) the author saw that is gone here.
+            if matches!(l.rank(*id), Some((_, false))) {
+                out[axis] -= f64::from(f32::from_bits(*bits));
+            }
+        }
+    }
+    Some((out[1].max(0.0) as f32, out[0].max(0.0) as f32))
+}
+
+/// A row or column of `sh` changed size: the far corner of each object sized by its cells is set
+/// again from the size it has now. The grid keeps an object's size when a line under it is
+/// resized, so a later line edit must size it from where its corner stands now, not from where
+/// it stood before (each model does this when it takes the resize in, so all agree).
+pub fn refit_floats(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crate::sync_obj::Keys, lids: &Lids) {
+    let s = sh.sync_id;
+    for kind in crate::sync_obj::ALL.into_iter().filter(|k| is_float_kind(*k)) {
+        let items = kind.items(sh);
+        if items.is_empty() {
+            continue;
+        }
+        let ks = crate::sync_obj::keys_for(keys, s, kind, items.len()).clone();
+        for (k, it) in ks.into_iter().zip(&items) {
+            let sized = an.recs.get(&(s, kind, k)).is_some_and(|r| r.hidden.is_none() && r.float.is_some_and(|f| f.2));
+            if !sized {
+                continue;
+            }
+            set_far(an, (s, kind, k), it, lids, wb);
+        }
+    }
+}
+
+/// Sets the far corner of a floating object sized by its cells from the size it has now (its
+/// near cell keeps its line ids: one whose line is gone stays where the ids put it).
+pub fn set_far(an: &mut Anchors, rk: (SheetId, ObjKind, u64), item: &Json, lids: &Lids, wb: &Workbook) {
+    let ends = ends_of(rk.1, item, rk.0, lids, wb);
+    if ends.len() < 6 || ends[0] == 0 {
+        return;
+    }
+    if let Some(rec) = an.recs.get_mut(&rk)
+        && let (Some(p), Some(f)) = (rec.parts.first_mut(), rec.float.as_mut())
+    {
+        p[0][1] = ends[1];
+        p[1][1] = ends[3];
+        f.0 = f32::from_bits(ends[4] as u32);
+        f.1 = f32::from_bits(ends[5] as u32);
+    }
+}
+
 /// An object op against the anchors: what it does to them. Returns whether it was all there was
 /// to do (the object is hidden: it is changed or removed here, not in the sheet).
 pub fn note_obj(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit) -> bool {
@@ -366,7 +448,7 @@ pub fn note_obj(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, edit: &Ob
             an.recs.remove(&rk);
             false
         }
-        ObjEdit::Put { item, props: Some(props), ends } => {
+        ObjEdit::Put { item, props: Some(props), ends, .. } => {
             // A change of the position without ids has no anchors to give: they are made again from the numbers.
             let moves = ends.is_empty() && props.iter().any(|p| is_range_field(p));
             if let (true, Some(h)) = (hidden, rec.hidden.as_mut()) {
