@@ -55,6 +55,10 @@ struct Run {
     ins: Stamp,
     /// The edit that deleted them (when not alive).
     death: Stamp,
+    /// The edits that deleted them again, already dead (ordered after `death`): their authors saw
+    /// the lines die too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<Stamp>,
 }
 
 /// The ids of one axis of one sheet, in line order.
@@ -106,7 +110,7 @@ impl LineIds {
     /// Lines `first..` in their order, all alive.
     pub fn new(first: u64) -> Self {
         let mut l = LineIds {
-            runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default() }],
+            runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default(), also: Vec::new() }],
             // (The stand-in sheet's ids sit at the top of the range: they wrap.)
             tail: first.wrapping_add(u64::from(AXIS_LEN)),
             idx: Index::default(),
@@ -253,7 +257,7 @@ impl LineIds {
         let mut out: Vec<Run> = Vec::with_capacity(self.runs.len());
         for r in self.runs.drain(..) {
             match out.last_mut() {
-                Some(l) if l.alive == r.alive && l.ins == r.ins && l.death == r.death && l.id + u64::from(l.len) == r.id => l.len += r.len,
+                Some(l) if l.alive == r.alive && l.ins == r.ins && l.death == r.death && l.also == r.also && l.id + u64::from(l.len) == r.id => l.len += r.len,
                 _ => out.push(r),
             }
         }
@@ -286,8 +290,33 @@ impl LineIds {
         for r in self.runs.drain(..) {
             let end = r.id.saturating_add(u64::from(r.len));
             let mut k = joined.partition_point(|x| x.1 <= r.id);
-            if !r.alive || k == joined.len() || joined[k].0 >= end {
+            if k == joined.len() || joined[k].0 >= end {
                 out.push(r);
+                continue;
+            }
+            if !r.alive && (r.death == by || r.also.contains(&by)) {
+                // The same delete again (ids it named twice): nothing new.
+                out.push(r);
+                continue;
+            }
+            if !r.alive {
+                // Lines that are dead already: they stay dead of the first delete, and the author
+                // of this one is noted as having seen them die.
+                let mut at = r.id;
+                while k < joined.len() && joined[k].0 < end {
+                    let (a, b) = (joined[k].0.max(at), joined[k].1.min(end));
+                    if a > at {
+                        out.push(Run { id: at, len: (a - at) as u32, ..r.clone() });
+                    }
+                    let mut again = Run { id: a, len: (b - a) as u32, ..r.clone() };
+                    again.also.push(by);
+                    out.push(again);
+                    at = b;
+                    k += 1;
+                }
+                if at < end {
+                    out.push(Run { id: at, len: (end - at) as u32, ..r });
+                }
                 continue;
             }
             let mut at = r.id;
@@ -313,7 +342,7 @@ impl LineIds {
             }
         }
         if died > 0 {
-            out.push(Run { id: self.tail, len: died, alive: true, ins: Stamp::default(), death: Stamp::default() });
+            out.push(Run { id: self.tail, len: died, alive: true, ins: Stamp::default(), death: Stamp::default(), also: Vec::new() });
             self.tail = self.tail.wrapping_add(u64::from(died));
         }
         self.runs = out;
@@ -322,10 +351,10 @@ impl LineIds {
 
     /// Where a range end that rests on `id` stands: the line's position when it is alive. A dead
     /// line goes to the line that stood next to it when it died: the one before it for the end of
-    /// a range (`is_end`), after it for the start. Lines put in by someone who had seen it die and
-    /// lines that were dead already are passed over; one that died later is followed in the same
-    /// way from its own death. An end with nothing before it is -1; a start with nothing after it
-    /// is the number of alive lines.
+    /// a range (`is_end`), after it for the start. Lines put in by someone who had seen it die (or
+    /// had deleted it again, already dead) and lines that were dead already are passed over; one
+    /// that died later is followed in the same way from its own death. An end with nothing before
+    /// it is -1; a start with nothing after it is the number of alive lines.
     pub fn resolve(&self, id: u64, is_end: bool) -> Option<i64> {
         let (at, off) = self.spot_of(id)?;
         let alive_before = |i: usize| -> i64 { i64::from(self.idx.alive[i]) };
@@ -333,18 +362,20 @@ impl LineIds {
         if r.alive {
             return Some(alive_before(at) + i64::from(off));
         }
-        let mut t = r.death;
+        // The death followed, and the deletes of it whose authors saw it (the first one and those
+        // that deleted it again).
+        let mut t = (r.death, r.also.as_slice());
         // The other lines of the run died with it: the walk goes on past them.
-        let stops = |q: &Run, t: &mut Stamp| -> bool {
-            if q.ins.saw(t) || (!q.alive && q.death.before(t)) {
+        fn stops<'a>(q: &'a Run, t: &mut (Stamp, &'a [Stamp])) -> bool {
+            if q.ins.saw(&t.0) || t.1.iter().any(|x| q.ins.saw(x)) || (!q.alive && q.death.before(&t.0)) {
                 return false;
             }
             if q.alive {
                 return true;
             }
-            *t = q.death;
+            *t = (q.death, q.also.as_slice());
             false
-        };
+        }
         if is_end {
             for i in (0..at).rev() {
                 if stops(&self.runs[i], &mut t) {
@@ -386,7 +417,7 @@ impl LineIds {
             });
             if let Some((k, o)) = after_spot { self.cut((k, o + 1)) } else { first }
         };
-        self.runs.insert(at, Run { id: base, len: count, alive: true, ins: by, death: Stamp::default() });
+        self.runs.insert(at, Run { id: base, len: count, alive: true, ins: by, death: Stamp::default(), also: Vec::new() });
         self.compact();
     }
 }
@@ -625,5 +656,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A list saved before deletes of dead lines were noted (no `also`) reads back and saves the
+    /// same; one with a delete again names it.
+    #[test]
+    fn a_list_without_deletes_again_saves_as_before() {
+        let mut l = ids();
+        l.delete_ids(&[(id(2), 2)], me(1, 1));
+        let old = serde_json::to_string(&l).expect("save");
+        assert!(!old.contains("also"), "{old}");
+        let back: LineIds = serde_json::from_str(&old).expect("load");
+        assert_eq!(serde_json::to_string(&back).expect("save"), old);
+        l.delete_ids(&[(id(3), 1)], Stamp { by: 8, seen: 0, n: 1, rev: 2 });
+        let again = serde_json::to_string(&l).expect("save");
+        assert!(again.contains("also"), "{again}");
+        assert_eq!(serde_json::from_str::<LineIds>(&again).expect("load"), l);
     }
 }

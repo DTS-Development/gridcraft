@@ -1665,6 +1665,14 @@ fn apply_to_doc(
             Op::Lines { s, rows, at, count, insert, holes, ids: lref } => {
                 flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
+                if !*insert && *count == 0 {
+                    // A delete whose lines were all gone already: no line moves, the ids note
+                    // that its author saw them go.
+                    if let Some(lids) = lids.as_deref_mut() {
+                        lids_for(lids, *s, *rows).delete_ids(&lref.del, lref.stamp(rev));
+                    }
+                    continue;
+                }
                 let (axis, limit) = if *rows { (Axis::Rows, MAX_ROWS) } else { (Axis::Cols, MAX_COLS) };
                 // What a delete with holes does: the whole span goes, and the lines standing in
                 // it come back at its start (so the ranges that ended in it end before them).

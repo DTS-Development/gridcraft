@@ -302,6 +302,11 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 
 #[allow(clippy::too_many_arguments)]
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
+    // A delete of lines that were all gone already moves nothing (it only notes in the ids that
+    // its author saw them go).
+    if !insert && count == 0 {
+        return vec![x.clone()];
+    }
     // A name's formula follows the edit as the replay moves names (they live on no sheet).
     if let Op::Name { scope, key, def: Some(w) } = x {
         let axis = if rows { Axis::Rows } else { Axis::Cols };
@@ -341,23 +346,28 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         let mut item = item.clone();
         let axis = if rows { Axis::Rows } else { Axis::Cols };
         // The item moves as it would (a table's columns follow an insert), but it is not dropped when its range goes.
-        if holes.is_empty() {
+        let moved = if holes.is_empty() {
             sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
-            if *xs == s
-                && let Some(m) = sync_obj::shift_item(*kind, &item, rows, at, count, insert)
-            {
-                item = m;
-            }
+            if *xs == s { sync_obj::shift_item(*kind, &item, rows, at, count, insert) } else { Some(item.clone()) }
         } else {
             let keep = Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
-            if *xs == s
-                && let Some(m) = sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes)
-            {
-                item = m;
+            if *xs == s { sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes) } else { Some(item.clone()) }
+        };
+        let mut p = p.clone();
+        match moved {
+            Some(m) => item = m,
+            // A table whose columns all go: a change to its columns was to columns that are gone
+            // (as when it comes first: the table that is hidden drops their names with them).
+            None if *kind == ObjKind::Table && !rows => {
+                p.retain(|f| f != "columns");
+                if p.is_empty() {
+                    return vec![];
+                }
             }
+            None => {}
         }
-        return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: Some(p.clone()), ends: Vec::new(), sizes: Vec::new() } }];
+        return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: Some(p), ends: Vec::new(), sizes: Vec::new() } }];
     }
     if !holes.is_empty()
         && let Op::Obj { s: xs, kind, key, edit: ObjEdit::Put { item, props, ends, sizes } } = x
@@ -581,9 +591,10 @@ fn removed_below(runs: &[(u32, u32)], v: u32) -> u32 {
     runs.iter().map(|&(s, l)| v.saturating_sub(s).min(l)).sum()
 }
 
-/// `x` after `by`, on the same sheet and axis: what x becomes (nothing when everything x deletes
-/// is already gone). An insert that falls into lines a delete removes stays, and the delete
-/// then leaves it standing (a hole) instead of being split around it.
+/// `x` after `by`, on the same sheet and axis: what x becomes. A delete whose lines are all gone
+/// already stays as a delete of none (count 0): it moves nothing, and its ids tell the lists that
+/// its author saw those lines go. An insert that falls into lines a delete removes stays, and the
+/// delete then leaves it standing (a hole) instead of being split around it.
 fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, Vec<(u32, u32)>)> {
     let (a, n, x_insert, xh) = x;
     let (p, m, by_insert, bh) = by;
@@ -598,6 +609,10 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
             vec![(a - removed_below(&runs, a), n, vec![])]
         }
         (false, true) => {
+            if n == 0 {
+                // A delete of none: only its place follows (nothing for the new lines to stand in).
+                return vec![(if p <= a { a.saturating_add(m) } else { a }, 0, vec![])];
+            }
             if p < a {
                 return vec![(a.saturating_add(m), n, xh)];
             }
@@ -644,7 +659,7 @@ fn lines_over_lines(x: LineEdit, by: LineEdit, x_later: bool) -> Vec<(u32, u32, 
             }
             let left: Vec<(u32, u32)> = left.into_iter().map(|(s, l)| (s - removed_below(&gone, s), l)).collect();
             if left.is_empty() {
-                return vec![];
+                return vec![(lo, 0, vec![])];
             }
             // What stands in the span: everything else.
             let mut holes = Vec::new();
@@ -689,8 +704,11 @@ mod tests {
     fn deletes_that_overlap_remove_only_what_is_left() {
         // x deletes 2..6, by deleted 4..8: 2..4 is left.
         assert_eq!(lines_over_lines(e(2, 4, false), e(4, 4, false), true), vec![(2, 2, vec![])]);
-        // x inside by: nothing left.
-        assert!(lines_over_lines(e(5, 2, false), e(4, 4, false), true).is_empty());
+        // x inside by: a delete of none is left (its ids still say what its author saw go).
+        assert_eq!(lines_over_lines(e(5, 2, false), e(4, 4, false), true), vec![(4, 0, vec![])]);
+        // And it stays one over later edits.
+        assert_eq!(lines_over_lines(e(4, 0, false), e(1, 3, false), true), vec![(1, 0, vec![])]);
+        assert_eq!(lines_over_lines(e(4, 0, false), e(2, 3, true), true), vec![(7, 0, vec![])]);
         // by before x: x moves up.
         assert_eq!(lines_over_lines(e(6, 2, false), e(2, 3, false), true), vec![(3, 2, vec![])]);
     }
@@ -732,7 +750,8 @@ mod tests {
     /// Whatever the order two line edits reach a client in, the lines end up the same.
     #[test]
     fn line_edits_commute_after_transformation() {
-        let all: Vec<super::LineEdit> = (0..7).flat_map(|a| (1..4).flat_map(move |n| [e(a, n, true), e(a, n, false)])).collect();
+        // (A delete of none too: what is left of one whose lines were all gone.)
+        let all: Vec<super::LineEdit> = (0..7).flat_map(|a| (1..4).flat_map(move |n| [e(a, n, true), e(a, n, false)]).chain([e(a, 0, false)])).collect();
         for a in &all {
             for b in &all {
                 let base: Vec<u32> = (0..10).collect();

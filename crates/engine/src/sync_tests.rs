@@ -2745,3 +2745,100 @@ fn a_new_table_keeps_a_column_for_each_when_its_columns_change_at_once() {
         }
     }
 }
+
+/// The tables on the first sheet and their columns, checked to fit their widths.
+fn tables_fit(room: &mut Room) {
+    for i in 0..room.clients.len() {
+        let d = room.clients[i].doc();
+        for wb in [Some(d.wb.clone()), d.sync_confirmed_shape()].into_iter().flatten() {
+            for t in &wb.sheets[0].tables {
+                let names: Vec<_> = t.columns.iter().map(|c| c.name.clone()).collect();
+                assert_eq!((t.range.end.col - t.range.start.col + 1) as usize, names.len(), "client {i}: {} at {:?}: {names:?}", t.name, t.range);
+            }
+        }
+    }
+}
+
+/// Columns put in between a table's first two columns while someone else deletes its first and
+/// last: they are its columns (their author put them inside).
+#[test]
+fn columns_put_in_a_table_whose_first_column_goes_at_once_are_its_columns() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("insert.table", json!({"range": "L1:N3", "header": true})).expect("table");
+    room.settle();
+    room.clients[0].s.execute("home.deleteColumns", json!({"cols": "N:N"})).expect("delete");
+    room.clients[0].s.execute("home.deleteColumns", json!({"cols": "L:L"})).expect("delete");
+    room.clients[1].s.execute("home.insertColumns", json!({"cols": "M:N"})).expect("insert");
+    room.flush(0);
+    room.flush(1);
+    room.settle();
+    tables_fit(&mut room);
+    let t = room.clients[0].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col >= 10).expect("table").clone();
+    assert_eq!(t.range.end.col - t.range.start.col, 2);
+    assert_converged(&mut room, 0);
+}
+
+/// A table's columns all deleted while someone puts one in between them: the table comes back
+/// with the new column only.
+#[test]
+fn a_column_put_in_a_table_whose_columns_all_go_at_once_is_its_one_column() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("insert.table", json!({"range": "L1:M3", "header": true})).expect("table");
+    room.settle();
+    room.clients[0].s.execute("home.deleteColumns", json!({"cols": "L:M"})).expect("delete");
+    room.clients[1].s.execute("home.insertColumns", json!({"cols": "M:M"})).expect("insert");
+    room.flush(0);
+    room.flush(1);
+    room.settle();
+    tables_fit(&mut room);
+    assert_converged(&mut room, 0);
+}
+
+/// Someone deletes a table's last column and puts one in right after the column left (outside
+/// the table), while someone else deletes both: the new column is not the table's, whoever
+/// deleted the last column first (seed 370 of the fuzz with undo, with more kinds of edits).
+#[test]
+fn a_column_put_after_a_table_whose_last_column_its_author_deleted_stays_outside() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("insert.table", json!({"range": "L1:M3", "header": true})).expect("table");
+    room.settle();
+    room.clients[0].s.execute("home.deleteColumns", json!({"cols": "L:M"})).expect("delete");
+    room.clients[1].s.execute("home.deleteColumns", json!({"cols": "M:M"})).expect("delete");
+    room.clients[1].s.execute("home.insertColumns", json!({"cols": "M:M"})).expect("insert");
+    room.flush(0);
+    room.flush(1);
+    room.settle();
+    tables_fit(&mut room);
+    for i in 0..2 {
+        let left: Vec<_> = room.clients[i].doc().wb.sheets[0].tables.iter().filter(|t| t.range.start.col >= 9).map(|t| t.range).collect();
+        assert!(left.is_empty(), "client {i}: {left:?}");
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// Seed 2423: a header renamed in a table whose columns then all go, while someone puts columns
+/// in between its ends. The table comes back with the new columns under their own names (the
+/// renamed column is gone), the same for everyone.
+#[test]
+fn a_renamed_column_that_goes_takes_its_name_with_it() {
+    let mut room = Room::new(3);
+    room.clients[0].s.execute("insert.table", json!({"range": "L1:M3", "header": true})).expect("table");
+    room.settle();
+    room.clients[1].s.execute("home.deleteColumns", json!({"cols": "L:L"})).expect("delete");
+    room.flush(1);
+    room.clients[1].s.execute("cell.set", json!({"cell": "L1", "sheet": 0, "input": "TRUE"})).expect("rename");
+    room.clients[0].s.execute("home.deleteColumns", json!({"cols": "L:M"})).expect("delete");
+    room.flush(0);
+    room.clients[2].s.execute("home.insertColumns", json!({"cols": "M:O"})).expect("insert");
+    room.flush(2);
+    room.flush(1);
+    room.settle();
+    tables_fit(&mut room);
+    for i in 0..3 {
+        let names: Vec<String> =
+            room.clients[i].doc().wb.sheets[0].tables.iter().filter(|t| t.range.start.col >= 9).flat_map(|t| t.columns.iter().map(|c| c.name.clone())).collect();
+        assert!(!names.iter().any(|n| n == "TRUE"), "client {i}: {names:?}");
+        assert_eq!(names.len(), 3, "client {i}: {names:?}");
+    }
+    assert_converged(&mut room, 0);
+}
