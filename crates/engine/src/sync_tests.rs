@@ -2455,7 +2455,6 @@ fn a_formula_naming_a_table_that_stepped_aside_and_moved_follows_it() {
     assert_converged(&mut room, 0);
 }
 
-
 /// Columns put into a table while someone deletes the columns around them: the columns put in
 /// stand (a delete takes only the lines its author saw), and the table keeps their names.
 #[test]
@@ -2468,13 +2467,10 @@ fn table_columns_put_in_while_their_neighbours_go_keep_their_names() {
     room.flush(0);
     room.flush(1);
     room.settle();
-    let names = |room: &mut Room, i: usize| {
-        let d = room.clients[i].doc();
-        d.wb.sheets[0].tables.iter().find(|t| t.range.start.row == 19).map(|t| (t.range, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()))
-    };
-    eprintln!("DBG {:?} {:?}", names(&mut room, 0), names(&mut room, 1));
     assert_converged(&mut room, 0);
-    let (r, cols) = names(&mut room, 0).expect("table");
+    let d = room.clients[0].doc();
+    let t = d.wb.sheets[0].tables.iter().find(|t| t.range.start.row == 19).expect("table");
+    let (r, cols) = (t.range, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
     assert_eq!((r.end.col - r.start.col + 1) as usize, cols.len(), "{cols:?}");
 }
 
@@ -2503,6 +2499,6 @@ fn last_line_value_goes(cell: &str, cmd: &str, p: serde_json::Value, insert_firs
 fn a_value_on_the_last_row_or_column_goes_off_with_a_line_put_in_at_once_and_its_writer_is_told() {
     for insert_first in [false, true] {
         last_line_value_goes("A1048576", "home.insertRows", json!({"rows": "1:1"}), insert_first);
-        last_line_value_goes("XFD1", "home.insertColumns", json!({"columns": "A:A"}), insert_first);
+        last_line_value_goes("XFD1", "home.insertColumns", json!({"cols": "A:A"}), insert_first);
     }
 }
