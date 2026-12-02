@@ -1210,6 +1210,17 @@ fn lids_same(a: &Lids, b: &Lids) -> bool {
 }
 
 /// The sheets whose lines stand otherwise in `a` than in `b` (each once).
+/// Makes `dst` equal to `src`, copying only the lists that are not the same already (an entry
+/// usually leaves most of them alone, and a list can be long).
+fn copy_changed_lids(dst: &mut Lids, src: &Lids) {
+    dst.retain(|k, _| src.contains_key(k));
+    for (k, l) in src {
+        if dst.get(k) != Some(l) {
+            dst.insert(*k, l.clone());
+        }
+    }
+}
+
 fn lids_differ(a: &Lids, b: &Lids) -> Vec<SheetId> {
     fn get<'a>(l: &'a Lids, k: &(SheetId, bool)) -> std::borrow::Cow<'a, LineIds> {
         l.get(k).map_or_else(|| std::borrow::Cow::Owned(LineIds::new(sync_ids::initial_id(k.0, k.1, 0))), std::borrow::Cow::Borrowed)
@@ -2434,9 +2445,16 @@ impl DocState {
             let pend = st.client.pending();
             // (With no line edit of mine on its way the replayed lists are the confirmed ones.)
             let replays = pend.iter().any(|o| matches!(o, Op::Lines { .. } | Op::SheetDelete { .. }));
-            let replayed = if replays { replay_lids(&st.clids, &pend) } else { st.clids.clone() };
-            let differ = lids_differ(&replayed, &st.lids);
-            st.lids = replayed;
+            let differ = if replays {
+                let replayed = replay_lids(&st.clids, &pend);
+                let differ = lids_differ(&replayed, &st.lids);
+                st.lids = replayed;
+                differ
+            } else {
+                let differ = lids_differ(&st.clids, &st.lids);
+                copy_changed_lids(&mut st.lids, &st.clids);
+                differ
+            };
             if !differ.is_empty() {
                 if settle_sheets(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &differ) {
                     changed = true;
