@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use craft_collab_ot::client::{Batch, Entry};
+use gridcraft_engine::core::RangeRef;
 use gridcraft_engine::sync::Op;
 use serde_json::{Value as Json, json};
 
@@ -46,6 +47,10 @@ pub const BLOB_INLINE_MAX: usize = 256 * 1024;
 
 /// The `data` of a picture whose bytes travel on the blob channel: this, then the hash.
 const BLOB_REF: &str = "blob:";
+
+/// How long a change waits for picture bytes asked for before the page resyncs. The host answers
+/// within 60 s (`collab-blob-missing` when it gives up); this is for a host that never does.
+const BLOB_WAIT_MS: f64 = 90_000.0;
 
 /// The saved revision the workbook starts syncing at (`collab-sync-state`).
 struct Start {
@@ -75,6 +80,8 @@ pub struct HostSync {
     reset_pending: Option<Start>,
     /// Edits that could not be carried over the last reload (shown once it is in step again).
     lost: usize,
+    /// My unconfirmed edits of the workbook a reset reloads: laid on the saved copy once it syncs.
+    carry: Option<gridcraft_engine::collab_host::Unconfirmed>,
     /// Syncing: changes may go out.
     ready: bool,
     lease_out: bool,
@@ -95,12 +102,22 @@ pub struct HostSync {
     uploaded: HashSet<String>,
     /// Hashes asked for with `collab-need-blob`, not answered yet (the inbox waits).
     asked: HashSet<String>,
+    /// Since when a change has waited for picture bytes (see [`BLOB_WAIT_MS`]).
+    blob_wait_since: Option<f64>,
 }
 
 impl HostSync {
     /// Whether the workbook takes part in simultaneous editing (from its open to the next one).
     pub fn on(&self) -> bool {
         self.doc.is_some()
+    }
+
+    /// How soon a pass is due with no input: a lease asked for again, or the end of a wait for
+    /// picture bytes. The page repaints then, so an idle page does not wait for good.
+    pub fn wake_in(&self) -> Option<std::time::Duration> {
+        let blob_end = self.blob_wait_since.map(|t| t + BLOB_WAIT_MS);
+        let at = [self.lease_retry_at, blob_end].into_iter().flatten().reduce(f64::min)?;
+        Some(std::time::Duration::from_millis((at - crate::now_ms()).max(0.0) as u64))
     }
 
     /// The open asked for `readOnly`: the page only watches the room.
@@ -123,7 +140,8 @@ impl SheetApp {
     }
 
     /// Bytes the host fetched are taken at once, out of order, up to the next open: a change waiting
-    /// for them may be ahead in the inbox.
+    /// for them may be ahead in the inbox. Id leases too (as pdf's page): a change waiting for bytes
+    /// does not hold up the ids, and the workbook is not left read-only meanwhile.
     fn take_blobs(&mut self) {
         let hs = &mut self.host_sync;
         let end = hs.inbox.iter().position(|m| m["type"] == "open").unwrap_or(hs.inbox.len());
@@ -131,14 +149,25 @@ impl SheetApp {
         let mut end = end;
         while i < end {
             let t = hs.inbox[i]["type"].as_str().unwrap_or("").to_string();
-            if t != "gridcraft:collab-blob" && t != "gridcraft:collab-blob-missing" {
+            let ids = t == "gridcraft:collab-ids" && hs.lease_out;
+            if t != "gridcraft:collab-blob" && t != "gridcraft:collab-blob-missing" && !ids {
                 i += 1;
                 continue;
             }
             let m = hs.inbox.remove(i).unwrap_or_default();
             end -= 1;
+            if t == "gridcraft:collab-ids" {
+                // (Only the answer to a lease asked for: a first one waits behind its sync state.)
+                if self.host_sync.on() {
+                    self.on_ids(&m);
+                }
+                return self.take_blobs();
+            }
             let Some(hash) = m["hash"].as_str().map(str::to_string) else { continue };
             hs.asked.remove(&hash);
+            if hs.asked.is_empty() {
+                hs.blob_wait_since = None;
+            }
             if t == "gridcraft:collab-blob" {
                 // Kept only when the bytes are the ones the hash names.
                 if let Some(b64) = m["b64"].as_str()
@@ -176,9 +205,11 @@ impl SheetApp {
                 let start = Start { rev, floor: num("floor"), meta };
                 let syncing = self.sync_doc().is_some_and(|d| d.sync.is_some());
                 if is_reset {
-                    self.host_sync.resyncing = false;
+                    // Asked for by this page, or the room's workbook already gone (the host's open
+                    // of the saved copy can be handled before this message).
+                    let reload = std::mem::take(&mut self.host_sync.resyncing) || (self.host_sync.doc.is_some() && self.sync_doc().is_none());
                     self.host_sync.ready = false;
-                    if syncing || self.host_sync.start.is_some() {
+                    if syncing || reload || self.host_sync.start.is_some() {
                         // The host reopens the saved copy next: the reset is for that workbook.
                         self.host_sync.start = None;
                         self.host_sync.reset_pending = Some(start);
@@ -224,7 +255,9 @@ impl SheetApp {
             opened: hs.opened,
             blobs: hs.blobs,
             uploaded: hs.uploaded,
-            lost: hs.lost,
+            lost: hs.lost + if reset.is_some() { 0 } else { hs.carry.as_ref().map_or(0, |c| c.len()) },
+            // Laid again only on the saved copy a reset reloads (another workbook has other lines).
+            carry: if reset.is_some() { hs.carry } else { None },
             ..HostSync::default()
         };
         if !sync {
@@ -247,11 +280,16 @@ impl SheetApp {
         if self.host_sync.host_read_only || self.host_sync.lease_denied.is_some() {
             return self.enable_sync(s, (0, 0));
         }
-        let min_from = start_max_id(&s, self.sync_doc().map_or(0, |d| d.wb.sheets.len() as u64));
+        let min_from = self.start_max_id(&s);
         self.host_sync.start = Some(s);
         if !self.host_sync.lease_out {
             self.ask_lease(min_from);
         }
+    }
+
+    /// The largest id the saved copy uses (`minFrom` of the first lease).
+    fn start_max_id(&self, s: &Start) -> u64 {
+        gridcraft_engine::DocState::sync_max_id(s.meta.as_deref(), self.sync_doc().map_or(0, |d| d.wb.sheets.len()))
     }
 
     fn enable_sync(&mut self, s: Start, lease: (u64, u64)) {
@@ -269,11 +307,25 @@ impl SheetApp {
                 if let Some(f) = s.floor {
                     d.sync_welcome_floor(f);
                 }
+                // After a reset: my edits the server had not confirmed go on the saved copy (and out).
+                let mut lost = 0;
+                // (Not on a page that may not edit: nothing it makes goes out, so they are lost.)
+                if let Some(carry) = self.host_sync.carry.take() {
+                    let n = carry.len();
+                    match self.sync_doc_mut().filter(|_| lease.1 > 0).map(|d| d.sync_reapply(carry)) {
+                        Some(Ok(k)) => lost += k,
+                        Some(Err(e)) => {
+                            log::warn!("sync reset: the unconfirmed edits could not be laid again: {e}");
+                            lost += n;
+                        }
+                        None => lost += n,
+                    }
+                }
                 let hs = &mut self.host_sync;
                 hs.granted_top = hs.granted_top.max(lease.0.saturating_add(lease.1));
                 hs.stale_at = None;
                 hs.ready = true;
-                let lost = std::mem::take(&mut hs.lost);
+                let lost = lost + std::mem::take(&mut hs.lost);
                 if lost > 0 {
                     log::warn!("sync reset: {lost} unconfirmed edit(s) could not be kept");
                     let lang = self.ui.language;
@@ -312,7 +364,7 @@ impl SheetApp {
         let Some(from) = num("from") else { return };
         if let Some(s) = self.host_sync.start.take() {
             // The first lease: it must start above every id the saved copy uses.
-            let largest = start_max_id(&s, self.sync_doc().map_or(0, |d| d.wb.sheets.len() as u64));
+            let largest = self.start_max_id(&s);
             if from <= largest {
                 return self.low_grant(Some(s), largest);
             }
@@ -427,7 +479,16 @@ impl SheetApp {
                     self.host_sync.outbox.push(json!({ "type": "gridcraft:collab-need-blob", "hash": h }));
                 }
             }
-            return false;
+            let now = crate::now_ms();
+            let since = *self.host_sync.blob_wait_since.get_or_insert(now);
+            if now - since < BLOB_WAIT_MS {
+                return false;
+            }
+            // The bytes never came: catch up from the saved copy instead (the change is dropped with the rest).
+            self.host_sync.asked.clear();
+            self.host_sync.blob_wait_since = None;
+            self.resync("picture bytes did not arrive from the server");
+            return true;
         }
         let mut entries = Vec::with_capacity(changes.len());
         for c in changes {
@@ -446,8 +507,38 @@ impl SheetApp {
             entries.push(Entry { rev, base, own: c.get("own").and_then(Json::as_bool) == Some(true), ops });
         }
         let own = entries.iter().any(|e| e.own);
+        // My selection and the others' places move with the edits (as word's carets do): held by
+        // line ids. Mine first: the active cell, the anchor, then the areas.
+        let mut places: Vec<_> = self.remote.list.iter().map(|c| (c.sheet, c.range)).collect();
         let Some(d) = self.sync_doc_mut() else { return true };
-        match d.sync_apply(&entries) {
+        let (sel, sheet) = (d.selection.clone(), d.wb.active_sheet);
+        let mine: Vec<_> = [RangeRef::cell(sel.active), RangeRef::cell(sel.anchor)].into_iter().chain(sel.ranges.iter().copied()).map(|r| (sheet, r)).collect();
+        let n = mine.len();
+        places.splice(0..0, mine);
+        let held = d.sync_hold_places(&places);
+        let applied = d.sync_apply(&entries);
+        if let Some(held) = held {
+            let mut now = d.sync_find_places(held).into_iter();
+            let mine: Vec<_> = now.by_ref().take(n).collect();
+            // Unless the sheet went (the engine picks the one shown then).
+            if let Some(mine) = mine.into_iter().collect::<Option<Vec<_>>>()
+                && mine.iter().all(|(i, _)| *i == d.wb.active_sheet)
+            {
+                d.selection.active = mine[0].1.start;
+                d.selection.anchor = mine[1].1.start;
+                d.selection.ranges = mine[2..].iter().map(|p| p.1).collect();
+            }
+            // (One whose sheet is gone is dropped until the parent sends the list again.)
+            self.remote.list.retain_mut(|c| match now.next().flatten() {
+                Some((sheet, range)) => {
+                    (c.sheet, c.range) = (sheet, range);
+                    true
+                }
+                None => false,
+            });
+        }
+        let Some(d) = self.sync_doc_mut() else { return true };
+        match applied {
             Ok(next) => {
                 if let Some(f) = m.get("floor").and_then(Json::as_u64) {
                     d.sync_set_floor(f);
@@ -545,6 +636,8 @@ impl SheetApp {
                 log::warn!("sync: an edit of someone else was turned down: {r}");
             }
             let notices = d.sync_take_notices();
+            // Each says what became of an edit of mine (a merge that lost, a change pushed off);
+            // the engine writes them for the user.
             if let Some(n) = notices.last() {
                 self.toast = Some((n.clone(), crate::now_ms()));
             }
@@ -607,27 +700,30 @@ impl SheetApp {
         Some(made)
     }
 
-    /// Before a host open replaces the workbooks: a sync open closes every other one, and the
-    /// edits of a workbook it reloads that the server had not confirmed are counted (they cannot be
-    /// carried over yet).
+    /// Before a host open replaces the workbooks: a sync open closes every other one. The edits
+    /// the server had not confirmed of the workbook in the room are kept, to go on the saved copy
+    /// a reset reloads (see [`Self::enable_sync`]); any other workbook's are counted as lost.
     pub(crate) fn host_opened(&mut self, sync: bool, uid: Option<u64>) {
         if sync && let Some(uid) = uid {
-            self.host_sync.lost += self.session.documents().iter().filter(|d| d.uid != uid).map(|d| d.sync_pending()).sum::<usize>();
+            let room = self.host_sync.doc.filter(|d| *d != uid);
+            let shown = self.session.active_index();
+            for i in 0..self.session.documents().len() {
+                self.session.set_active(i);
+                let Some(d) = self.session.active_mut().filter(|d| d.uid != uid) else { continue };
+                let from_room = Some(d.uid) == room;
+                match d.sync_take_unconfirmed() {
+                    Some(c) if from_room && !c.is_empty() => self.host_sync.carry = Some(c),
+                    Some(c) => self.host_sync.lost += c.len(),
+                    None => {}
+                }
+            }
+            self.session.set_active(shown);
             while let Some(i) = self.session.documents().iter().position(|d| d.uid != uid) {
                 self.session.close_document(i);
             }
         }
         self.host_sync.opened.push_back(uid);
     }
-}
-
-/// The largest id the saved copy uses, for `minFrom` before the first lease: its sheet ids (the
-/// meta's, or one per sheet of a fresh workbook).
-fn start_max_id(s: &Start, sheets: u64) -> u64 {
-    let from_meta = s.meta.as_deref().and_then(|m| serde_json::from_str::<Json>(m).ok()).and_then(|m| {
-        m.get("sheets").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_u64).max().unwrap_or(0))
-    });
-    from_meta.unwrap_or(sheets)
 }
 
 /// SHA-256 of `bytes`, lower-case hex (the blob channel's hash).
@@ -1070,22 +1166,143 @@ mod tests {
         assert_eq!(sent(&mut a, "collab-changed").remove(0)["baseRev"], 1);
     }
 
-    /// The edits the server had not confirmed are laid again on the reloaded workbook and sent.
+    /// The edits the server had not confirmed are laid on the reloaded workbook where their rows
+    /// went (a row the others put in on top moves them down) and sent; an edit on a row the others
+    /// deleted is lost and counted.
     #[test]
-    #[ignore = "needs the engine to carry unconfirmed ops onto a joined workbook (word sync_reset, pdf sync_reapply)"]
     fn a_reset_lays_the_unconfirmed_edits_on_the_reloaded_workbook() {
         let mut a = joined(1000);
         let mut b = joined(100_000);
         set(&mut a, "A1", "mine");
+        set(&mut a, "A3", "on a deleted row");
         a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
         a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-resync").len(), 1);
+        sent(&mut a, "collab-changed");
+        b.run("home.deleteRows", json!({ "rows": "3:3" })).unwrap();
+        b.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        b.pump_sync();
+        let theirs = sent(&mut b, "collab-changed").remove(0);
+        b.host_sync.inbox.push_back(apply(1, &theirs, true));
+        b.pump_sync();
         let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
         a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
         host_open(&mut a, &bytes, true, false);
         a.host_sync.inbox.push_back(ids(200_000));
         a.pump_sync();
-        assert_eq!(shown(&a, "A1"), "mine");
-        assert_eq!(sent(&mut a, "collab-changed").len(), 1);
+        assert_eq!((shown(&a, "A1"), shown(&a, "A2")), (String::new(), "mine".to_string()));
+        let out = sent(&mut a, "collab-changed");
+        assert_eq!((out.len(), out[0]["baseRev"].as_u64()), (1, Some(1)), "sent on the saved copy's revision");
+        let toast = a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains('1'), "one edit lost: {toast}");
+        // The others get it where it belongs.
+        b.host_sync.inbox.push_back(apply(2, &out[0], false));
+        b.pump_sync();
+        assert_eq!(shown(&b, "A2"), "mine");
+    }
+
+    /// Reloaded view-only, the page cannot send the edits it held: they are counted, not laid.
+    #[test]
+    fn a_reset_onto_a_view_only_reload_counts_the_unconfirmed_edits() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        set(&mut a, "A1", "mine");
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
+        a.pump_sync();
+        sent(&mut a, "collab-changed");
+        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
+        host_open(&mut a, &bytes, true, true);
+        assert_eq!(shown(&a, "A1"), "");
+        assert!(a.session.active().is_some_and(|d| !d.is_dirty() && d.sync_pending() == 0));
+        assert!(sent(&mut a, "collab-changed").is_empty());
+        let toast = a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains('1'), "{toast}");
+    }
+
+    /// My selection and the others' places move with the rows and columns the edits put in or
+    /// delete, as word's carets move with text: a range below a row put in goes down, one on deleted rows shrinks
+    /// to the row after them, one on a deleted sheet is dropped.
+    #[test]
+    fn the_others_places_follow_line_edits() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        let at = |sheet: usize, r: &str| crate::remote_cursors::RemoteCursor {
+            conn: sheet as u64,
+            name: "Kim".into(),
+            color: [1, 2, 3],
+            view: false,
+            sheet,
+            range: gridcraft_engine::core::RangeRef::parse(r).unwrap(),
+        };
+        b.run("home.insertSheet", json!({})).unwrap();
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, false));
+        a.pump_sync();
+        b.host_sync.inbox.push_back(apply(1, &m, true));
+        b.pump_sync();
+        for x in [&mut a, &mut b] {
+            std::sync::Arc::make_mut(&mut x.session.active_mut().unwrap().wb).active_sheet = 0;
+        }
+        a.remote.list = vec![at(0, "B3:C4"), at(0, "A6:A7"), at(1, "A1")];
+        a.session.active_mut().unwrap().selection = gridcraft_engine::selection::Selection::at(CellRef::parse("D3").unwrap());
+        b.run("home.insertRows", json!({ "rows": "1:2" })).unwrap();
+        b.run("home.insertColumns", json!({ "cols": "A:A" })).unwrap();
+        b.run("home.deleteRows", json!({ "rows": "8:9" })).unwrap();
+        b.run("home.deleteSheet", json!({ "sheet": 1 })).unwrap();
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(2, &m, false));
+        a.pump_sync();
+        let places: Vec<String> = a.remote.list.iter().map(|c| format!("{}:{}", c.sheet, c.range.a1())).collect();
+        assert_eq!(places, ["0:C5:D6", "0:B8"]);
+        // Mine too.
+        assert_eq!(a.session.active().unwrap().selection.a1(), "E5");
+    }
+
+    /// What the engine tells about an edit of mine (here a merge that lost to an overlapping one
+    /// ordered first; a change pushed off comes the same way) is shown.
+    #[test]
+    fn the_engines_notices_are_shown() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        a.run("home.mergeCells", json!({ "range": "A1:B2" })).unwrap();
+        b.run("home.mergeCells", json!({ "range": "B2:C3" })).unwrap();
+        a.pump_sync();
+        b.pump_sync();
+        let (first, second) = (sent(&mut a, "collab-changed").remove(0), sent(&mut b, "collab-changed").remove(0));
+        b.host_sync.inbox.push_back(apply(1, &first, false));
+        b.host_sync.inbox.push_back(apply(2, &second, true));
+        b.toast = None;
+        b.pump_sync();
+        let toast = b.toast.as_ref().map(|t| t.0.clone());
+        assert_eq!(toast.as_deref(), Some(gridcraft_engine::sync::MERGE_DROPPED));
+    }
+
+    /// A change that waits for picture bytes the host never sends: past [`BLOB_WAIT_MS`] the page
+    /// catches up from the saved copy instead of waiting for good.
+    #[test]
+    fn a_change_waits_for_its_picture_bytes_only_so_long() {
+        let mut a = joined(1000);
+        let hash = "ab".repeat(32);
+        let change = json!({ "rev": 1, "baseRev": 0, "data": { "v": 1, "ops": [], "blobs": [hash] } });
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-apply", "changes": [change] }));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-need-blob").len(), 1);
+        a.pump_sync();
+        assert!(sent(&mut a, "collab-need-blob").is_empty(), "asked once");
+        assert!(sent(&mut a, "collab-resync").is_empty(), "still waiting");
+        // An id lease asked for meanwhile is not held up behind it (as pdf's page).
+        a.host_sync.lease_out = true;
+        a.host_sync.inbox.push_back(ids(500_000));
+        a.pump_sync();
+        assert_eq!((a.host_sync.inbox.len(), a.host_sync.lease_out), (1, false));
+        assert!(a.host_sync.wake_in().is_some_and(|d| d.as_millis() > 0), "a pass is due when the wait ends");
+        a.host_sync.blob_wait_since = Some(crate::now_ms() - BLOB_WAIT_MS - 1.0);
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-resync").len(), 1);
+        assert!(a.host_sync.inbox.is_empty() && a.host_sync.asked.is_empty());
     }
 
     /// The status lines follow the interface language.

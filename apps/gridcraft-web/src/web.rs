@@ -138,6 +138,10 @@ impl eframe::App for WebShell {
         self.app.ui(ui);
         if let Some(bridge) = &self.bridge {
             bridge.sync(&mut self.app);
+            // A retry or a wait timing out comes due without any input.
+            if let Some(after) = self.app.host_sync.wake_in() {
+                ui.ctx().request_repaint_after(after);
+            }
         }
     }
 }
