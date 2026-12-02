@@ -2363,10 +2363,14 @@ impl DocState {
                 let mut renum = Vec::new();
                 let mut extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
                 fill_ends(&mut extra, &st.lids, &self.wb);
-                if !extra.is_empty() && renum.is_empty() {
+                if !extra.is_empty() {
                     st.keys = pk;
                     note_local(&mut st.anchors, &extra);
                     ops.extend(extra);
+                }
+                // New objects take the numbers the others give them too.
+                if !renum.is_empty() {
+                    sync_obj::renumber(Arc::make_mut(&mut self.wb), &renum);
                 }
             }
             let edited: Vec<SheetId> = ops.iter().filter_map(|o| if let Op::Lines { s, .. } = o { Some(*s) } else { None }).collect();

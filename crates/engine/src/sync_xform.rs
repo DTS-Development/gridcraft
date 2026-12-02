@@ -367,6 +367,15 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             let mut item = item.clone();
             let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
+            // A table's columns are lines of their own: its list follows the edit (the ids give
+            // where it ends).
+            if *xs == s
+                && *kind == ObjKind::Table
+                && !rows
+                && let Some(moved) = sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes)
+            {
+                item = moved;
+            }
             return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone(), sizes: sizes.clone() } }];
         }
         {
@@ -451,6 +460,15 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             if !ends.is_empty() {
                 let mut item = item.clone();
                 sync_obj::adjust_texts(*kind, &mut item, *xs, s, rows, at, count, insert);
+                // A table's columns are lines of their own: its list follows the edit (the ids
+                // give where it ends).
+                if *xs == s
+                    && *kind == ObjKind::Table
+                    && !rows
+                    && let Some(moved) = sync_obj::shift_item(*kind, &item, rows, at, count, insert)
+                {
+                    item = moved;
+                }
                 return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone(), sizes: sizes.clone() } }];
             }
             let mut item = item.clone();
