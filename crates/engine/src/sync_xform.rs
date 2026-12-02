@@ -31,6 +31,7 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                 return vec![];
             }
             (Op::Prop { s, p }, Op::Prop { s: s2, p: p2 }) if s == s2 && p.slot() == p2.slot() => return vec![],
+            (Op::Name { scope, key, .. }, Op::Name { scope: s2, key: k2, .. }) if scope == s2 && key == k2 => return vec![],
             (
                 Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: Some(mine), ends, sizes } },
                 Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Put { props: Some(theirs), .. } },
@@ -89,6 +90,8 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                 vec![]
             }
             Op::SheetMove { id: m, .. } if m == id => vec![],
+            // A sheet's names go with it.
+            Op::Name { scope, .. } if scope == id => vec![],
             _ => vec![x.clone()],
         },
         _ => vec![x.clone()],
@@ -146,6 +149,20 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 
 #[allow(clippy::too_many_arguments)]
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
+    // A name's formula follows the edit as the replay moves names (they live on no sheet).
+    if let Op::Name { scope, key, def: Some(w) } = x {
+        let axis = if rows { Axis::Rows } else { Axis::Cols };
+        let edit = match (holes.is_empty(), insert) {
+            (false, _) => Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() },
+            (true, true) => Edit::Insert { axis, at, count },
+            (true, false) => Edit::Delete { axis, at, count },
+        };
+        let mut w = w.clone();
+        if let Ok(e) = gridcraft_formula::parse(&w.formula) {
+            w.formula = gridcraft_formula::print(&adjust(e, "\u{0}", &host_name(s), &edit));
+        }
+        return vec![Op::Name { scope: *scope, key: key.clone(), def: Some(w) }];
+    }
     // The print area moves as the replay moves it (a delete with holes: the span goes, then the
     // lines that stand come back at its start); one whose lines all go is cleared, not dropped.
     if let Op::Prop { s: xs, p: SheetProp::PrintArea(Some(r)) } = x

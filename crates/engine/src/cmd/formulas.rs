@@ -270,7 +270,9 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
                 let at = d.selection.active;
                 gridcraft_formula::print(&gridcraft_formula::adjust::shift_relative_wrapping(e, -(at.row as i64), -(at.col as i64)))
             }
-            _ => r.trim_start_matches('=').to_string(),
+            // Written the way a cell formula is (Excel shows `='Sheet1'!A1` as `=Sheet1!A1`).
+            Ok(e) => gridcraft_formula::print(&e),
+            Err(_) => r.trim_start_matches('=').to_string(),
         },
         None => {
             let sh = d.wb.active().ok_or(EngineError::NoDocument)?;

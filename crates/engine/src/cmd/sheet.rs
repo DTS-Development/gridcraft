@@ -850,8 +850,12 @@ pub(crate) fn rename_sheet_core(cx: &mut Ctx, i: usize, name: &str) -> Result<()
         }
     }
     for n in cx.wb.names.iter_mut() {
+        // Only the names that point at it (as with the cells): the others keep their text.
         if let Ok(e) = gridcraft_formula::parse(&n.formula) {
-            n.formula = gridcraft_formula::print(&gridcraft_formula::adjust::rename_sheet(e, &old, name));
+            let ne = gridcraft_formula::adjust::rename_sheet(e.clone(), &old, name);
+            if ne != e {
+                n.formula = gridcraft_formula::print(&ne);
+            }
         }
     }
     cx.structural = true;

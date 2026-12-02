@@ -18,21 +18,25 @@
 //! * **Sheet list** (add, delete, move): by sheet id and an anchor sheet, never by index. The
 //!   order is rebuilt from the confirmed order plus the unconfirmed sheet ops, so two people
 //!   adding after the same sheet end in the same order. A sheet's own cells follow as registers.
+//! * **Defined names** are registers keyed by scope (a sheet id, 0 for the workbook) and the
+//!   name in lower case ([`Op::Name`]); their formulas follow line edits as the replay moves
+//!   them. Renaming a name is removing the old key and putting the new one: a change someone
+//!   made to the old one meanwhile puts it back (no edit is lost). A sheet's names go with it.
 //!
 //! Other structural commands (move columns, insert cells, sort, paste…) travel as the cell
 //! registers they changed: they converge, but formulas elsewhere that point into the moved cells
-//! are not rewritten in a concurrent edit. Not here yet: object lists (tables, charts, merges,
-//! conditional formats…), defined names, and an undo that leaves other people's cells alone;
-//! snapshot undo restores whole workbooks, so a document in sync mode must not offer it.
+//! are not rewritten in a concurrent edit. Objects (tables, charts, merges…) are in
+//! [`crate::sync_obj`]. Not here yet: an undo that leaves other people's cells alone; snapshot
+//! undo restores whole workbooks, so a document in sync mode must not offer it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_collab_ot::client::{Batch, Entry, SyncClient};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Cell, Color, Formula, LineInfo, PrintSettings, Sheet, SheetProtection, Style, Visibility, Workbook};
+use gridcraft_model::{Cell, Color, DefinedName, Formula, LineInfo, PrintSettings, Sheet, SheetProtection, Style, Visibility, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -217,6 +221,25 @@ pub enum Op {
         key: u64,
         edit: ObjEdit,
     },
+    /// A defined name: `scope` is the sheet of a sheet-level name (0: the workbook), `key` the name
+    /// in lower case (names are told apart without case); `def: None` removes it. A register:
+    /// renaming a name is removing the old one and putting the new one.
+    Name {
+        scope: SheetId,
+        key: String,
+        def: Option<WireName>,
+    },
+}
+
+/// A defined name as it travels: its formula names sheets by id (see [`to_wire_text`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireName {
+    pub name: String,
+    pub formula: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 /// What a line edit carries of the line ids: an insert the id of its first new line and of the
@@ -620,7 +643,42 @@ fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mu
             }
         }
     }
+    if old.names != new.names || old_ids_map != new_ids_map {
+        diff_names(old, &old_ids_map, new, &new_ids_map, &mut ops);
+    }
     ops
+}
+
+/// The defined names of `wb` by scope and key (see [`Op::Name`]). Names of a sheet without an id
+/// yet, or of the stand-in sheet, are not shared.
+fn names_by_key(wb: &Workbook, ids: &Ids) -> BTreeMap<(SheetId, String), WireName> {
+    wb.names
+        .iter()
+        .filter_map(|n| {
+            let scope = match n.scope {
+                None => 0,
+                Some(i) => wb.sheets.get(i).map(|s| s.sync_id).filter(|id| *id != 0 && *id != FALLBACK)?,
+            };
+            let def = WireName { name: n.name.clone(), formula: to_wire_text(&n.formula, ids), comment: n.comment.clone(), hidden: n.hidden };
+            Some(((scope, n.name.to_lowercase()), def))
+        })
+        .collect()
+}
+
+/// The names that changed, as [`Op::Name`]s. The formulas are compared as they travel: one whose
+/// text stayed may name another sheet now (see [`diff_sheet`]).
+fn diff_names(old: &Workbook, old_ids: &Ids, new: &Workbook, new_ids: &Ids, ops: &mut Vec<Op>) {
+    let (a, b) = (names_by_key(old, old_ids), names_by_key(new, new_ids));
+    let sheets: HashSet<SheetId> = new.sheets.iter().map(|s| s.sync_id).collect();
+    for (k, v) in &b {
+        if a.get(k) != Some(v) {
+            ops.push(Op::Name { scope: k.0, key: k.1.clone(), def: Some(v.clone()) });
+        }
+    }
+    // (The names of a deleted sheet go with it.)
+    for k in a.keys().filter(|k| !b.contains_key(*k) && (k.0 == 0 || sheets.contains(&k.0))) {
+        ops.push(Op::Name { scope: k.0, key: k.1.clone(), def: None });
+    }
 }
 
 /// The cells and rows an application touched, by sheet index.
@@ -704,6 +762,35 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
                     && let Some(sh) = wb.sheet_mut(si)
                 {
                     p.write(sh);
+                }
+            }
+            Op::Name { scope, key, def } => {
+                let scope = match *scope {
+                    0 => None,
+                    s => match index.get(&s) {
+                        Some(&si) => Some(si),
+                        None => continue,
+                    },
+                };
+                let at = wb.names.iter().position(|n| n.scope == scope && n.name.to_lowercase() == *key);
+                match (def, at) {
+                    (Some(w), at) => {
+                        let n = DefinedName {
+                            name: w.name.clone(),
+                            scope,
+                            formula: from_wire_text(&w.formula, wb),
+                            comment: w.comment.clone(),
+                            hidden: w.hidden,
+                        };
+                        match at {
+                            Some(i) => wb.names[i] = n,
+                            None => wb.names.push(n),
+                        }
+                    }
+                    (None, Some(i)) => {
+                        wb.names.remove(i);
+                    }
+                    (None, None) => {}
                 }
             }
             _ => {}
@@ -1113,6 +1200,12 @@ fn apply_to_doc(
             }
             Op::Prop { .. } => {
                 run.push(op);
+                changed = true;
+            }
+            Op::Name { .. } => {
+                // What every formula using it gives changes.
+                run.push(op);
+                structural = true;
                 changed = true;
             }
             Op::Lines { s, rows, at, count, insert, holes, ids: lref } => {
@@ -1903,7 +1996,7 @@ impl DocState {
             let active_id = self.wb.sheets.get(self.wb.active_sheet).map(|s| s.sync_id);
             if sheet_ids(&self.wb) != order {
                 let wb = Arc::make_mut(&mut self.wb);
-                reorder(wb, &order);
+                keep_name_scopes(wb, |wb| reorder(wb, &order));
                 if let Some(i) = active_id.and_then(|id| wb.sheets.iter().position(|s| s.sync_id == id)) {
                     wb.active_sheet = i;
                 }

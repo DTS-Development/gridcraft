@@ -59,6 +59,18 @@ pub fn check_op(op: &Op) -> Result<(), String> {
             sheet(*id)?;
             after.map_or(Ok(()), sheet)
         }
+        Op::Name { scope, key, def } => {
+            if *scope != 0 {
+                sheet(*scope)?;
+            }
+            if key.is_empty() || key.chars().count() > 255 {
+                return Err("a name that is empty or too long".into());
+            }
+            match def {
+                Some(d) if d.name.to_lowercase() != *key => Err("a name that is not its key".into()),
+                _ => Ok(()),
+            }
+        }
         Op::Obj { s, kind, edit, .. } => {
             sheet(*s)?;
             if let ObjEdit::Put { sizes, .. } = edit
@@ -189,6 +201,19 @@ mod tests {
         assert!(!ok(vec![(9, 2)]));
         assert!(!ok(vec![(u32::MAX, 2)]));
         assert!(check_op(&lines(0, 3, true, vec![(0, 1)], LineRef::default())).is_err());
+    }
+
+    #[test]
+    fn a_name_is_its_key_and_on_a_real_sheet() {
+        let def = |n: &str| Some(crate::sync::WireName { name: n.into(), formula: "1".into(), comment: String::new(), hidden: false });
+        let name = |scope: u64, key: &str, d| check_op(&Op::Name { scope, key: key.into(), def: d });
+        assert!(name(0, "rate", def("Rate")).is_ok());
+        assert!(name(7, "rate", None).is_ok());
+        assert!(name(0, "rate", def("Other")).is_err());
+        assert!(name(0, "", None).is_err());
+        assert!(name(0, &"a".repeat(256), None).is_err());
+        assert!(name(FALLBACK, "rate", None).is_err());
+        assert!(name(MAX_ID, "rate", None).is_err());
     }
 
     #[test]

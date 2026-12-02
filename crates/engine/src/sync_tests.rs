@@ -155,6 +155,16 @@ fn normalized(wb: &Workbook) -> String {
         format!("{:04x}", x.finish() & 0xffff)
     };
     let mut out = Vec::new();
+    let mut names: Vec<String> = wb
+        .names
+        .iter()
+        .filter_map(|n| {
+            let scope = n.scope.map_or(0, |i| wb.sheets[i].sync_id);
+            (scope != crate::sync::FALLBACK).then(|| format!("name {scope} {} ={} {:?} {}", n.name, n.formula, n.comment, n.hidden))
+        })
+        .collect();
+    names.sort();
+    out.extend(names);
     for sh in &wb.sheets {
         // The stand-in sheet of a document with no sheets is local; its content is not synced.
         if sh.sync_id == crate::sync::FALLBACK {
@@ -593,7 +603,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(31) {
+    match rng.below(33) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -686,6 +696,23 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             let areas = ["rows", "columns", "values", "filters"];
             drop(c.s.execute("pivot.addField", json!({"field": format!("{}", 1 + rng.below(3)), "area": areas[rng.below(4) as usize]})));
         }
+        // Defined names: put, changed, renamed and deleted, at both scopes, and used by formulas.
+        31 => {
+            let names: Vec<String> = c.doc().wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let scope = if rng.below(2) == 0 { "Workbook".to_string() } else { names[sheet as usize].clone() };
+            let target = &names[rng.below(n) as usize];
+            let name = format!("N{}", rng.below(4));
+            let refers = format!("='{target}'!$B${}:$C${}", 1 + rng.below(6), 3 + rng.below(6));
+            match rng.below(4) {
+                0 => drop(c.s.execute("formulas.deleteName", json!({"name": name, "scope": scope}))),
+                1 => drop(c.s.execute(
+                    "formulas.defineName",
+                    json!({"name": format!("N{}", rng.below(4)), "refersTo": refers, "scope": scope, "oldName": name, "oldScope": scope}),
+                )),
+                _ => drop(c.s.execute("formulas.defineName", json!({"name": name, "refersTo": refers, "scope": scope, "comment": format!("c{}", rng.below(3))}))),
+            }
+        }
+        32 => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("=SUM(N{})", rng.below(4))}))),
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }
@@ -1669,4 +1696,146 @@ fn a_sheet_level_name_stays_on_its_sheet_when_others_add_move_and_delete_sheets(
     assert!(!after.iter().any(|n| n.0 == "Gone"), "{after:?}");
     let book = d.wb.names.iter().find(|n| n.name == "Book").expect("book");
     assert!(book.formula.contains("#REF!"), "{}", book.formula);
+}
+
+/// Each name of `wb`: its scope's sync id, name, formula, comment and whether it is hidden, sorted.
+fn names_of(wb: &Workbook) -> Vec<(u64, String, String, String, bool)> {
+    let mut v: Vec<_> = wb
+        .names
+        .iter()
+        .map(|n| (n.scope.map_or(0, |i| wb.sheets[i].sync_id), n.name.clone(), n.formula.clone(), n.comment.clone(), n.hidden))
+        .collect();
+    v.sort();
+    v
+}
+
+fn assert_names_same(room: &mut Room) -> Vec<(u64, String, String, String, bool)> {
+    let first = names_of(&room.clients[0].doc().wb);
+    for i in 0..room.clients.len() {
+        let d = room.clients[i].doc();
+        assert!(d.sync_healed().is_empty(), "c{i}: {:?}", d.sync_healed());
+        assert_eq!(names_of(&d.wb), first, "c{i}");
+        assert_eq!(names_of(&d.sync_confirmed().expect("confirmed")), first, "c{i} confirmed");
+    }
+    first
+}
+
+#[test]
+fn a_name_defined_changed_and_deleted_reaches_everyone() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 9})).expect("sheet");
+    room.settle();
+    let second = room.clients[0].doc().wb.sheets[1].name.clone();
+    let c = &mut room.clients[0].s;
+    c.execute("formulas.defineName", json!({"name": "Rate", "refersTo": "=0.07", "comment": "tax"})).expect("name");
+    c.execute("formulas.defineName", json!({"name": "Spot", "refersTo": format!("={second}!$C$3"), "scope": second})).expect("name");
+    c.execute("formulas.defineName", json!({"name": "Old", "refersTo": "=Sheet1!$A$1"})).expect("name");
+    room.settle();
+    let got = assert_names_same(&mut room);
+    assert_eq!(got.len(), 3, "{got:?}");
+    // The other one changes one, renames the sheet another names, and deletes the third.
+    let c = &mut room.clients[1].s;
+    c.execute("formulas.defineName", json!({"name": "Rate", "refersTo": "=0.1", "oldName": "Rate"})).expect("edit");
+    c.execute("sheet.rename", json!({"sheet": second, "name": "Other"})).expect("rename");
+    c.execute("formulas.deleteName", json!({"name": "Old"})).expect("delete");
+    room.settle();
+    let got = assert_names_same(&mut room);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().any(|n| n.1 == "Rate" && n.2 == "0.1"), "{got:?}");
+    assert!(got.iter().any(|n| n.1 == "Spot" && n.2 == "Other!$C$3"), "{got:?}");
+}
+
+#[test]
+fn a_name_defined_while_rows_go_in_points_at_the_same_cells_everywhere() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("formulas.defineName", json!({"name": "Spot", "refersTo": "=Sheet1!$B$3:$C$6"})).expect("name");
+        room.clients[1].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        let got = assert_names_same(&mut room);
+        assert_eq!(got.iter().map(|n| n.2.as_str()).collect::<Vec<_>>(), ["Sheet1!$B$5:$C$8"], "first {first}");
+    }
+}
+
+#[test]
+fn two_people_defining_one_name_at_once_keep_the_later_one() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("formulas.defineName", json!({"name": "Rate", "refersTo": "=1"})).expect("name");
+        room.clients[1].s.execute("formulas.defineName", json!({"name": "RATE", "refersTo": "=2"})).expect("name");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        let got = assert_names_same(&mut room);
+        assert_eq!(got.len(), 1, "first {first}: {got:?}");
+        assert_eq!(got[0].2, if first == 0 { "2" } else { "1" }, "first {first}");
+    }
+}
+
+#[test]
+fn a_name_of_a_sheet_deleted_meanwhile_goes_with_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("home.insertSheet", json!({"before": 9})).expect("sheet");
+        room.settle();
+        let second = room.clients[0].doc().wb.sheets[1].name.clone();
+        room.clients[0]
+            .s
+            .execute("formulas.defineName", json!({"name": "Spot", "refersTo": format!("={second}!$C$3"), "scope": second}))
+            .expect("name");
+        room.clients[0].s.execute("formulas.defineName", json!({"name": "Far", "refersTo": format!("={second}!$C$3")})).expect("name");
+        room.clients[1].s.execute("home.deleteSheet", json!({"sheet": second})).expect("delete");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        let got = assert_names_same(&mut room);
+        assert_eq!(got.iter().map(|n| (n.1.as_str(), n.2.as_str())).collect::<Vec<_>>(), [("Far", "#REF!")], "first {first}");
+    }
+}
+
+#[test]
+fn a_name_that_came_in_after_my_rename_reads_the_same_as_the_confirmed_one() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("sheet.rename", json!({"sheet": 0, "name": "Mine"})).expect("rename");
+    room.clients[1].s.execute("formulas.defineName", json!({"name": "Far", "refersTo": "='Nope'!$A$1"})).expect("name");
+    room.flush(1);
+    room.flush(0);
+    room.settle();
+    let got = assert_names_same(&mut room);
+    assert_eq!(got.len(), 1, "{got:?}");
+}
+
+#[test]
+fn a_name_on_a_sheet_stays_there_when_my_sheet_order_is_put_back() {
+    // My sheet move and another's put the list in the order the server gave them.
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        for _ in 0..2 {
+            room.clients[0].s.execute("home.insertSheet", json!({"before": 9})).expect("sheet");
+        }
+        room.settle();
+        let names: Vec<String> = room.clients[0].doc().wb.sheets.iter().map(|s| s.name.clone()).collect();
+        room.clients[0]
+            .s
+            .execute("formulas.defineName", json!({"name": "Spot", "refersTo": "=1", "scope": names[2]}))
+            .expect("name");
+        room.settle();
+        room.clients[0].s.execute("sheet.move", json!({"sheet": names[0], "to": 2})).expect("move");
+        room.clients[1].s.execute("sheet.move", json!({"sheet": names[2], "to": 0})).expect("move");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_names_same(&mut room);
+    }
+}
+
+#[test]
+fn a_name_reads_the_same_for_its_author_and_for_the_others() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("formulas.defineName", json!({"name": "Spot", "refersTo": "='Sheet1'!$B$2"})).expect("name");
+    room.settle();
+    let got = assert_names_same(&mut room);
+    assert_eq!(got[0].2, "Sheet1!$B$2");
 }
