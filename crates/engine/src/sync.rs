@@ -22,6 +22,10 @@
 //!   name in lower case ([`Op::Name`]); their formulas follow line edits as the replay moves
 //!   them. Renaming a name is removing the old key and putting the new one: a change someone
 //!   made to the old one meanwhile puts it back (no edit is lost). A sheet's names go with it.
+//! * **Workbook settings** (properties, calculation, structure lock, theme, custom lists) are
+//!   registers by slot ([`BookProp`]); named cell styles are registers by name. With iterative
+//!   calculation on, a circular reference starts from the value it shows, so its value depends on
+//!   how often each client worked it out (as in Excel): it is the one value that may differ.
 //!
 //! Other structural commands (move columns, insert cells, sort, paste…) travel as the cell
 //! registers they changed: they converge, but formulas elsewhere that point into the moved cells
@@ -36,7 +40,10 @@ use craft_collab_ot::client::{Batch, Entry, SyncClient};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{Axis, Edit};
-use gridcraft_model::{Cell, Color, DefinedName, Formula, LineInfo, PrintSettings, Sheet, SheetProtection, Style, Visibility, Workbook};
+use gridcraft_model::{
+    CalcMode, CalcSettings, Cell, Color, DefinedName, DocProps, Formula, LineInfo, PasswordHash, PrintSettings, Sheet, SheetProtection, Style, Theme, Visibility,
+    Workbook,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -229,6 +236,72 @@ pub enum Op {
         key: String,
         def: Option<WireName>,
     },
+    /// A workbook setting.
+    Book {
+        p: BookProp,
+    },
+    /// A named cell style (Home › Cell Styles), keyed by its name in lower case; `def: None`
+    /// removes it.
+    CellStyle {
+        key: String,
+        def: Option<(String, Style)>,
+    },
+}
+
+/// A workbook-level setting (shared by everyone; the last write wins). The active sheet and the
+/// parts a file brings that no command changes (macros, the date system, kept parts) never travel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BookProp {
+    Props(Box<DocProps>),
+    Calc(Box<CalcSettings>),
+    /// Whether the sheet list is locked, and the password hash that unlocks it.
+    Structure(bool, Option<PasswordHash>),
+    Theme(Box<Theme>),
+    CustomLists(Vec<Vec<String>>),
+}
+
+impl BookProp {
+    pub(crate) fn slot(&self) -> u8 {
+        match self {
+            BookProp::Props(_) => 0,
+            BookProp::Calc(_) => 1,
+            BookProp::Structure(..) => 2,
+            BookProp::Theme(_) => 3,
+            BookProp::CustomLists(_) => 4,
+        }
+    }
+    /// The settings that differ between `old` and `new`, as `new` has them.
+    fn changed(old: &Workbook, new: &Workbook) -> Vec<BookProp> {
+        let mut out = Vec::new();
+        if old.props != new.props {
+            out.push(BookProp::Props(Box::new(new.props.clone())));
+        }
+        if old.calc != new.calc {
+            out.push(BookProp::Calc(Box::new(new.calc.clone())));
+        }
+        if (old.protected_structure, &old.structure_password) != (new.protected_structure, &new.structure_password) {
+            out.push(BookProp::Structure(new.protected_structure, new.structure_password.clone()));
+        }
+        if old.theme != new.theme {
+            out.push(BookProp::Theme(Box::new(new.theme.clone())));
+        }
+        if old.custom_lists != new.custom_lists {
+            out.push(BookProp::CustomLists(new.custom_lists.clone()));
+        }
+        out
+    }
+    fn write(&self, wb: &mut Workbook) {
+        match self {
+            BookProp::Props(v) => wb.props = (**v).clone(),
+            BookProp::Calc(v) => wb.calc = (**v).clone(),
+            BookProp::Structure(on, pw) => {
+                wb.protected_structure = *on;
+                wb.structure_password = pw.clone();
+            }
+            BookProp::Theme(v) => wb.theme = (**v).clone(),
+            BookProp::CustomLists(v) => wb.custom_lists = v.clone(),
+        }
+    }
 }
 
 /// A defined name as it travels: its formula names sheets by id (see [`to_wire_text`]).
@@ -394,7 +467,7 @@ fn ids_of(wb: &Workbook) -> Ids {
     wb.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.name.to_lowercase(), s.sync_id)).collect()
 }
 
-fn map_sheet_names(e: gridcraft_formula::Expr, f: &dyn Fn(&str) -> Option<String>) -> gridcraft_formula::Expr {
+pub(crate) fn map_sheet_names(e: gridcraft_formula::Expr, f: &dyn Fn(&str) -> Option<String>) -> gridcraft_formula::Expr {
     use gridcraft_formula::{Expr, SheetSel};
     e.map(&mut |x| match x {
         Expr::Ref(mut r) => {
@@ -646,6 +719,10 @@ fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mu
     if old.names != new.names || old_ids_map != new_ids_map {
         diff_names(old, &old_ids_map, new, &new_ids_map, &mut ops);
     }
+    ops.extend(BookProp::changed(old, new).into_iter().map(|p| Op::Book { p }));
+    if old.cell_styles != new.cell_styles {
+        diff_cell_styles(old, new, &mut ops);
+    }
     ops
 }
 
@@ -678,6 +755,20 @@ fn diff_names(old: &Workbook, old_ids: &Ids, new: &Workbook, new_ids: &Ids, ops:
     // (The names of a deleted sheet go with it.)
     for k in a.keys().filter(|k| !b.contains_key(*k) && (k.0 == 0 || sheets.contains(&k.0))) {
         ops.push(Op::Name { scope: k.0, key: k.1.clone(), def: None });
+    }
+}
+
+/// The named cell styles that changed, as [`Op::CellStyle`]s.
+fn diff_cell_styles(old: &Workbook, new: &Workbook, ops: &mut Vec<Op>) {
+    let by_key = |wb: &Workbook| -> BTreeMap<String, (String, Style)> { wb.cell_styles.iter().map(|(n, s)| (n.to_lowercase(), (n.clone(), s.clone()))).collect() };
+    let (a, b) = (by_key(old), by_key(new));
+    for (k, v) in &b {
+        if a.get(k) != Some(v) {
+            ops.push(Op::CellStyle { key: k.clone(), def: Some(v.clone()) });
+        }
+    }
+    for k in a.keys().filter(|k| !b.contains_key(*k)) {
+        ops.push(Op::CellStyle { key: k.clone(), def: None });
     }
 }
 
@@ -762,6 +853,18 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
                     && let Some(sh) = wb.sheet_mut(si)
                 {
                     p.write(sh);
+                }
+            }
+            Op::Book { p } => p.write(wb),
+            Op::CellStyle { key, def } => {
+                let at = wb.cell_styles.iter().position(|(n, _)| n.to_lowercase() == *key);
+                match (def, at) {
+                    (Some(d), Some(i)) => wb.cell_styles[i] = d.clone(),
+                    (Some(d), None) => wb.cell_styles.push(d.clone()),
+                    (None, Some(i)) => {
+                        wb.cell_styles.remove(i);
+                    }
+                    (None, None) => {}
                 }
             }
             Op::Name { scope, key, def } => {
@@ -1027,7 +1130,8 @@ fn float_sheet(op: &Op) -> Option<SheetId> {
 /// formats of the lines (a new line takes the format of the one before it).
 fn position_sheet(op: &Op) -> Option<(SheetId, u8)> {
     match op {
-        Op::Lines { s, .. } => Some((*s, 7)),
+        // (8: the lines themselves, which the defined names follow.)
+        Op::Lines { s, .. } => Some((*s, 15)),
         Op::Row { s, .. } | Op::Col { s, .. } => Some((*s, 5)),
         Op::Prop { s, p: SheetProp::PrintArea(_) } => Some((*s, 2)),
         _ => float_sheet(op).map(|s| (s, 1)),
@@ -1044,8 +1148,10 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     let area = |wb: &Workbook, s: SheetId| wb.sheets.iter().find(|x| x.sync_id == s).and_then(|x| x.print.print_area);
     let incoming: Vec<(SheetId, u8)> = incoming.iter().filter_map(position_sheet).collect();
     let (mut floats, mut areas, mut formats): (Vec<SheetId>, Vec<SheetId>, Vec<SheetId>) = (Vec::new(), Vec::new(), Vec::new());
+    let mut both_lines = false;
     for (s, m) in moved {
         let both = incoming.iter().filter(|x| x.0 == s).fold(0, |a, x| a | x.1) & m;
+        both_lines |= both & 8 != 0;
         if both & 1 != 0 && (sized(&st.anchors, s) || sized(&st.canchors, s)) {
             floats.push(s);
         }
@@ -1056,7 +1162,9 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
             formats.push(s);
         }
     }
-    if floats.is_empty() && areas.is_empty() && formats.is_empty() {
+    // The defined names point at ranges of positions on any sheet.
+    let names = (!d.wb.names.is_empty() || !st.confirmed.wb.names.is_empty()) && both_lines;
+    if floats.is_empty() && areas.is_empty() && formats.is_empty() && !names {
         return false;
     }
     floats.sort_unstable();
@@ -1068,7 +1176,14 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     st.confirmed.calc = calc;
     st.confirmed.undo = undo;
     st.confirmed.redo = redo;
-    let ops: Vec<Op> = st.client.pending().iter().filter(|o| o.is_list() || position_sheet(o).is_some()).cloned().collect();
+    // (For the names, their own edits and the renames that rewrite them as well.)
+    let ops: Vec<Op> = st
+        .client
+        .pending()
+        .iter()
+        .filter(|o| o.is_list() || position_sheet(o).is_some() || (names && matches!(o, Op::Name { .. } | Op::Prop { p: SheetProp::Name(_), .. })))
+        .cloned()
+        .collect();
     let (mut keys, mut lids, mut an) = (st.ckeys.clone(), st.clids.clone(), st.canchors.clone());
     let none = std::collections::HashSet::new();
     let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
@@ -1082,6 +1197,30 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
             && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si)
         {
             sh.print.print_area = pa;
+            changed = true;
+        }
+    }
+    if names {
+        // A sheet's names stay on it (scopes are sheet positions).
+        // Those on the stand-in sheet never travel: they stay as they are.
+        let at: HashMap<SheetId, usize> = d.wb.sheets.iter().enumerate().map(|(i, x)| (x.sync_id, i)).collect();
+        let on_stand_in = |wb: &Workbook, n: &DefinedName| n.scope.and_then(|i| wb.sheets.get(i)).is_some_and(|x| x.sync_id == FALLBACK);
+        let mut got: Vec<DefinedName> = scratch
+            .wb
+            .names
+            .iter()
+            .filter(|n| !on_stand_in(&scratch.wb, n))
+            .filter_map(|n| {
+                let scope = match n.scope {
+                    None => None,
+                    Some(i) => Some(*at.get(&scratch.wb.sheets.get(i)?.sync_id)?),
+                };
+                Some(DefinedName { scope, ..n.clone() })
+            })
+            .collect();
+        got.extend(d.wb.names.iter().filter(|n| on_stand_in(&d.wb, n)).cloned());
+        if got != d.wb.names {
+            Arc::make_mut(&mut d.wb).names = got;
             changed = true;
         }
     }
@@ -1206,6 +1345,16 @@ fn apply_to_doc(
                 // What every formula using it gives changes.
                 run.push(op);
                 structural = true;
+                changed = true;
+            }
+            Op::Book { p } => {
+                // Calculation settings other than manual work the workbook out again (as the command does).
+                structural |= matches!(p, BookProp::Calc(c) if c.mode != CalcMode::Manual);
+                run.push(op);
+                changed = true;
+            }
+            Op::CellStyle { .. } => {
+                run.push(op);
                 changed = true;
             }
             Op::Lines { s, rows, at, count, insert, holes, ids: lref } => {

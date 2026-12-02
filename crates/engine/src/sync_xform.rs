@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use craft_collab_ot::core::Transform;
 use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
-use crate::sync::{LineRef, Op, SheetId, SheetProp, WireFormula, host_name, next_sheet_name};
+use crate::sync::{LineRef, Op, SheetId, SheetProp, WireFormula, host_name, map_sheet_names, next_sheet_name};
 use crate::sync_anchor;
 use crate::sync_obj::{self, ObjEdit};
 
@@ -32,6 +32,8 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             }
             (Op::Prop { s, p }, Op::Prop { s: s2, p: p2 }) if s == s2 && p.slot() == p2.slot() => return vec![],
             (Op::Name { scope, key, .. }, Op::Name { scope: s2, key: k2, .. }) if scope == s2 && key == k2 => return vec![],
+            (Op::Book { p }, Op::Book { p: p2 }) if p.slot() == p2.slot() => return vec![],
+            (Op::CellStyle { key, .. }, Op::CellStyle { key: k2, .. }) if key == k2 => return vec![],
             (
                 Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: Some(mine), ends, sizes } },
                 Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Put { props: Some(theirs), .. } },
@@ -85,6 +87,29 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
     }
     match by {
         Op::Lines { s, rows, at, count, insert, holes, ids } => over_lines(x, *s, *rows, *at, *count, *insert, holes, ids, x_later),
+        // A name given to no sheet yet (on the wire every sheet that exists is an id) is the new
+        // sheet's from now on, as it is where the sheet came first.
+        Op::SheetAdd { id, shell, .. } => match (x, shell.get("name").and_then(|v| v.as_str())) {
+            (Op::Name { scope, key, def: Some(d) }, Some(n)) => {
+                let mut d = d.clone();
+                d.formula = bind_sheet_name(&d.formula, n, *id);
+                vec![Op::Name { scope: *scope, key: key.clone(), def: Some(d) }]
+            }
+            (Op::Cells { s, items }, Some(n)) => {
+                let items = items
+                    .iter()
+                    .map(|(r, c, cell)| {
+                        let mut cell = cell.clone();
+                        if let Some(f) = cell.as_mut().and_then(|c| c.formula.as_mut()) {
+                            f.text = bind_sheet_name(&f.text, n, *id);
+                        }
+                        (*r, *c, cell)
+                    })
+                    .collect();
+                vec![Op::Cells { s: *s, items }]
+            }
+            _ => vec![x.clone()],
+        },
         Op::SheetDelete { id } => match x {
             Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } if s == id => {
                 vec![]
@@ -96,6 +121,19 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
         },
         _ => vec![x.clone()],
     }
+}
+
+/// `text` with the sheet `name` (not an id) as the id `id`.
+fn bind_sheet_name(text: &str, name: &str, id: SheetId) -> String {
+    let Ok(e) = gridcraft_formula::parse(text) else { return text.to_string() };
+    let hit = std::cell::Cell::new(false);
+    let e = map_sheet_names(e, &|n| {
+        (!n.starts_with('#') && n.eq_ignore_ascii_case(name)).then(|| {
+            hit.set(true);
+            host_name(id)
+        })
+    });
+    if hit.get() { gridcraft_formula::print(&e) } else { text.to_string() }
 }
 
 /// The sheet an op names and the name it gives it (a new sheet, a rename).

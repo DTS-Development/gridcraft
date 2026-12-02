@@ -165,6 +165,7 @@ fn normalized(wb: &Workbook) -> String {
         .collect();
     names.sort();
     out.extend(names);
+    out.push(book_of(wb));
     for sh in &wb.sheets {
         // The stand-in sheet of a document with no sheets is local; its content is not synced.
         if sh.sync_id == crate::sync::FALLBACK {
@@ -274,7 +275,7 @@ fn label(op: &Op) -> String {
             })
             .collect::<Vec<_>>()
             .join(" "),
-        Op::SheetAdd { id, after, .. } => format!("SheetAdd {id} after {after:?}"),
+        Op::SheetAdd { id, after, shell } => format!("SheetAdd {id} after {after:?} name {}", shell.get("name").and_then(|n| n.as_str()).unwrap_or("?")),
         other => format!("{other:?}").chars().take(std::env::var("SYNC_LABEL").ok().and_then(|v| v.parse().ok()).unwrap_or(90)).collect(),
     }
 }
@@ -603,7 +604,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(33) {
+    match rng.below(35) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -713,6 +714,16 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             }
         }
         32 => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("=SUM(N{})", rng.below(4))}))),
+        // Workbook settings.
+        33 => drop(match rng.below(4) {
+            0 => c.s.execute("file.properties", json!({"title": format!("t{}", rng.below(5))})),
+            // (Not iterative calculation: a circular reference then starts from the value it shows, so
+            // its value depends on how often each client worked it out; see the module comment.)
+            1 => c.s.execute("formulas.calculationOptions", json!({"maxIterations": 1 + rng.below(9)})),
+            2 => c.s.execute("pageLayout.theme", json!({"name": (["Craft", "Ocean", "Ember"])[rng.below(3) as usize]})),
+            _ => c.s.execute("review.protectWorkbook", json!({})),
+        }),
+        34 => drop(c.s.execute("home.newCellStyle", json!({"name": format!("S{}", rng.below(3)), "fromCell": cell(rng)}))),
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }
@@ -1838,4 +1849,120 @@ fn a_name_reads_the_same_for_its_author_and_for_the_others() {
     room.settle();
     let got = assert_names_same(&mut room);
     assert_eq!(got[0].2, "Sheet1!$B$2");
+}
+
+/// The workbook settings everyone shares.
+fn book_of(wb: &Workbook) -> String {
+    let mut styles: Vec<String> = wb.cell_styles.iter().map(|(n, s)| format!("{n}={s:?}")).collect();
+    styles.sort();
+    format!(
+        "{:?}\n{:?}\n{} {:?}\n{:?}\n{:?}\n{styles:?}",
+        wb.props, wb.calc, wb.protected_structure, wb.structure_password, wb.theme, wb.custom_lists
+    )
+}
+
+fn assert_book_same(room: &mut Room) -> String {
+    let first = book_of(&room.clients[0].doc().wb);
+    for i in 0..room.clients.len() {
+        let d = room.clients[i].doc();
+        assert!(d.sync_healed().is_empty(), "c{i}: {:?}", d.sync_healed());
+        assert_eq!(book_of(&d.wb), first, "c{i}");
+        assert_eq!(book_of(&d.sync_confirmed().expect("confirmed")), first, "c{i} confirmed");
+    }
+    first
+}
+
+#[test]
+fn workbook_settings_reach_everyone() {
+    let mut room = Room::new(2);
+    let base = book_of(&room.clients[0].doc().wb);
+    let c = &mut room.clients[0].s;
+    c.execute("file.properties", json!({"title": "Plan", "author": "Kim"})).expect("props");
+    c.execute("formulas.calculationOptions", json!({"iterative": true, "maxIterations": 7})).expect("calc");
+    c.execute("review.protectWorkbook", json!({"on": true, "password": "pa55"})).expect("protect");
+    c.execute("pageLayout.theme", json!({"name": "Ocean"})).expect("theme");
+    c.execute("home.newCellStyle", json!({"name": "Mine", "fromCell": "A1"})).expect("style");
+    room.settle();
+    let got = assert_book_same(&mut room);
+    assert_ne!(got, base);
+    // The other one takes the protection off and the style away.
+    let c = &mut room.clients[1].s;
+    c.execute("review.protectWorkbook", json!({"on": false, "password": "pa55"})).expect("unprotect");
+    Arc::make_mut(&mut c.active_mut().expect("doc").wb).cell_styles.clear();
+    room.settle();
+    let got = assert_book_same(&mut room);
+    assert!(got.contains("false None"), "{got}");
+    assert!(room.clients[0].doc().wb.cell_styles.is_empty());
+}
+
+#[test]
+fn two_settings_changed_at_once_keep_the_later_one_each() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("file.properties", json!({"title": "A"})).expect("props");
+        room.clients[0].s.execute("pageLayout.theme", json!({"name": "Ocean"})).expect("theme");
+        room.clients[1].s.execute("file.properties", json!({"title": "B"})).expect("props");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_book_same(&mut room);
+        let d = room.clients[0].doc();
+        assert_eq!(d.wb.props.title, if first == 0 { "B" } else { "A" }, "first {first}");
+        assert_eq!(d.wb.theme.name, "Ocean", "first {first}");
+    }
+}
+
+#[test]
+fn a_name_on_a_sheet_nobody_has_points_where_a_sheet_given_that_name_meanwhile_goes() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        // Nobody has a Sheet2 yet: the name points at nothing.
+        room.clients[0].s.execute("formulas.defineName", json!({"name": "Far", "refersTo": "=Sheet2!$A$1"})).expect("name");
+        // Meanwhile the other one adds Sheet2 and renames it.
+        let c = &mut room.clients[1].s;
+        c.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+        c.execute("sheet.rename", json!({"sheet": 1, "name": "Other"})).expect("rename");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_names_same(&mut room);
+    }
+}
+
+#[test]
+fn a_formula_on_a_sheet_nobody_has_points_where_a_sheet_given_that_name_meanwhile_goes() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("cell.set", json!({"cell": "A1", "input": "=Sheet2!A1+1"})).expect("set");
+        let c = &mut room.clients[1].s;
+        c.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+        c.execute("sheet.rename", json!({"sheet": 1, "name": "Other"})).expect("rename");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, first as u64);
+        let d = room.clients[0].doc();
+        let f = d.wb.sheets.iter().find(|s| s.name == "Sheet1").and_then(|s| s.cells.get(CellRef::new(0, 0))).and_then(|c| c.formula.clone());
+        assert_eq!(f.map(|f| f.text.clone()).as_deref(), Some("Other!A1+1"), "first {first}");
+    }
+}
+
+#[test]
+fn a_name_over_a_row_put_in_whose_neighbours_both_went_at_once_reads_the_same_everywhere() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("formulas.defineName", json!({"name": "Box", "refersTo": "=Sheet1!$B$1:$C$3"})).expect("name");
+        room.settle();
+        // One puts a row in between rows 2 and 3 of the range and then deletes those two; the other
+        // deletes the same two at once.
+        let c = &mut room.clients[0].s;
+        c.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+        c.execute("home.deleteRows", json!({"rows": "2:2"})).expect("delete");
+        c.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "2:3"})).expect("delete");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_names_same(&mut room);
+    }
 }

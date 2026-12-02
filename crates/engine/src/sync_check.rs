@@ -8,7 +8,7 @@
 
 use gridcraft_core::{MAX_COLS, MAX_ROWS};
 
-use crate::sync::{FALLBACK, LineRef, Op, SheetId, SheetProp, WireLine};
+use crate::sync::{BookProp, FALLBACK, LineRef, Op, SheetId, SheetProp, WireLine};
 use crate::sync_anchor;
 use crate::sync_obj::ObjEdit;
 
@@ -71,6 +71,16 @@ pub fn check_op(op: &Op) -> Result<(), String> {
                 _ => Ok(()),
             }
         }
+        Op::Book { p } => book(p),
+        Op::CellStyle { key, def } => {
+            if key.is_empty() || key.chars().count() > 255 {
+                return Err("a style name that is empty or too long".into());
+            }
+            match def {
+                Some((n, _)) if n.to_lowercase() != *key => Err("a style name that is not its key".into()),
+                _ => Ok(()),
+            }
+        }
         Op::Obj { s, kind, edit, .. } => {
             sheet(*s)?;
             if let ObjEdit::Put { sizes, .. } = edit
@@ -94,6 +104,22 @@ pub fn check_op(op: &Op) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+fn book(p: &BookProp) -> Result<(), String> {
+    match p {
+        BookProp::Calc(c) => {
+            if !(1..=gridcraft_model::CalcSettings::MAX_ITERATIONS).contains(&c.max_iterations) {
+                return Err("iterations out of range".into());
+            }
+            if c.max_change.is_finite() && c.max_change >= 0.0 { Ok(()) } else { Err("a maximum change that is not a number".into()) }
+        }
+        // (A spin count past the maximum would make unlocking hang.)
+        BookProp::Structure(_, Some(gridcraft_model::PasswordHash::Iterated { spin_count, .. })) if *spin_count > gridcraft_model::password::MAX_SPIN_COUNT => {
+            Err("a spin count past the maximum".into())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -201,6 +227,23 @@ mod tests {
         assert!(!ok(vec![(9, 2)]));
         assert!(!ok(vec![(u32::MAX, 2)]));
         assert!(check_op(&lines(0, 3, true, vec![(0, 1)], LineRef::default())).is_err());
+    }
+
+    #[test]
+    fn workbook_settings_keep_their_limits() {
+        let calc = |n: u32, d: f64| check_op(&Op::Book { p: BookProp::Calc(Box::new(gridcraft_model::CalcSettings { max_iterations: n, max_change: d, ..Default::default() })) });
+        assert!(calc(100, 0.001).is_ok());
+        assert!(calc(0, 0.001).is_err());
+        assert!(calc(100, f64::NAN).is_err());
+        let spin = |n: u32| {
+            let pw = gridcraft_model::PasswordHash::Iterated { algorithm: "SHA-512".into(), hash: String::new(), salt: String::new(), spin_count: n };
+            check_op(&Op::Book { p: BookProp::Structure(true, Some(pw)) })
+        };
+        assert!(spin(100_000).is_ok());
+        assert!(spin(u32::MAX).is_err());
+        let style = |k: &str, n: &str| check_op(&Op::CellStyle { key: k.into(), def: Some((n.into(), Default::default())) });
+        assert!(style("mine", "Mine").is_ok());
+        assert!(style("mine", "Other").is_err());
     }
 
     #[test]
