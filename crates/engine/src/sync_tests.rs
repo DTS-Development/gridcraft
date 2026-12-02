@@ -1542,3 +1542,26 @@ fn a_column_under_a_chart_widened_and_deleted_at_once_leaves_one_size() {
         assert_eq!(seen[0], seen[1], "order {order}");
     }
 }
+
+#[test]
+fn a_print_area_over_rows_one_side_put_in_and_the_other_deleted_is_the_same_everywhere() {
+    for order in 0..2 {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("pageLayout.printArea", json!({"range": "A1:C6"})).expect("area");
+        room.settle();
+        // One puts rows in and deletes the first; the other deletes the row between them at the same time.
+        room.clients[0].s.execute("home.insertRows", json!({"rows": "3:4"})).expect("insert");
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1"})).expect("delete");
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "2:2"})).expect("delete");
+        room.flush(order);
+        room.flush(1 - order);
+        room.settle();
+        let mut seen = Vec::new();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "order {order} client {i}: {:?}", d.sync_healed());
+            seen.push(d.wb.sheets[0].print.print_area.map(|r| r.a1()));
+        }
+        assert_eq!(seen[0], seen[1], "order {order}");
+    }
+}

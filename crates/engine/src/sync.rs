@@ -885,24 +885,39 @@ fn float_sheet(op: &Op) -> Option<SheetId> {
     }
 }
 
-/// The floating objects sized by their cells, on the sheets that both my unconfirmed edits
-/// (`moved`, as they were before the entry and after) and the ops just confirmed (`incoming`)
-/// move them on, get the anchors my edits give them on top of
-/// the confirmed ones: my edits replayed on a copy of the confirmed model, as each client works it
-/// out from the confirmed state and its own edits alone (see [`replay_lids`]). Returns whether the
-/// local objects changed.
-fn replay_floats(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: Vec<SheetId>) -> bool {
-    let pending = st.client.pending();
+/// What an op can move on a sheet: bit 0 the floating objects, bit 1 the print area.
+fn position_sheet(op: &Op) -> Option<(SheetId, u8)> {
+    match op {
+        Op::Lines { s, .. } => Some((*s, 3)),
+        Op::Prop { s, p: SheetProp::PrintArea(_) } => Some((*s, 2)),
+        _ => float_sheet(op).map(|s| (s, 1)),
+    }
+}
+
+/// The floating objects sized by their cells and the print area, on the sheets that both my
+/// unconfirmed edits (`moved`, as they were before the entry and after) and the ops just confirmed
+/// (`incoming`) move them on, are the ones my edits give them on top of the confirmed ones: my
+/// edits replayed on a copy of the confirmed model, as each client works it out from the confirmed
+/// state and its own edits alone (see [`replay_lids`]). Returns whether the local model changed.
+fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: Vec<(SheetId, u8)>) -> bool {
     let sized = |an: &Anchors, s: SheetId| an.recs.iter().any(|(rk, r)| rk.0 == s && r.hidden.is_none() && r.float.is_some_and(|f| f.2));
-    let mut sheets: Vec<SheetId> = moved
-        .into_iter()
-        .filter(|s| incoming.iter().any(|o| float_sheet(o) == Some(*s)) && (sized(&st.anchors, *s) || sized(&st.canchors, *s)))
-        .collect();
-    if sheets.is_empty() {
+    let area = |wb: &Workbook, s: SheetId| wb.sheets.iter().find(|x| x.sync_id == s).and_then(|x| x.print.print_area);
+    let incoming: Vec<(SheetId, u8)> = incoming.iter().filter_map(position_sheet).collect();
+    let (mut floats, mut areas): (Vec<SheetId>, Vec<SheetId>) = (Vec::new(), Vec::new());
+    for (s, m) in moved {
+        let both = incoming.iter().filter(|x| x.0 == s).fold(0, |a, x| a | x.1) & m;
+        if both & 1 != 0 && (sized(&st.anchors, s) || sized(&st.canchors, s)) {
+            floats.push(s);
+        }
+        if both & 2 != 0 && (area(&d.wb, s).is_some() || area(&st.confirmed.wb, s).is_some()) {
+            areas.push(s);
+        }
+    }
+    if floats.is_empty() && areas.is_empty() {
         return false;
     }
-    sheets.sort_unstable();
-    sheets.dedup();
+    floats.sort_unstable();
+    floats.dedup();
     // The copy needs no calculation state or history (the cells it moves are thrown away).
     let calc = std::mem::take(&mut st.confirmed.calc);
     let (undo, redo) = (std::mem::take(&mut st.confirmed.undo), std::mem::take(&mut st.confirmed.redo));
@@ -910,14 +925,25 @@ fn replay_floats(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: V
     st.confirmed.calc = calc;
     st.confirmed.undo = undo;
     st.confirmed.redo = redo;
-    let ops: Vec<Op> = pending.iter().filter(|o| o.is_list() || float_sheet(o).is_some()).cloned().collect();
+    let ops: Vec<Op> = st.client.pending().iter().filter(|o| o.is_list() || position_sheet(o).is_some()).cloned().collect();
     let (mut keys, mut lids, mut an) = (st.ckeys.clone(), st.clids.clone(), st.canchors.clone());
     let none = std::collections::HashSet::new();
     let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
     apply_to_doc(&mut scratch, &ops, &mut keys, Some(&mut lids), Some(&mut an), &mut gate, false, 0);
     debug_assert!(lids_same(&lids, &st.lids), "the replayed id lists differ from the local ones");
+    let mut changed = false;
+    for s in areas {
+        let pa = area(&scratch.wb, s);
+        if let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == s)
+            && d.wb.sheets[si].print.print_area != pa
+            && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si)
+        {
+            sh.print.print_area = pa;
+            changed = true;
+        }
+    }
     let mut touched = false;
-    for (rk, r) in an.recs.iter().filter(|(rk, r)| sheets.contains(&rk.0) && sync_anchor::is_float_kind(rk.1) && r.float.is_some()) {
+    for (rk, r) in an.recs.iter().filter(|(rk, r)| floats.contains(&rk.0) && sync_anchor::is_float_kind(rk.1) && r.float.is_some()) {
         if let Some(l) = st.anchors.recs.get_mut(rk)
             && (l.parts != r.parts || l.float != r.float)
         {
@@ -926,14 +952,12 @@ fn replay_floats(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: V
             touched = true;
         }
     }
-    if !touched {
-        return false;
-    }
-    let mut changed = false;
-    for si in 0..d.wb.sheets.len() {
-        if sheets.contains(&d.wb.sheets[si].sync_id) {
-            for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_float_kind(*k)) {
-                changed |= settle_kind(d, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), si, kind);
+    if touched {
+        for si in 0..d.wb.sheets.len() {
+            if floats.contains(&d.wb.sheets[si].sync_id) {
+                for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_float_kind(*k)) {
+                    changed |= settle_kind(d, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), si, kind);
+                }
             }
         }
     }
@@ -1694,9 +1718,9 @@ impl DocState {
                     &emptied
                 }
             };
-            // The sheets my unconfirmed edits move floating objects on (before the entry is
-            // transformed over them: one it drops still moved them here).
-            let mut moved: Vec<SheetId> = st.client.pending().iter().filter_map(float_sheet).collect();
+            // The sheets my unconfirmed edits move floating objects or the print area on (before
+            // the entry is transformed over them: one it drops still moved them here).
+            let mut moved: Vec<(SheetId, u8)> = st.client.pending().iter().filter_map(position_sheet).collect();
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {
@@ -1779,11 +1803,12 @@ impl DocState {
                     changed = true;
                 }
             }
-            // A floating object sized by its cells: a resize keeps its size and a line edit sizes it
-            // from its far corner, so the two do not commute. Its local anchors are the confirmed
-            // ones with my unconfirmed edits replayed on them (as the server will order them).
-            moved.extend(st.client.pending().iter().filter_map(float_sheet));
-            if replay_floats(self, &mut st, &got.confirmed, moved) {
+            // A floating object sized by its cells (a resize keeps its size and a line edit sizes it
+            // from its far corner) and the print area (a range of positions) come out of crossed
+            // edits by the order they are applied in. Locally they are the confirmed ones with my
+            // unconfirmed edits replayed on them (as the server will order them).
+            moved.extend(st.client.pending().iter().filter_map(position_sheet));
+            if replay_positions(self, &mut st, &got.confirmed, moved) {
                 changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
