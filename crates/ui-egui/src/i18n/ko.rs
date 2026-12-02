@@ -1427,6 +1427,17 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "no styles part" => "서식 정보가 없어 기본 서식으로 엽니다",
         // Toast of a `keepView` open refused over unsaved changes (same wording as pdfcraft).
         "Not opened: unsaved changes. Save or close first." => "열지 않음: 저장하지 않은 변경이 있습니다. 먼저 저장하거나 닫으세요.",
+        // Simultaneous editing with the host (`host_sync`; the same wording as wordcraft where it is the same).
+        "Simultaneous editing is catching up with the server." => "공동 편집이 서버와 다시 맞추는 중입니다.",
+        "Simultaneous editing stopped: {why}. Reopen the document." => "공동 편집이 멈췄습니다: {why}. 문서를 다시 여세요.",
+        "{n} edit(s) not yet confirmed by the server could not be kept." => "서버가 아직 확정하지 않은 편집 {n}개를 살리지 못했습니다.",
+        "Editing is paused: {why}." => "편집을 멈췄습니다: {why}.",
+        "A picture could not be fetched from the server." => "서버에서 그림을 받아 오지 못했습니다.",
+        "the document has no more ids to give out" => "문서에서 더 내줄 번호가 없습니다",
+        "you have used up your share of ids in this document" => "이 문서에서 내게 배정된 번호를 모두 썼습니다",
+        "this page is view-only" => "이 페이지는 보기 전용입니다",
+        "the document's ids are too far ahead for the server to give out more" => "문서의 번호가 서버가 내줄 수 있는 범위보다 너무 앞서 있습니다",
+        "the server gave ids that the document already uses" => "서버가 준 번호를 문서가 이미 쓰고 있습니다",
         _ => return None,
     })
 }

@@ -19,6 +19,7 @@ pub mod formula_bar;
 mod formula_locale;
 pub mod grid;
 pub mod host_lock;
+pub mod host_sync;
 pub mod i18n;
 pub mod icons;
 pub mod keymap;
@@ -58,6 +59,9 @@ pub struct HostOpen {
     /// `cursors`: this editor sends its place (sheet and selected range) and draws the others'
     /// (see [`remote_cursors`]).
     pub cursors: bool,
+    /// `sync`: the workbook takes part in simultaneous editing (see [`host_sync`]); it replaces the
+    /// open workbooks, unsaved changes or not (a reload carries the room's state).
+    pub sync: bool,
 }
 
 /// The toast of a refused `keepView` open (translated through `tr_exact`; see the Korean catalog).
@@ -384,6 +388,8 @@ pub struct SheetApp {
     pub remote: remote_cursors::Remote,
     /// Host opens turned away (the reasons, for the host's `failed` event): `unsaved-changes: ...`.
     pub open_refused: Vec<String>,
+    /// Simultaneous editing with the host (`sync`): the messages both ways and the room's state.
+    pub host_sync: host_sync::HostSync,
     /// The ribbon controls washed out in the last frame (command ids, or tooltips of unnamed controls): a
     /// read-only document's edit buttons. Empty for an editable document.
     pub ribbon_dimmed: Vec<String>,
@@ -463,6 +469,7 @@ impl SheetApp {
             open_queue: Default::default(),
             remote: Default::default(),
             open_refused: vec![],
+            host_sync: Default::default(),
             ribbon_dimmed: Vec::new(),
             ribbon_controls: Vec::new(),
             ribbon_separators: Vec::new(),
@@ -1478,12 +1485,16 @@ impl SheetApp {
             // (it may sit behind a password prompt: the options wait for the open that succeeds).
             let mut keep_view = false;
             let opened = self.open_queue.pop_front();
+            // A host's open, and whether it is a sync one: [`host_sync`] hears how it ended.
+            let host_open = opened.as_ref().map(|o| o.sync);
             // `keepView` replaces the open workbooks: never over unsaved changes. The open is
             // refused and the workbooks stay as they were (the options and the others' places too).
-            if opened.as_ref().is_some_and(|o| o.keep_view) && self.session.documents().iter().any(|d| d.is_dirty()) {
+            // A sync open is the room's state and goes ahead.
+            if opened.as_ref().is_some_and(|o| o.keep_view && !o.sync) && self.session.documents().iter().any(|d| d.is_dirty()) {
                 // The host hears it as `failed`; here one line in the status toast, no dialog.
                 self.toast = Some((KEEP_VIEW_TOAST.into(), now_ms()));
                 self.open_refused.push(format!("unsaved-changes: {KEEP_VIEW_UNSAVED}"));
+                self.host_sync.opened.push_back(None);
                 self.after_engine();
                 continue;
             }
@@ -1503,6 +1514,10 @@ impl SheetApp {
                     if let Some(kept) = kept {
                         self.replace_with_kept(kept);
                     }
+                    if let Some(sync) = host_open {
+                        let uid = self.session.active().map(|d| d.uid);
+                        self.host_opened(sync, uid);
+                    }
                     self.backstage = None;
                     // A header being edited in the earlier document must not be written into this one.
                     paper_view::cancel(self);
@@ -1513,6 +1528,9 @@ impl SheetApp {
                     // Cancelling the prompt abandons this open: its options go back (see `dialogs`).
                     self.password_restore = policy_before;
                     self.open_dialog("openPassword", json!({"name": name, "base64": b64}));
+                    if host_open.is_some() {
+                        self.host_sync.opened.push_back(None);
+                    }
                 }
                 Err(e) => {
                     // A failed open leaves the earlier documents as they were, options included.
@@ -1523,6 +1541,9 @@ impl SheetApp {
                         }
                     }
                     self.message = Some(("GridCraft".into(), clean_error(&e)));
+                    if host_open.is_some() {
+                        self.host_sync.opened.push_back(None);
+                    }
                 }
             }
             self.after_engine();

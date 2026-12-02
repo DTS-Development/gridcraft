@@ -18,6 +18,10 @@ serde_json = { workspace = true }
 log = { workspace = true }
 image = { workspace = true }
 skrifa = { workspace = true }
+# Simultaneous editing on the host bridge (`host_sync`): the ordered stream's entries and batches,
+# and the blob channel's hashes. The same pins as the engine's.
+craft-collab-ot = { git = "https://github.com/DTS-Development/craft-collab-ot.git", rev = "f045ec66084716e0f80e25ddc7ce9f662e4cf69a" }
+sha2 = { workspace = true }
 
 # Linux only, where winit reports no system theme: the desktop portal's light/dark answer (see
 # `desktop_theme.rs`). Already in the tree, with these features, through egui's own

@@ -25,6 +25,16 @@
 //! - `gridcraft:open` also takes `cursors` (default false): the editor then sends where it is and draws where the others are. Without it nothing is sent and the others' places are ignored.
 //! - `gridcraft:collab-cursor` (to the parent, with `cursors`): `{ region, pos? }`, the open sheet `sheet:<index>` (0-based) and the selected range `{ r1, c1, r2, c2 }` (0-based, `r1 <= r2`, `c1 <= c2`; the one cell while it is being edited), only when it changed. `region: null` clears it (no workbook open). Read-only workbooks send it too.
 //! - `gridcraft:collab-cursors` (from the parent, with `cursors`): `{ cursors: [{ conn, user, name, color, role, region, pos? }] }`, the other connections, replacing the last list. Each one with a `sheet:<index>` region and a readable `pos` is drawn on the grid (an outline, a light fill and a name tag in its colour) and its sheet tab gets a dot; others are skipped. The list is dropped when a workbook is opened.
+//! - `gridcraft:open` also takes `sync` (default false): the workbook takes part in simultaneous editing (see
+//!   `gridcraft_ui_egui::host_sync`). It replaces the open workbooks (even with unsaved changes: a reload carries the
+//!   room's state) and stays read-only until the first id lease (or for good with `readOnly`, joined without ids).
+//!   Then, in order with the opens: from the parent `gridcraft:collab-sync-state`, `collab-apply`, `collab-ids`,
+//!   `collab-reject`, `collab-blob`, `collab-blob-missing`; to the parent `gridcraft:collab-changed`
+//!   `{ seq, region: "doc", kind: "ops", data: { v: 1, ops, blobs? }, baseRev }`, `collab-id-lease { n, minFrom }`,
+//!   `collab-resync { reason }`, `collab-blob-out { hash, b64 }` (before the change naming it), `collab-need-blob { hash }`.
+//!   `request-bytes` with `save` then answers with the workbook the server confirmed (values calculated) and
+//!   `collab: { rev, meta }`, after a `collab-meta { meta }`; with `snapshot: true` (the server's own copy) the
+//!   unsaved-changes state stays as it was, else the workbook counts as saved.
 //! - `gridcraft:failed` (to the parent): `{ error }` when the app couldn't start, or when a `keepView` open was refused (`unsaved-changes: ...`).
 //! - `gridcraft:export` (from the parent, PPM build opened with `&jsontools=1` only): `{ id }`, a
 //!   request for the active workbook as GridCraft JSON, as it is now (unsaved edits included).
@@ -90,8 +100,11 @@ pub struct Bridge {
     opens: Rc<RefCell<Vec<gridcraft_ui_egui::HostOpen>>>,
     /// A `gridcraft:open` has arrived, so there is a workbook to answer `gridcraft:request-bytes` with.
     opened: Rc<Cell<bool>>,
-    /// `gridcraft:request-bytes` requests (id, purpose) the next frame answers.
-    byte_requests: Rc<RefCell<Vec<(String, &'static str)>>>,
+    /// `gridcraft:request-bytes` requests (id, purpose, `snapshot`) the next frame answers.
+    byte_requests: Rc<RefCell<Vec<(String, &'static str, bool)>>>,
+    /// The simultaneous-editing messages from the parent and an `open` marker per `gridcraft:open`, in
+    /// the order they came, until the next frame hands them to the app.
+    sync_in: Rc<RefCell<Vec<serde_json::Value>>>,
     /// `gridcraft:goto` requests (id, sheet and cell, or the failure to answer with) the next frame carries out.
     gotos: Rc<RefCell<Vec<(String, Result<(String, String), &'static str>)>>>,
     /// Ids of `gridcraft:export` requests the next frame answers.
@@ -130,6 +143,7 @@ impl Bridge {
             opens: Rc::default(),
             opened: Rc::default(),
             byte_requests: Rc::default(),
+            sync_in: Rc::default(),
             gotos: Rc::default(),
             #[cfg(feature = "ppm-host")]
             exports: Rc::default(),
@@ -191,6 +205,15 @@ impl Bridge {
     /// After each frame: a workbook handed to the parent this frame counts as saved under the
     /// name it was saved as, and the parent hears when unsaved changes appear or go away.
     pub fn sync(&self, app: &mut SheetApp) {
+        // Simultaneous editing: the parent's messages are taken in and this pass's edits go out,
+        // before a save request is answered (it saves what the server has confirmed by now).
+        app.pump_sync();
+        for m in std::mem::take(&mut app.host_sync.outbox) {
+            let sent = js_sys::JSON::parse(&m.to_string()).is_ok_and(|m| self.parent.post_message(&m, &self.origin).is_ok());
+            if !sent {
+                log::error!("couldn't send {} to the page", m["type"]);
+            }
+        }
         // First, so a `save` request counts as saved in this very pass.
         self.answer_byte_requests(app);
         let saved = std::mem::take(&mut *self.saved.borrow_mut());
@@ -258,20 +281,31 @@ impl Bridge {
     /// Answers the pending `gridcraft:request-bytes` requests with the active workbook as .xlsx.
     fn answer_byte_requests(&self, app: &mut SheetApp) {
         let requests = std::mem::take(&mut *self.byte_requests.borrow_mut());
-        for (id, purpose) in requests {
-            let sent = match self.workbook_bytes(app, purpose) {
-                Ok((name, bytes)) => {
+        for (id, purpose, snapshot) in requests {
+            let sent = match self.workbook_bytes(app, purpose, snapshot) {
+                Ok((name, bytes, collab)) => {
                     let buffer = js_sys::Uint8Array::from(bytes.as_slice()).buffer();
-                    let sent = message(&[
+                    let mut fields = vec![
                         ("type", "gridcraft:bytes".into()),
                         ("id", id.as_str().into()),
                         ("purpose", purpose.into()),
                         ("name", name.as_str().into()),
                         ("bytes", buffer.clone().into()),
-                    ])
-                    .is_some_and(|m| self.parent.post_message_with_transfer(&m, &self.origin, &js_sys::Array::of1(&buffer)).is_ok());
-                    // Handed over for storing: it counts as saved under that name (see `sync`).
-                    if sent && purpose == "save" {
+                    ];
+                    if let Some((meta, rev)) = &collab {
+                        // The meta goes with the bytes and on its own, as word's does.
+                        let meta = js_sys::JSON::parse(&meta.to_string()).unwrap_or(JsValue::NULL);
+                        self.send(&[("type", "gridcraft:collab-meta".into()), ("meta", meta.clone())]);
+                        let c = js_sys::Object::new();
+                        let ok = js_sys::Reflect::set(&c, &"rev".into(), &(*rev as f64).into()).is_ok() && js_sys::Reflect::set(&c, &"meta".into(), &meta).is_ok();
+                        if ok {
+                            fields.push(("collab", c.into()));
+                        }
+                    }
+                    let sent = message(&fields).is_some_and(|m| self.parent.post_message_with_transfer(&m, &self.origin, &js_sys::Array::of1(&buffer)).is_ok());
+                    // Handed over for storing: it counts as saved under that name (see `sync`); the
+                    // server's own copy (`snapshot`) does not.
+                    if sent && purpose == "save" && !(collab.is_some() && snapshot) {
                         self.saved.borrow_mut().push(name);
                     }
                     sent
@@ -291,10 +325,20 @@ impl Bridge {
 
     /// The active workbook as .xlsx and the name Save gives it. `save` first takes in a cell still
     /// being edited and the view (as Save does); `check` and `preview` leave the app untouched but
-    /// still count that cell.
-    fn workbook_bytes(&self, app: &mut SheetApp, purpose: &str) -> Result<(String, Vec<u8>), String> {
+    /// still count that cell. While syncing, `save` is the workbook the server confirmed, with its
+    /// `(meta, rev)`: nothing of the app is touched (see [`SheetApp::sync_save`]).
+    fn workbook_bytes(&self, app: &mut SheetApp, purpose: &str, snapshot: bool) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
         if !self.opened.get() || app.session.active().is_none() {
             return Err("not-ready".into());
+        }
+        if purpose == "save" && app.host_sync.on() {
+            if !snapshot && app.host_sync.watching() {
+                return Err("read-only".into());
+            }
+            return match app.sync_save(snapshot) {
+                Some(made) => made.map(|(name, bytes, meta, rev)| (name, bytes, Some((meta, rev)))),
+                None => Err("not-ready".into()),
+            };
         }
         if purpose == "save" {
             // A read-only document is never stored: no save, and nothing counts as saved.
@@ -308,7 +352,7 @@ impl Bridge {
         }
         // The same encoding and name as `file.saveBytes`, without its base64 round trip. A cell
         // still being edited is counted in (a copy takes it, the app doesn't move).
-        app.xlsx_bytes_with_pending_edit().unwrap_or_else(|| Err("not-ready".into()))
+        app.xlsx_bytes_with_pending_edit().unwrap_or_else(|| Err("not-ready".into())).map(|(name, bytes)| (name, bytes, None))
     }
 
     /// Answers the pending `gridcraft:export` requests with the active workbook as JSON.
@@ -352,6 +396,7 @@ impl Bridge {
     /// file's options just before it opens that file (so a later open cannot change an earlier one's).
     pub fn apply_opens(&self, app: &mut SheetApp) {
         app.open_queue.extend(std::mem::take(&mut *self.opens.borrow_mut()));
+        app.host_sync.inbox.extend(std::mem::take(&mut *self.sync_in.borrow_mut()));
         if let Some(m) = self.cursors_in.borrow_mut().take() {
             app.remote.receive(&m);
         }
@@ -363,6 +408,7 @@ impl Bridge {
         let cursors_in = self.cursors_in.clone();
         let opened = self.opened.clone();
         let byte_requests = self.byte_requests.clone();
+        let sync_in = self.sync_in.clone();
         let gotos = self.gotos.clone();
         #[cfg(feature = "ppm-host")]
         let exports = self.exports.clone();
@@ -394,7 +440,7 @@ impl Bridge {
                     if let Some(id) = string(&data, "id").and_then(|id| crate::gate::export_id(&id)) {
                         match string(&data, "purpose").as_deref().and_then(crate::gate::bytes_purpose) {
                             Some(purpose) => {
-                                byte_requests.borrow_mut().push((id, purpose));
+                                byte_requests.borrow_mut().push((id, purpose, boolean(&data, "snapshot") == Some(true)));
                                 ctx.request_repaint();
                             }
                             None => {
@@ -463,6 +509,24 @@ impl Bridge {
                     }
                     return;
                 }
+                Some(
+                    "gridcraft:collab-sync-state"
+                    | "gridcraft:collab-apply"
+                    | "gridcraft:collab-ids"
+                    | "gridcraft:collab-reject"
+                    | "gridcraft:collab-blob"
+                    | "gridcraft:collab-blob-missing",
+                ) => {
+                    // Plain JSON by the wire contract; anything else is dropped.
+                    match js_sys::JSON::stringify(&data).ok().and_then(|s| s.as_string()).and_then(|s| serde_json::from_str(&s).ok()) {
+                        Some(m) => {
+                            sync_in.borrow_mut().push(m);
+                            ctx.request_repaint();
+                        }
+                        None => log::error!("couldn't read a simultaneous-editing message"),
+                    }
+                    return;
+                }
                 Some("gridcraft:open") => {}
                 _ => return,
             }
@@ -472,11 +536,15 @@ impl Bridge {
             *cursors_in.borrow_mut() = None;
             live.set(boolean(&data, "live") == Some(true));
             edited.set(None);
+            let sync = boolean(&data, "sync") == Some(true);
+            // In line with the sync messages: those after it are for this workbook.
+            sync_in.borrow_mut().push(serde_json::json!({ "type": "open", "sync": sync }));
             opens.borrow_mut().push(gridcraft_ui_egui::HostOpen {
                 overrides: policy_overrides(&data),
                 view: crate::gate::view_options(boolean(&data, "readOnly"), boolean(&data, "chrome"), boolean(&data, "zoomControls")),
                 keep_view: boolean(&data, "keepView") == Some(true),
                 cursors: boolean(&data, "cursors") == Some(true),
+                sync,
             });
             #[cfg(feature = "ppm-host")]
             if json_tools {

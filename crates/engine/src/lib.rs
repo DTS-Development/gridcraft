@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod cf;
 mod clip_html;
+mod collab_host;
 pub mod cmd;
 pub mod display;
 pub mod fill;

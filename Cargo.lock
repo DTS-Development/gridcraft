@@ -1645,6 +1645,7 @@ version = "0.8.0"
 name = "gridcraft-ui-egui"
 version = "0.8.0"
 dependencies = [
+ "craft-collab-ot",
  "craft-ui",
  "egui",
  "egui_kittest",
@@ -1656,6 +1657,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2",
  "skrifa",
  "sys-locale",
  "toml",
