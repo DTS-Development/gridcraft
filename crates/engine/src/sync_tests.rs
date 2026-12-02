@@ -1966,3 +1966,68 @@ fn a_name_over_a_row_put_in_whose_neighbours_both_went_at_once_reads_the_same_ev
         assert_names_same(&mut room);
     }
 }
+
+/// Every field of the workbook and of a sheet either travels (and how) or stays with each person.
+/// A field added to the model stops this compiling until it is placed here.
+#[test]
+fn every_workbook_and_sheet_field_travels_or_is_local_on_purpose() {
+    let Workbook {
+        sheets: _,              // SheetAdd / SheetDelete / SheetMove, with the sheet's own fields below
+        names: _,               // Op::Name
+        styles: _,              // each cell's and line's style goes whole (WireCell, WireLine) and is interned here
+        theme: _,               // Op::Book Theme
+        date_system: _,         // local: set by the file that was opened, no command changes it
+        calc: _,                // Op::Book Calc
+        active_sheet: _,        // local: each person's own view
+        props: _,               // Op::Book Props
+        protected_structure: _, // Op::Book Structure
+        structure_password: _,  // Op::Book Structure
+        custom_lists: _,        // Op::Book CustomLists
+        cell_styles: _,         // Op::CellStyle
+        vba_project: _,         // local: kept from the file, no command changes it
+        csv_delimiter: _,       // local: how the file was read
+        preserved: _,           // local: parts kept from the file
+        source_dir: _,          // local: where the file was opened from
+    } = Workbook::default();
+    let gridcraft_model::Sheet {
+        name: _,               // Prop Name (SheetAdd shell first)
+        cells: _,              // Op::Cells
+        cell_pictures: _,      // Obj Picture
+        spill: _,              // local: worked out by the calculation
+        spill_ranges: _,       // local: worked out by the calculation
+        cols: _,               // Op::Col; inserts and deletes Op::Lines
+        rows: _,               // Op::Row; inserts and deletes Op::Lines
+        default_col_width: _,  // Prop ColWidth
+        default_row_height: _, // Prop RowHeight
+        merges: _,             // Obj Merge
+        freeze: _,             // Prop Freeze
+        tab_color: _,          // Prop TabColor
+        visibility: _,         // Prop Visibility
+        show_gridlines: _,     // Prop Gridlines
+        show_headings: _,      // Prop Headings
+        show_formulas: _,      // Prop Formulas
+        show_zeros: _,         // Prop Zeros
+        right_to_left: _,      // Prop Rtl
+        zoom: _,               // local: each person's own view
+        cond_formats: _,       // Obj CondFormat
+        validations: _,        // Obj Validation
+        tables: _,             // Obj Table
+        autofilter: _,         // Obj Filter
+        comments: _,           // Obj Comment
+        hyperlinks: _,         // Obj Link
+        charts: _,             // Obj Chart
+        images: _,             // Obj Image
+        shapes: _,             // Obj Shape
+        sparklines: _,         // Obj Sparkline
+        slicers: _,            // Obj Slicer
+        pivots: _,             // Obj Pivot
+        protection: _,         // Prop Protection
+        edit_ranges: _,        // Obj EditRange
+        print: _,              // Prop Print (the print area: Prop PrintArea)
+        view_active: _,        // local: each person's own view
+        view_top_left: _,      // local: each person's own view
+        view: _,               // local: each person's own view
+        preserved: _,          // local: parts kept from the file
+        sync_id: _,            // the sheet's room id itself
+    } = gridcraft_model::Sheet::new("x".to_string());
+}
