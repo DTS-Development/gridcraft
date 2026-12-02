@@ -1156,11 +1156,10 @@ fn settle_kind_wb(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut
     } else {
         sync_anchor::settle(an, conf, s, kind, cur, lids)
     };
-    let now: Vec<Json> = done.iter().map(|x| x.1.clone()).collect();
-    let nk: Vec<u64> = done.into_iter().map(|x| x.0).collect();
-    if now == items && nk == ks {
+    if done.len() == items.len() && done.iter().zip(&items).zip(&ks).all(|((d, it), k)| d.0 == *k && d.1 == *it) {
         return false;
     }
+    let (nk, now): (Vec<u64>, Vec<Json>) = done.into_iter().unzip();
     if let Some(sh) = Arc::make_mut(wb).sheet_mut(si) {
         kind.set_items(sh, now);
     }

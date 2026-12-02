@@ -84,6 +84,12 @@ pub enum ObjEdit {
 /// The keys of the objects of every sheet, parallel to the lists.
 pub type Keys = HashMap<(SheetId, ObjKind), Vec<u64>>;
 
+#[cfg(test)]
+thread_local! {
+    /// Object lists turned into JSON on this thread (tests count what an edit costs).
+    pub(crate) static ITEMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ObjKind {
     fn tag(self) -> u64 {
         ALL.iter().position(|k| *k == self).unwrap_or(0) as u64
@@ -110,7 +116,30 @@ impl ObjKind {
         }
     }
 
+    /// How many objects of this kind the sheet has (what [`ObjKind::items`] lists, unmade).
+    pub fn count(self, sh: &Sheet) -> usize {
+        match self {
+            ObjKind::Merge => sh.merges.len(),
+            ObjKind::CondFormat => sh.cond_formats.len(),
+            ObjKind::Validation => sh.validations.len(),
+            ObjKind::Table => sh.tables.len(),
+            ObjKind::Chart => sh.charts.len(),
+            ObjKind::Image => sh.images.len(),
+            ObjKind::Shape => sh.shapes.len(),
+            ObjKind::Sparkline => sh.sparklines.len(),
+            ObjKind::Slicer => sh.slicers.len(),
+            ObjKind::Filter => usize::from(sh.autofilter.is_some()),
+            ObjKind::Comment => sh.comments.len(),
+            ObjKind::Link => sh.hyperlinks.len(),
+            ObjKind::EditRange => sh.edit_ranges.len(),
+            ObjKind::Picture => sh.cell_pictures.len(),
+            ObjKind::Pivot => sh.pivots.len(),
+        }
+    }
+
     pub fn items(self, sh: &Sheet) -> Vec<Json> {
+        #[cfg(test)]
+        ITEMS_MADE.with(|c| c.set(c.get() + 1));
         fn json<T: Serialize>(l: &[T]) -> Vec<Json> {
             l.iter().filter_map(|x| serde_json::to_value(x).ok()).collect()
         }

@@ -338,10 +338,12 @@ pub fn ensure_sheet(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crat
         if !is_range_kind(kind) && !is_float_kind(kind) {
             continue;
         }
-        let items = kind.items(sh);
-        if items.is_empty() {
+        // (Made into JSON only when an object has no anchors yet.)
+        let n = kind.count(sh);
+        if n == 0 || crate::sync_obj::keys_for(keys, s, kind, n).iter().all(|k| an.recs.contains_key(&(s, kind, *k))) {
             continue;
         }
+        let items = kind.items(sh);
         let ks = crate::sync_obj::keys_for(keys, s, kind, items.len()).clone();
         for (k, it) in ks.into_iter().zip(&items) {
             if !an.recs.contains_key(&(s, kind, k)) {

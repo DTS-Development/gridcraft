@@ -815,6 +815,36 @@ fn big_sheet_timing() {
     room.deliver(0, usize::MAX);
     let confirm = t.elapsed();
     eprintln!("100k rows, 1000 merges: local insert {local:?}, remote insert {remote:?}, confirm round {confirm:?}");
+    // Crossed inserts on the same sheet: the replay of my unconfirmed insert on the confirmed
+    // model (positions, names and formulas) runs when the other one's arrives.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "60:60"})).expect("insert");
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "70:70"})).expect("insert");
+    room.flush(0);
+    let from = t.elapsed();
+    room.deliver(1, usize::MAX);
+    let crossed = t.elapsed() - from;
+    let from = t.elapsed();
+    room.flush(1);
+    room.deliver(0, usize::MAX);
+    room.deliver(1, usize::MAX);
+    let crossed_back = t.elapsed() - from;
+    eprintln!("crossed inserts: the other one's arriving {crossed:?}, both ordered back {crossed_back:?}");
+    // A rename with 100 defined names: the names and every formula cell are compared as they travel.
+    for k in 0..100 {
+        room.clients[0].s.execute("formulas.defineName", json!({"name": format!("Name_{k}"), "refersTo": format!("=Sheet1!$A${}:$B${}", k + 1, k + 9)})).expect("name");
+    }
+    room.settle();
+    let from = t.elapsed();
+    room.clients[0].s.execute("sheet.rename", json!({"sheet": 0, "name": "Big"})).expect("rename");
+    room.flush(0);
+    let renamed = t.elapsed() - from;
+    let from = t.elapsed();
+    room.deliver(1, usize::MAX);
+    let renamed_remote = t.elapsed() - from;
+    let from = t.elapsed();
+    room.deliver(0, usize::MAX);
+    let renamed_back = t.elapsed() - from;
+    eprintln!("rename with 100 names: local {renamed:?}, remote {renamed_remote:?}, confirm round {renamed_back:?}");
     // The lines standing in a span two people deleted at once, kept aside (1000 rows, 2 columns).
     let wb = room.clients[0].doc().wb.clone();
     let from = t.elapsed();
@@ -2321,5 +2351,17 @@ fn rows_put_in_on_one_sheet_leave_the_charts_of_another_alone() {
     room.deliver(1, usize::MAX);
     room.deliver(0, usize::MAX);
     assert_eq!(settles() - before, 0, "the chart names nothing on the second sheet");
+    assert_converged(&mut room, 0);
+}
+
+#[test]
+fn typing_in_a_cell_turns_no_object_list_into_json() {
+    let mut room = Room::new(2);
+    let made = || crate::sync_obj::ITEMS_MADE.with(|c| c.get());
+    room.settle();
+    let before = made();
+    room.clients[0].s.execute("range.setValues", json!({"range": "Z9", "values": [[5]]})).expect("type");
+    room.flush(0);
+    assert_eq!(made() - before, 0, "nothing but a cell changed");
     assert_converged(&mut room, 0);
 }
