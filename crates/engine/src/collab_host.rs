@@ -12,6 +12,7 @@ use gridcraft_core::{CellRef, RangeRef};
 use crate::DocState;
 use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, replay_lids};
 use crate::sync_obj::{self, ObjEdit};
+use craft_collab_ot::core::Transform;
 
 impl DocState {
     /// The seq of my batch on its way to the server, if one is.
@@ -196,32 +197,14 @@ impl Unconfirmed {
     }
 }
 
-/// One unconfirmed edit moved from the lines it saw (`old`) to the ones here (`new`): what to lay,
-/// possibly nothing (it is in the saved copy already), or `None` when it is lost. `sheets` are the
-/// sheets here, kept up to date with the sheet edits laid. `seen` is the saved copy's revision.
+/// `op` (made on the lines of `old`) on the lines of `new`, or `None` when it cannot be kept (its
+/// sheet or the lines it writes are gone). A line edit is found again by its ids; every other edit
+/// goes through the transform the sync path uses, over the line edits that take `old` to `new`
+/// ([`line_edits`]), so the formulas, objects and areas in it move as they would have had it been
+/// sent before the reset.
 fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>, seen: u64) -> Option<Vec<Op>> {
-    // Where the line at `pos` (as the edit saw it) is now.
-    let at = |old: &mut Lids, new: &mut Lids, s: SheetId, rows: bool, pos: u32| -> Option<u32> {
-        let id = lids_for(old, s, rows).id_at(pos)?;
-        match lids_for(new, s, rows).rank(id)? {
-            (p, true) => Some(p),
-            _ => None,
-        }
-    };
     let live = |s: &SheetId| sheets.contains(s);
     Some(match op {
-        Op::Cells { s, items } if live(s) => {
-            let moved: Vec<_> = items
-                .iter()
-                .filter_map(|(r, c, cell)| Some((at(old, new, *s, true, *r)?, at(old, new, *s, false, *c)?, cell.clone())))
-                .collect();
-            if moved.len() < items.len() {
-                return None;
-            }
-            vec![Op::Cells { s: *s, items: moved }]
-        }
-        Op::Row { s, i, line } if live(s) => vec![Op::Row { s: *s, i: at(old, new, *s, true, *i)?, line: line.clone() }],
-        Op::Col { s, i, line } if live(s) => vec![Op::Col { s: *s, i: at(old, new, *s, false, *i)?, line: line.clone() }],
         Op::Lines { s, rows, count, insert: true, ids, .. } if live(s) => {
             let l = lids_for(new, *s, *rows);
             if ids.base == 0 {
@@ -284,7 +267,6 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                 })
                 .collect()
         }
-        Op::Prop { s, .. } | Op::Obj { s, .. } if live(s) => vec![op.clone()],
         Op::SheetAdd { id, .. } => {
             if !sheets.insert(*id) {
                 // In the saved copy already.
@@ -299,9 +281,83 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
             vec![op.clone()]
         }
         Op::SheetMove { id, .. } if live(id) => vec![op.clone()],
-        Op::Name { .. } | Op::Book { .. } | Op::CellStyle { .. } => vec![op.clone()],
+        Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Obj { s, .. } if live(s) => over_line_edits(op, old, new)?,
+        Op::Name { .. } | Op::Book { .. } | Op::CellStyle { .. } => over_line_edits(op, old, new)?,
         _ => return None,
     })
+}
+
+/// `op` transformed over the others' line edits (theirs ordered first, as the server did). `None`
+/// when a cell or line it writes went with them.
+fn over_line_edits(op: &Op, old: &mut Lids, new: &mut Lids) -> Option<Vec<Op>> {
+    let theirs = line_edits(old, new);
+    let mut cur = vec![op.clone()];
+    for by in &theirs {
+        cur = cur.iter().flat_map(|o| o.transform(by, false)).collect();
+    }
+    let writes = |ops: &[Op]| -> usize {
+        ops.iter()
+            .map(|o| match o {
+                Op::Cells { items, .. } => items.len(),
+                Op::Row { .. } | Op::Col { .. } => 1,
+                _ => 0,
+            })
+            .sum()
+    };
+    (writes(&cur) == writes(std::slice::from_ref(op))).then_some(cur)
+}
+
+/// The line edits that take the lines of `old` to those of `new`, for every sheet and axis where
+/// they differ: the lines gone, deleted from the bottom up, then the lines new, put in from the
+/// top down (each in the places the ones before it left).
+fn line_edits(old: &mut Lids, new: &mut Lids) -> Vec<Op> {
+    let mut keys: Vec<(SheetId, bool)> = old.keys().chain(new.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = Vec::new();
+    for (s, rows) in keys {
+        let a = lids_for(old, s, rows).clone();
+        let b = lids_for(new, s, rows);
+        if a.same_lines(b) {
+            continue;
+        }
+        let (ra, rb) = (a.alive_runs(), b.alive_runs());
+        let lines = |at: u32, count: u32, insert: bool| Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids: LineRef::default() };
+        let gone = spans_outside(&ra, &rb);
+        out.extend(gone.into_iter().rev().map(|(at, n)| lines(at, n, false)));
+        out.extend(spans_outside(&rb, &ra).into_iter().map(|(at, n)| lines(at, n, true)));
+    }
+    out
+}
+
+/// The positions of the lines of `runs` whose ids `other` does not have, as `(at, count)` spans.
+fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
+    let mut ids: Vec<(u64, u64)> = other.iter().map(|&(id, n)| (id, id + u64::from(n))).collect();
+    ids.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut pos = 0u32;
+    for &(first, len) in runs {
+        let (mut cur, end) = (first, first + u64::from(len));
+        while cur < end {
+            // The first span of `other` that ends after `cur`.
+            let k = ids.partition_point(|iv| iv.1 <= cur);
+            let (inside, stop) = match ids.get(k) {
+                Some(&(a, b)) if a <= cur => (true, b.min(end)),
+                Some(&(a, _)) => (false, a.min(end)),
+                None => (false, end),
+            };
+            let n = (stop - cur) as u32;
+            if !inside {
+                match out.last_mut() {
+                    Some((at, c)) if *at + *c == pos => *c += n,
+                    _ => out.push((pos, n)),
+                }
+            }
+            pos += n;
+            cur = stop;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -414,6 +470,39 @@ mod tests {
             assert_eq!(column(s), ["theirs", "", "a1", "", "a2", "a3", "", ""]);
             assert_eq!((text(s, "B4"), text(s, "B6")), ("new row".into(), "mine".into()));
         }
+    }
+
+    /// The formulas laid again point where they pointed before the others' line edits, as the
+    /// sync path moves them: a row put in above moves the reference down, a deleted one makes it
+    /// `#REF!`. The objects and the print area move the same way (one transform).
+    #[test]
+    fn formulas_laid_again_follow_the_others_line_edits() {
+        let wb = book();
+        let (mut a, mut b) = (page(&wb, 1000), page(&wb, 5000));
+        let mut server = Server::default();
+        a.execute("cell.set", json!({ "cell": "C1", "input": "=A4" })).unwrap();
+        a.execute("cell.set", json!({ "cell": "D1", "input": "=SUM(A1:A4)&A2" })).unwrap();
+        b.execute("home.deleteRows", json!({ "rows": "2:2" })).unwrap();
+        b.execute("home.insertRows", json!({ "rows": "1:2" })).unwrap();
+        server.submit(1, b.active_mut().unwrap().sync_take_local());
+        let got = server.entries(1, 0);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        let u = a.active_mut().unwrap().sync_take_unconfirmed().unwrap();
+        let mut a = reopen(&b, 2000);
+        assert_eq!(a.active_mut().unwrap().sync_reapply(u).unwrap(), 0);
+        let f = |s: &Session, c: &str| {
+            let wb = &s.doc().unwrap().wb;
+            wb.sheets[0].cell(CellRef::parse(c).unwrap()).and_then(|x| x.formula.as_ref()).map(|f| f.text.clone()).unwrap_or_default()
+        };
+        assert_eq!(f(&a, "C3"), "A5");
+        assert_eq!(text(&a, "C3"), "a4");
+        assert_eq!(f(&a, "D3"), "SUM(A3:A5)&#REF!");
+        // And the others get the same.
+        let seen = server.log.len();
+        server.submit(0, a.active_mut().unwrap().sync_take_local());
+        let got = server.entries(1, seen);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        assert_eq!((f(&b, "C3"), text(&b, "C3")), ("A5".to_string(), "a4".to_string()));
     }
 
     /// An edit the server had confirmed just before the reset is in the saved copy: not laid twice.

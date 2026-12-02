@@ -136,7 +136,6 @@ impl LineIds {
     }
 
     /// The alive lines in order, as runs of consecutive ids (what the positions rest on).
-    #[cfg(test)]
     pub fn alive_runs(&self) -> Vec<(u64, u32)> {
         let mut out: Vec<(u64, u32)> = Vec::new();
         for r in self.runs.iter().filter(|r| r.alive) {
