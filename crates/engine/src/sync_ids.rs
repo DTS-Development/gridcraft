@@ -136,6 +136,7 @@ impl LineIds {
     }
 
     /// The alive lines in order, as runs of consecutive ids (what the positions rest on).
+    #[cfg(test)]
     pub fn alive_runs(&self) -> Vec<(u64, u32)> {
         let mut out: Vec<(u64, u32)> = Vec::new();
         for r in self.runs.iter().filter(|r| r.alive) {
@@ -148,6 +149,7 @@ impl LineIds {
     }
 
     /// The runs (a measure of the memory: it follows the edits, not the lines).
+    #[cfg(test)]
     pub fn run_count(&self) -> usize {
         self.runs.len()
     }

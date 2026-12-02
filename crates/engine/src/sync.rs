@@ -1584,6 +1584,7 @@ fn apply_to_doc(
                 let held: u32 = holes.iter().map(|h| h.1).sum();
                 // The ids: an insert puts its new ids in, a delete marks the ids it names.
                 if let Some(lids) = lids.as_deref_mut() {
+                    #[cfg(test)]
                     if std::env::var_os("SYNC_IDTRACE").is_some() {
                         eprintln!("apply uid{} s{s} rows{rows} at {at} n {count} ins {insert} ids {lref:?} calc {calc}", d.uid);
                     }
