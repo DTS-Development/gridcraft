@@ -820,6 +820,25 @@ fn big_sheet_timing() {
     let from = t.elapsed();
     let (r, c) = (crate::sync::stash_len(&wb, 0, true, 100, &[(0, 1000)]), crate::sync::stash_len(&wb, 0, false, 0, &[(0, 2)]));
     eprintln!("stash of 1000 rows ({r} cells) and 2 columns ({c} cells): {:?}", t.elapsed() - from);
+    // A long session: two people put a row in and take one out by turns (5000 rows, 1000
+    // merges); the id lists grow by a run or so an edit. The cost of 100 edits early and late.
+    let mut wb = Workbook::new();
+    if let Some(sh) = wb.sheet_mut(0) {
+        sh.merges = (0..1000u32).map(|i| gridcraft_core::RangeRef::new(CellRef::new(2 * i, 0), CellRef::new(2 * i, 1))).collect();
+    }
+    let mut room = Room::with(wb, 2);
+    let mut laps = Vec::new();
+    for k in 0..2000u32 {
+        if k % 100 == 0 {
+            laps.push(t.elapsed());
+        }
+        let (cmd, row) = if k % 2 == 0 { ("home.insertRows", 7 + (k * 37) % 3000) } else { ("home.deleteRows", 5 + (k * 53) % 3000) };
+        room.clients[(k % 2) as usize].s.execute(cmd, json!({"rows": format!("{row}:{row}")})).expect("edit");
+        room.settle();
+    }
+    laps.push(t.elapsed());
+    let runs = room.clients[0].doc().sync_line_ids().expect("ids").0.get(&(1, true)).map_or(0, |l| l.run_count());
+    eprintln!("long session: first 100 edits {:?}, last 100 {:?}, row runs {runs}", laps[1] - laps[0], laps[20] - laps[19]);
 }
 
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and

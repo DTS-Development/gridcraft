@@ -58,11 +58,45 @@ struct Run {
 }
 
 /// The ids of one axis of one sheet, in line order.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Saved")]
 pub struct LineIds {
     runs: Vec<Run>,
     /// The id of the next line put at the end for a deleted one (see [`LineIds::delete_ids`]).
     tail: u64,
+    /// Lookups by position and by id (made from `runs` after every change).
+    #[serde(skip)]
+    idx: Index,
+}
+
+/// What [`LineIds`] looks up by: the lines before each run, alive ones and all (one more entry
+/// than there are runs), and the runs by first id.
+#[derive(Clone, Debug, Default)]
+struct Index {
+    alive: Vec<u32>,
+    all: Vec<u32>,
+    by_id: Vec<(u64, usize)>,
+}
+
+/// A [`LineIds`] as saved (the lookups are made again).
+#[derive(serde::Deserialize)]
+struct Saved {
+    runs: Vec<Run>,
+    tail: u64,
+}
+
+impl From<Saved> for LineIds {
+    fn from(s: Saved) -> Self {
+        let mut l = LineIds { runs: s.runs, tail: s.tail, idx: Index::default() };
+        l.reindex();
+        l
+    }
+}
+
+impl PartialEq for LineIds {
+    fn eq(&self, o: &Self) -> bool {
+        self.runs == o.runs && self.tail == o.tail
+    }
 }
 
 /// A place in the list: run, offset in it.
@@ -71,11 +105,34 @@ type Spot = (usize, u32);
 impl LineIds {
     /// Lines `first..` in their order, all alive.
     pub fn new(first: u64) -> Self {
-        LineIds {
+        let mut l = LineIds {
             runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default() }],
             // (The stand-in sheet's ids sit at the top of the range: they wrap.)
             tail: first.wrapping_add(u64::from(AXIS_LEN)),
+            idx: Index::default(),
+        };
+        l.reindex();
+        l
+    }
+
+    /// Makes the lookups again from the runs.
+    fn reindex(&mut self) {
+        let n = self.runs.len();
+        let (mut alive, mut all) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
+        let (mut a, mut f) = (0u32, 0u32);
+        for r in &self.runs {
+            alive.push(a);
+            all.push(f);
+            if r.alive {
+                a += r.len;
+            }
+            f += r.len;
         }
+        alive.push(a);
+        all.push(f);
+        let mut by_id: Vec<(u64, usize)> = self.runs.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        by_id.sort_unstable();
+        self.idx = Index { alive, all, by_id };
     }
 
     /// The alive lines in order, as runs of consecutive ids (what the positions rest on).
@@ -120,23 +177,18 @@ impl LineIds {
         shape(self) == shape(o)
     }
 
-    /// Where the alive line `pos` stands.
+    /// Where the alive line `pos` stands: the run whose alive lines reach past it.
     fn spot_of_alive(&self, pos: u32) -> Option<Spot> {
-        let mut left = pos;
-        for (i, r) in self.runs.iter().enumerate() {
-            if r.alive {
-                if left < r.len {
-                    return Some((i, left));
-                }
-                left -= r.len;
-            }
-        }
-        None
+        let i = self.idx.alive[1..].partition_point(|&a| a <= pos);
+        (i < self.runs.len()).then(|| (i, pos - self.idx.alive[i]))
     }
 
-    /// Where `id` stands.
+    /// Where `id` stands: the run with the last first id not above it.
     fn spot_of(&self, id: u64) -> Option<Spot> {
-        self.runs.iter().position(|r| id >= r.id && id - r.id < u64::from(r.len)).map(|i| (i, (id - self.runs[i].id) as u32))
+        let k = self.idx.by_id.partition_point(|x| x.0 <= id).checked_sub(1)?;
+        let i = self.idx.by_id[k].1;
+        let r = &self.runs[i];
+        (id - r.id < u64::from(r.len)).then(|| (i, (id - r.id) as u32))
     }
 
     /// The id of the alive line at `pos`.
@@ -147,8 +199,9 @@ impl LineIds {
     /// The ids of the `count` alive lines from `pos` on, as runs of consecutive ids.
     pub fn ids_at(&self, pos: u32, count: u32) -> Vec<(u64, u32)> {
         let mut out = Vec::new();
-        let (mut skip, mut want) = (pos, count);
-        for r in self.runs.iter().filter(|r| r.alive) {
+        let Some((first, off)) = self.spot_of_alive(pos) else { return out };
+        let (mut skip, mut want) = (off, count);
+        for r in self.runs[first..].iter().filter(|r| r.alive) {
             if want == 0 {
                 break;
             }
@@ -168,7 +221,7 @@ impl LineIds {
     /// the number is the position of the alive line that follows it.
     pub fn rank(&self, id: u64) -> Option<(u32, bool)> {
         let (at, off) = self.spot_of(id)?;
-        let before: u32 = self.runs[..at].iter().filter(|r| r.alive).map(|r| r.len).sum();
+        let before = self.idx.alive[at];
         let r = &self.runs[at];
         Some(if r.alive { (before + off, true) } else { (before, false) })
     }
@@ -176,7 +229,7 @@ impl LineIds {
     /// The place of `id` among all the lines, dead ones counted.
     pub fn full_pos(&self, id: u64) -> Option<u32> {
         let (at, off) = self.spot_of(id)?;
-        Some(self.runs[..at].iter().map(|r| r.len).sum::<u32>() + off)
+        Some(self.idx.all[at] + off)
     }
 
     /// Splits the run at `spot` so that the offset starts a run; returns the index of that run.
@@ -203,6 +256,7 @@ impl LineIds {
             }
         }
         self.runs = out;
+        self.reindex();
     }
 
     /// Marks the lines dead by the edit `by`. Ids that are not here are left alone, and so are
@@ -272,7 +326,7 @@ impl LineIds {
     /// is the number of alive lines.
     pub fn resolve(&self, id: u64, is_end: bool) -> Option<i64> {
         let (at, off) = self.spot_of(id)?;
-        let alive_before = |i: usize| -> i64 { self.runs[..i].iter().filter(|r| r.alive).map(|r| i64::from(r.len)).sum() };
+        let alive_before = |i: usize| -> i64 { i64::from(self.idx.alive[i]) };
         let r = &self.runs[at];
         if r.alive {
             return Some(alive_before(at) + i64::from(off));
@@ -519,5 +573,55 @@ mod tests {
             b.delete_ids(&[r], me(1, 1));
         }
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn the_lookups_give_what_walking_the_runs_gives() {
+        // Walks the runs the plain way: (alive before, all before) for each run.
+        fn walk(l: &LineIds, id: u64) -> Option<(u32, bool, u32)> {
+            let (mut alive, mut all) = (0u32, 0u32);
+            for r in &l.runs {
+                if id >= r.id && id - r.id < u64::from(r.len) {
+                    let off = (id - r.id) as u32;
+                    return Some((if r.alive { alive + off } else { alive }, r.alive, all + off));
+                }
+                if r.alive {
+                    alive += r.len;
+                }
+                all += r.len;
+            }
+            None
+        }
+        let mut l = ids();
+        let mut seed = 7u64;
+        let mut next = |m: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) % m
+        };
+        let mut base = 1u64 << 40;
+        for n in 1..400u64 {
+            if next(2) == 0 {
+                let (at, count) = (next(60), 1 + next(3));
+                l.insert(l.id_at(at.saturating_sub(1)), at, base, count, me(n, n));
+                base += 10;
+            } else {
+                let del = l.ids_at(next(60), 1 + next(3));
+                l.delete_ids(&del, me(n, n));
+            }
+        }
+        assert!(l.run_count() > 100, "the edits left many runs: {}", l.run_count());
+        let back: LineIds = serde_json::from_str(&serde_json::to_string(&l).expect("save")).expect("load");
+        assert_eq!(back, l);
+        for list in [&l, &back] {
+            let probes = list.runs.iter().flat_map(|r| [r.id, r.id + u64::from(r.len) - 1, r.id + u64::from(r.len)]);
+            for id in probes.chain([0, u64::MAX, base + 5]) {
+                let want = walk(list, id);
+                assert_eq!(list.rank(id), want.map(|w| (w.0, w.1)), "rank of {id}");
+                assert_eq!(list.full_pos(id), want.map(|w| w.2), "place of {id}");
+                if let Some((pos, true, _)) = want {
+                    assert_eq!(list.id_at(pos), Some(id), "id at {pos}");
+                }
+            }
+        }
     }
 }
