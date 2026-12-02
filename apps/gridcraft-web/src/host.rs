@@ -327,39 +327,13 @@ impl Bridge {
         }
     }
 
-    /// The active workbook as .xlsx and the name Save gives it. `save` first takes in a cell still
-    /// being edited and the view (as Save does); `check` and `preview` leave the app untouched but
-    /// still count that cell. While syncing, `save` is the workbook the server confirmed, with its
-    /// `(meta, rev)`: nothing of the app is touched (see [`SheetApp::sync_save`]). `local` is read
-    /// as `check` is: the workbook as shown.
+    /// The active workbook's bytes for a request (see [`crate::gate::workbook_bytes`]), once a
+    /// `gridcraft:open` has arrived.
     fn workbook_bytes(&self, app: &mut SheetApp, purpose: &str, kind: crate::gate::HostSave) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
-        if !self.opened.get() || app.session.active().is_none() {
+        if !self.opened.get() {
             return Err("not-ready".into());
         }
-        let purpose = if kind == crate::gate::HostSave::Local { "check" } else { purpose };
-        let snapshot = kind == crate::gate::HostSave::Snapshot;
-        if purpose == "save" && app.host_sync.on() {
-            if !snapshot && app.host_sync.watching() {
-                return Err("read-only".into());
-            }
-            return match app.sync_save(snapshot) {
-                Some(made) => made.map(|(name, bytes, meta, rev)| (name, bytes, Some((meta, rev)))),
-                None => Err("not-ready".into()),
-            };
-        }
-        if purpose == "save" {
-            // A read-only document is never stored: no save, and nothing counts as saved.
-            if app.session.read_only() {
-                return Err("read-only".into());
-            }
-            if !app.commit_edit(0, 0, false, false) {
-                return Err("edit-pending".into());
-            }
-            app.store_view_state();
-        }
-        // The same encoding and name as `file.saveBytes`, without its base64 round trip. A cell
-        // still being edited is counted in (a copy takes it, the app doesn't move).
-        app.xlsx_bytes_with_pending_edit().unwrap_or_else(|| Err("not-ready".into())).map(|(name, bytes)| (name, bytes, None))
+        crate::gate::workbook_bytes(app, purpose, kind)
     }
 
     /// Answers the pending `gridcraft:export` requests with the active workbook as JSON.

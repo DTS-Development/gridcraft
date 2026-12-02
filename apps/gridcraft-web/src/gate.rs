@@ -118,6 +118,41 @@ impl HostSave {
     }
 }
 
+/// The active workbook as .xlsx and the name Save gives it. `save` first takes in a cell still
+/// being edited and the view (as Save does); `check` and `preview` leave the app untouched but
+/// still count that cell. While syncing, `save` is the workbook the server confirmed, with its
+/// `(meta, rev)`: nothing of the app is touched (see [`gridcraft_ui_egui::SheetApp::sync_save`]). `local` is read
+/// as `check` is: the workbook as shown.
+pub fn workbook_bytes(app: &mut gridcraft_ui_egui::SheetApp, purpose: &str, kind: HostSave) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
+    if app.session.active().is_none() {
+        return Err("not-ready".into());
+    }
+    let purpose = if kind == HostSave::Local { "check" } else { purpose };
+    let snapshot = kind == HostSave::Snapshot;
+    if purpose == "save" && app.host_sync.on() {
+        if !snapshot && app.host_sync.watching() {
+            return Err("read-only".into());
+        }
+        return match app.sync_save(snapshot) {
+            Some(made) => made.map(|(name, bytes, meta, rev)| (name, bytes, Some((meta, rev)))),
+            None => Err("not-ready".into()),
+        };
+    }
+    if purpose == "save" {
+        // A read-only document is never stored: no save, and nothing counts as saved.
+        if app.session.read_only() {
+            return Err("read-only".into());
+        }
+        if !app.commit_edit(0, 0, false, false) {
+            return Err("edit-pending".into());
+        }
+        app.store_view_state();
+    }
+    // The same encoding and name as `file.saveBytes`, without its base64 round trip. A cell
+    // still being edited is counted in (a copy takes it, the app doesn't move).
+    app.xlsx_bytes_with_pending_edit().unwrap_or_else(|| Err("not-ready".into())).map(|(name, bytes)| (name, bytes, None))
+}
+
 /// The most `gridcraft:goto` requests waiting for the next frame; a newer one pushes out the oldest.
 #[cfg_attr(not(feature = "ppm-host"), allow(dead_code))]
 pub const MAX_PENDING_GOTOS: usize = 16;
@@ -388,6 +423,54 @@ mod tests {
         assert_eq!(HostSave::from_flags(true, false), Ok(HostSave::Snapshot));
         assert_eq!(HostSave::from_flags(false, true), Ok(HostSave::Local));
         assert_eq!(HostSave::from_flags(true, true), Err("invalid-argument"));
+    }
+
+    /// A page opened by the host with `sync` (`read_only`: a view-only member, no ids), joined
+    /// at revision 0, with one unconfirmed cell on an editing page.
+    fn syncing_page(read_only: bool) -> gridcraft_ui_egui::SheetApp {
+        let mut s = gridcraft_engine::Session::new();
+        s.new_workbook();
+        let book = gridcraft_engine::io::save_bytes(&s.active().unwrap().wb, "x.xlsx").unwrap();
+        let services = gridcraft_ui_egui::Services { inbox: Some(Default::default()), ..Default::default() };
+        let mut app = gridcraft_ui_egui::SheetApp::new(gridcraft_engine::Session::new(), services);
+        let view = gridcraft_engine::ViewOptions { read_only, ..Default::default() };
+        app.open_queue.push_back(gridcraft_ui_egui::HostOpen { view, sync: true, ..Default::default() });
+        app.services.inbox.as_ref().unwrap().lock().unwrap().push(("Book.xlsx".into(), book));
+        app.host_sync.inbox.push_back(serde_json::json!({ "type": "open", "sync": true }));
+        app.logic(&egui::Context::default());
+        app.pump_sync();
+        app.host_sync.inbox.push_back(serde_json::json!({ "type": "gridcraft:collab-sync-state", "rev": 0, "reset": false, "floor": 0 }));
+        app.pump_sync();
+        if !read_only {
+            app.host_sync.inbox.push_back(serde_json::json!({ "type": "gridcraft:collab-ids", "from": 1000, "count": 100_000 }));
+            app.pump_sync();
+            app.run("cell.set", serde_json::json!({ "cell": "A1", "input": "unconfirmed" })).unwrap();
+            app.pump_sync();
+        }
+        assert!(app.host_sync.on());
+        app
+    }
+
+    fn a1(name: &str, bytes: &[u8]) -> String {
+        let (wb, _) = gridcraft_engine::io::open_bytes(name, bytes).unwrap();
+        gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], gridcraft_engine::core::CellRef::parse("A1").unwrap())
+    }
+
+    /// `request-bytes` `save` with `local`: while syncing, the workbook as shown (my unconfirmed
+    /// edit in it), no collab meta, the unsaved-changes state kept; a view-only page gives it too.
+    #[test]
+    fn a_local_save_gives_the_workbook_as_shown() {
+        let mut app = syncing_page(false);
+        let (name, bytes, collab) = workbook_bytes(&mut app, "save", HostSave::from_flags(false, true).unwrap()).unwrap();
+        assert_eq!((a1(&name, &bytes).as_str(), collab.is_none()), ("unconfirmed", true));
+        assert!(app.session.active().unwrap().is_dirty());
+        let (name, bytes, collab) = workbook_bytes(&mut app, "save", HostSave::Snapshot).unwrap();
+        assert_eq!((a1(&name, &bytes).as_str(), collab.is_some()), ("", true), "the server's copy is the confirmed one");
+
+        let mut view = syncing_page(true);
+        assert!(view.host_sync.watching());
+        assert_eq!(workbook_bytes(&mut view, "save", HostSave::User).unwrap_err(), "read-only");
+        assert!(workbook_bytes(&mut view, "save", HostSave::Local).is_ok_and(|(_, _, collab)| collab.is_none()));
     }
 
     #[test]
