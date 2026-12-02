@@ -441,7 +441,37 @@ pub struct SyncState {
     notices: Vec<String>,
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
     rejected: Vec<String>,
+    /// My own edits to take back, newest last (see [`DocState::sync_undo`]), and the ones taken back.
+    hist: Vec<Step>,
+    hist_redo: Vec<Step>,
+    /// What takes back the edit the last collect found (the command that ran takes it), and what
+    /// an undo or redo running now records it as.
+    last_inv: Option<Inverse>,
+    replaying: Option<bool>,
+    /// My edits are counted (`edits`); `sent` were in the batch on its way, `acked` are ordered.
+    edits: u64,
+    sent: u64,
+    acked: u64,
 }
+
+/// One undo (or redo) step: the ops that take back one command of mine, in the local model's
+/// places of now (each edit of others that comes in is transformed into them).
+#[derive(Clone, Debug)]
+pub(crate) struct Step {
+    inv: Vec<Op>,
+    /// The edit the step takes back (see `SyncState::edits`): it is unconfirmed while above `acked`.
+    edit: u64,
+}
+
+/// What takes back an edit: the ops, or none yet for a line edit (the history starts again).
+#[derive(Clone, Debug)]
+enum Inverse {
+    Ops(Vec<Op>),
+    Lines,
+}
+
+/// Told when an undo finds every change of its step changed again by others: nothing is taken back.
+pub const UNDO_NOTHING: &str = "되돌릴 편집을 다른 사람이 이미 바꿔 되돌리지 않았습니다";
 
 /// What a saved copy needs besides its file for its reader to edit along: the confirmed line
 /// ids, object keys and anchors (and the objects' own numbers, which a file numbers again). Lists
@@ -1505,6 +1535,53 @@ pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
     l
 }
 
+/// The steps of an undo history after an edit of others came in (`local`: as it applies to the
+/// local model). Each step's ops are transformed over it, the newest first, and the edit over
+/// them on the way down (so that it reaches each step in that step's places). A step's change to
+/// a register the edit also wrote is dropped (theirs stays), unless my edit was still unconfirmed:
+/// then the server ordered theirs first, and what taking mine back leaves is their value
+/// (`confirmed`, the edit as ordered; none when my unconfirmed edits move lines).
+fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64) {
+    let mut cur = local.to_vec();
+    for step in stack.iter_mut().rev() {
+        let (inv, next) = craft_collab_ot::core::transform_seq(&step.inv, &cur, true);
+        step.inv = inv;
+        cur = next;
+        if step.edit > acked
+            && let Some(conf) = confirmed
+        {
+            // (Their write did not reach the local model, mine stood over it: it is in `confirmed` only.)
+            let mine: HashSet<(SheetId, u32, u32)> = step.inv.iter().flat_map(cells_of).collect();
+            let theirs: Vec<(SheetId, (u32, u32, Option<WireCell>))> = conf
+                .iter()
+                .flat_map(|op| match op {
+                    Op::Cells { s, items } => items.iter().filter(|(r, c, _)| mine.contains(&(*s, *r, *c))).map(|it| (*s, it.clone())).collect(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            if !theirs.is_empty() {
+                let taken: HashSet<(SheetId, u32, u32)> = theirs.iter().map(|(s, (r, c, _))| (*s, *r, *c)).collect();
+                for op in &mut step.inv {
+                    if let Op::Cells { s, items } = op {
+                        items.retain(|(r, c, _)| !taken.contains(&(*s, *r, *c)));
+                    }
+                }
+                step.inv.retain(|op| !matches!(op, Op::Cells { items, .. } if items.is_empty()));
+                for (s, it) in theirs {
+                    step.inv.push(Op::Cells { s, items: vec![it] });
+                }
+            }
+        }
+    }
+}
+
+fn cells_of(op: &Op) -> Vec<(SheetId, u32, u32)> {
+    match op {
+        Op::Cells { s, items } => items.iter().map(|(r, c, _)| (*s, *r, *c)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn apply_to_doc(
     d: &mut DocState,
     ops: &[Op],
@@ -1982,6 +2059,13 @@ impl DocState {
             canchors,
             keys,
             healed: Vec::new(),
+            hist: Vec::new(),
+            hist_redo: Vec::new(),
+            last_inv: None,
+            replaying: None,
+            edits: 0,
+            sent: 0,
+            acked: 0,
             names_moved: false,
             notices: Vec::new(),
             rejected: Vec::new(),
@@ -1991,6 +2075,15 @@ impl DocState {
 
     /// The saved copy: the confirmed workbook, its meta (for [`Self::sync_join`]) and its
     /// revision, read at one moment so they always match.
+    /// Works the merges of the first sheet out again on a copy (the long-session timing).
+    #[cfg(test)]
+    pub(crate) fn sync_settle_merges(&self) {
+        let Some(st) = self.sync.as_ref() else { return };
+        let (mut d, mut keys, mut an) = (self.clone(), st.keys.clone(), st.anchors.clone());
+        d.sync = None;
+        settle_kind(&mut d, &mut keys, &st.lids, &mut an, Some(&st.canchors), 0, ObjKind::Merge);
+    }
+
     pub fn sync_snapshot(&self) -> Option<(Workbook, String, u64)> {
         let st = self.sync.as_ref()?;
         let wb = &st.confirmed.wb;
@@ -2157,7 +2250,11 @@ impl DocState {
     pub fn sync_take_local(&mut self) -> Vec<Batch<Op>> {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return Vec::new() };
-        st.client.next_send().into_iter().collect()
+        let b = st.client.next_send();
+        if b.is_some() {
+            st.sent = st.edits;
+        }
+        b.into_iter().collect()
     }
 
     /// [`sync_take_local`](Self::sync_take_local) without sending: the diff of what runs before
@@ -2275,6 +2372,8 @@ impl DocState {
             }
             st.client.local_edit(ops);
             st.last = self.wb.clone();
+            st.edits += 1;
+            st.last_inv = Some(Inverse::Lines);
             return;
         }
         // Sheets without an id (new, or a copy: a copy is given id 0 by its command) get one.
@@ -2291,6 +2390,7 @@ impl DocState {
             crate::cmd::recalc_all(&mut self.calc, wb);
         }
         if !Arc::ptr_eq(&st.last, &self.wb) {
+            let before = st.last.clone();
             let mut renum = Vec::new();
             let mut ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
             fill_ends(&mut ops, &st.lids, &self.wb);
@@ -2318,7 +2418,81 @@ impl DocState {
                 sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
             st.last = self.wb.clone();
+            if !ops.is_empty() {
+                // What takes it back: the change from now to before (objects it removed come back
+                // under new keys).
+                let mut renum = Vec::new();
+                let here = sheet_ids(&self.wb);
+                let mut keys: Keys = st.keys.iter().filter(|((sh, _), _)| here.contains(sh)).map(|(k, v)| (*k, v.clone())).collect();
+                let inv = diff_objects(&self.wb, &before, &mut keys, &mut st.next_id, &mut renum);
+                st.edits += 1;
+                // A sheet that was deleted cannot come back under its id yet: like a line edit.
+                let back = inv.iter().any(|o| matches!(o, Op::SheetAdd { .. }));
+                st.last_inv = Some(if renum.is_empty() && !back { Inverse::Ops(inv) } else { Inverse::Lines });
+            }
             st.client.local_edit(ops);
+        }
+    }
+
+    /// After a command ran (and its edit was collected): an undoable one is a step of the undo
+    /// history, an undo's or redo's edit a step of the other one; other edits are not recorded.
+    pub(crate) fn sync_record(&mut self, undoable: bool) {
+        let Some(st) = self.sync.as_mut() else { return };
+        let inv = st.last_inv.take();
+        match (st.replaying.take(), inv) {
+            (Some(undo), Some(Inverse::Ops(inv))) => {
+                let step = Step { inv, edit: st.edits };
+                if undo { st.hist_redo.push(step) } else { st.hist.push(step) }
+            }
+            // A line edit cannot be taken back yet: the steps before it go too.
+            (_, Some(Inverse::Lines)) => {
+                st.hist.clear();
+                st.hist_redo.clear();
+            }
+            (None, Some(Inverse::Ops(inv))) if undoable => {
+                st.hist.push(Step { inv, edit: st.edits });
+                if st.hist.len() > crate::UNDO_LIMIT {
+                    st.hist.remove(0);
+                }
+                st.hist_redo.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether there is an edit of mine to take back (or to make again).
+    pub fn sync_can_undo(&self, redo: bool) -> bool {
+        self.sync.as_ref().is_some_and(|st| !if redo { &st.hist_redo } else { &st.hist }.is_empty())
+    }
+
+    /// Takes back my last edit (`redo`: makes the last one taken back again), leaving what others
+    /// changed since as they left it: a cell or setting someone else wrote after me stays theirs.
+    /// The change goes out as an edit of mine (the command that runs this collects it).
+    pub(crate) fn sync_undo(&mut self, redo: bool) -> bool {
+        let Some(mut st) = self.sync.take() else { return false };
+        let step = if redo { st.hist_redo.pop() } else { st.hist.pop() };
+        let Some(step) = step else {
+            self.sync = Some(st);
+            return false;
+        };
+        if step.inv.is_empty() {
+            st.notices.push(UNDO_NOTHING.into());
+        } else {
+            st.replaying = Some(!redo);
+            let mut keys = st.keys.clone();
+            let none = HashSet::new();
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None);
+            apply_to_doc(self, &step.inv, &mut keys, None, None, &mut gate, true, 0);
+        }
+        self.sync = Some(st);
+        true
+    }
+
+    /// Forgets the undo history (the document was opened again under it).
+    pub fn sync_clear_history(&mut self) {
+        if let Some(st) = self.sync.as_mut() {
+            st.hist.clear();
+            st.hist_redo.clear();
         }
     }
 
@@ -2417,6 +2591,15 @@ impl DocState {
             };
             if got.old {
                 continue;
+            }
+            if got.own {
+                st.acked = st.sent;
+            } else {
+                let lines = st.client.pending().iter().any(|o| matches!(o, Op::Lines { .. }));
+                for redo in [false, true] {
+                    let stack = if redo { &mut st.hist_redo } else { &mut st.hist };
+                    rebase(stack, &got.local, (!lines).then_some(&got.confirmed[..]), st.acked);
+                }
             }
             let none = std::collections::HashSet::new();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);

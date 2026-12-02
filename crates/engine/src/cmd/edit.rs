@@ -597,6 +597,15 @@ fn coalesce(cells: &[CellRef]) -> Vec<RangeRef> {
 fn undo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
     let d = s.doc_mut()?;
+    if d.sync.is_some() {
+        // Editing with others: my own edits only (see [`crate::DocState::sync_undo`]).
+        for _ in 0..steps {
+            if !d.sync_undo(false) {
+                break;
+            }
+        }
+        return Ok(json!({"undone": ""}));
+    }
     let mut label = String::new();
     let now = d.wb.clone();
     for _ in 0..steps {
@@ -616,6 +625,15 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
 fn redo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
     let d = s.doc_mut()?;
+    if d.sync.is_some() {
+        // Editing with others: my own edits only (see [`crate::DocState::sync_undo`]).
+        for _ in 0..steps {
+            if !d.sync_undo(true) {
+                break;
+            }
+        }
+        return Ok(json!({"redone": ""}));
+    }
     let mut label = String::new();
     let now = d.wb.clone();
     for _ in 0..steps {
