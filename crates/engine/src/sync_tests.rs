@@ -2377,3 +2377,51 @@ fn typing_in_a_cell_turns_no_object_list_into_json() {
     assert_eq!(made() - before, 0, "nothing but a cell changed");
     assert_converged(&mut room, 0);
 }
+
+/// Two tables made at once with one name: the later one steps aside (`Name_2`) and its
+/// author's formula written with the old name follows it, whichever the server takes first.
+#[test]
+fn a_formula_naming_a_table_that_stepped_aside_follows_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        for (i, (range, cell)) in [("A10:B12", "J1"), ("D10:E12", "J2")].into_iter().enumerate() {
+            let c = &mut room.clients[i].s;
+            c.execute("insert.table", json!({"range": range, "header": true})).expect("table");
+            c.execute("cell.set", json!({"cell": cell, "input": "=ROWS(Table2)"})).expect("formula");
+        }
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, first as u64);
+        // Each formula still names the table its author made.
+        let d = room.clients[0].doc();
+        let sh = &d.wb.sheets[0];
+        for (row, col) in [(0u32, 0u32), (1, 3)] {
+            let own = sh.tables.iter().find(|t| t.range.start.col == col).map(|t| t.name.clone()).expect("table");
+            let f = sh.cells.get(CellRef::new(row, 9)).and_then(|c| c.formula.as_ref().map(|f| f.text.clone())).expect("formula");
+            assert_eq!(f, format!("ROWS({own})"), "first {first}: J{}", row + 1);
+        }
+    }
+}
+
+/// My table steps aside for one made at once while my row delete above it is unconfirmed: the
+/// rename moves with the delete, and my formula that named the table follows it as soon as the
+/// rename arrives (not only when my edits come back).
+#[test]
+fn a_formula_naming_a_table_that_stepped_aside_and_moved_follows_it() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("insert.table", json!({"range": "A20:B22", "header": true})).expect("table");
+    let c = &mut room.clients[1].s;
+    c.execute("insert.table", json!({"range": "D10:E12", "header": true})).expect("table");
+    let name = c.doc().expect("doc").wb.sheets[0].tables.last().map(|t| t.name.clone()).expect("table");
+    c.execute("cell.set", json!({"cell": "J2", "input": format!("=ROWS({name})")})).expect("formula");
+    c.execute("home.deleteRows", json!({"rows": "5:5"})).expect("delete");
+    room.flush(0);
+    room.flush(1);
+    room.deliver(1, 1);
+    let d = room.clients[1].doc();
+    let f = d.wb.sheets[0].cells.get(CellRef::new(1, 9)).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
+    assert_eq!(f.as_deref(), Some(format!("ROWS({name}_2)").as_str()));
+    room.settle();
+    assert_converged(&mut room, 0);
+}

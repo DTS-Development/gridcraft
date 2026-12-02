@@ -24,8 +24,10 @@
 //!   made to the old one meanwhile puts it back (no edit is lost). A sheet's names go with it.
 //! * **Table names** are unique in the workbook: two tables given one name at once (made or
 //!   renamed), the one the server puts later becomes `Name_2`. A formula its author wrote with
-//!   the old name meanwhile then names the other table (tables have no room id in formulas). A
-//!   table may share its name with a defined name, as a rename alone allows (the defined name wins).
+//!   the old name meanwhile (not yet confirmed) follows it to `Name_2`: the rename carries the
+//!   name it gave up, and the transform rewrites the author's formulas over it (a bare name too,
+//!   even where a defined name of that name stands in front of the table). A table may share its
+//!   name with a defined name, as a rename alone allows (the defined name wins).
 //! * **Workbook settings** (properties, calculation, structure lock, theme, custom lists) are
 //!   registers by slot ([`BookProp`]); named cell styles are registers by name. With iterative
 //!   calculation on, a circular reference starts from the value it shows, so its value depends on
@@ -1264,7 +1266,7 @@ fn position_sheet(op: &Op) -> Option<(SheetId, u8)> {
 /// (`incoming`) move them on, are the ones my edits give them on top of the confirmed ones: my
 /// edits replayed on a copy of the confirmed model, as each client works it out from the confirmed
 /// state and its own edits alone (see [`replay_lids`]). Returns whether the local model changed.
-fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: Vec<(SheetId, u8)>) -> bool {
+fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: Vec<(SheetId, u8)>, stepped: bool) -> bool {
     let sized = |an: &Anchors, s: SheetId| an.recs.iter().any(|(rk, r)| rk.0 == s && r.hidden.is_none() && r.float.is_some_and(|f| f.2));
     let area = |wb: &Workbook, s: SheetId| wb.sheets.iter().find(|x| x.sync_id == s).and_then(|x| x.print.print_area);
     let incoming: Vec<(SheetId, u8)> = incoming.iter().filter_map(position_sheet).collect();
@@ -1286,8 +1288,9 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     // The defined names point at ranges of positions on any sheet.
     let names = (!d.wb.names.is_empty() || !st.confirmed.wb.names.is_empty()) && both_lines;
     // So do the cells' formulas: a range whose edge line went takes its edge from the order of
-    // the line edits (a line put in just inside it, its neighbours gone at once).
-    let formulas = both_lines;
+    // the line edits (a line put in just inside it, its neighbours gone at once). And those
+    // that named a table of mine that stepped aside (`stepped`).
+    let formulas = both_lines || stepped;
     if floats.is_empty() && areas.is_empty() && formats.is_empty() && !names && !formulas {
         return false;
     }
@@ -2412,6 +2415,9 @@ impl DocState {
             if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, entry.rev) {
                 changed = true;
             }
+            // A table of mine stepped aside: my unconfirmed formulas that named it name it by its
+            // new name now (the transform rewrote them), and the replay below sets them so here.
+            let stepped = got.local.iter().any(|o| crate::sync_xform::step_aside(o).is_some());
             // An object of mine that the transform of my unconfirmed add dropped (its cell went with a
             // line the other side took) is gone here too, as it is in the confirmed model.
             for si in 0..self.wb.sheets.len() {
@@ -2496,7 +2502,7 @@ impl DocState {
             // unconfirmed edits replayed on them (as the server will order them).
             let pend = st.client.pending();
             moved.extend(pend.iter().filter_map(position_sheet));
-            if replay_positions(self, &mut st, &got.confirmed, moved) {
+            if replay_positions(self, &mut st, &got.confirmed, moved, stepped) {
                 changed = true;
             }
             let named = |o: &Op| matches!(o, Op::Prop { p: SheetProp::Name(_), .. } | Op::SheetAdd { .. });

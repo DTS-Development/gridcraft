@@ -18,7 +18,20 @@ use crate::sync_obj::{self, ObjEdit, ObjKind};
 /// travel with sheet ids in place of names ([`crate::sync`]), so no sheet list is needed here.
 impl Transform for Op {
     fn transform(&self, other: &Op, a_first: bool) -> Vec<Op> {
-        over(self, other, !a_first)
+        let mut out = over(self, other, !a_first);
+        // A step-aside rename keeps the name it gave up when a line edit moves its table (the
+        // item goes through the model's table type there, which has no such field).
+        if let (Some((old, _)), Op::Obj { s, key, .. }) = (step_aside(self), self) {
+            for o in &mut out {
+                if let Op::Obj { s: s2, kind: ObjKind::Table, key: k2, edit: ObjEdit::Put { item, props: Some(_), .. } } = o
+                    && (*s2, *k2) == (*s, *key)
+                    && item.get(STEPPED_FROM).is_none()
+                {
+                    item[STEPPED_FROM] = serde_json::Value::String(old.to_string());
+                }
+            }
+        }
+        out
     }
 }
 
@@ -87,14 +100,23 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             vec![with_table_name(x, next_table_name(xn))]
         } else {
             let Op::Obj { edit: ObjEdit::Put { item, .. }, .. } = &with_table_name(by, next_table_name(bn)) else { return vec![x.clone()] };
+            // (The name it gives up goes along, for my formulas that named it: see [`step_aside`].)
+            let mut item = item.clone();
+            item[STEPPED_FROM] = serde_json::Value::String(bn.to_string());
             let rename = Op::Obj {
                 s: bs,
                 kind: ObjKind::Table,
                 key: bk,
-                edit: ObjEdit::Put { item: item.clone(), props: Some(vec!["name".into()]), ends: Vec::new(), sizes: Vec::new() },
+                edit: ObjEdit::Put { item, props: Some(vec!["name".into()]), ends: Vec::new(), sizes: Vec::new() },
             };
             vec![rename, x.clone()]
         };
+    }
+    // My formulas that named my table by the name it gave up name it by its new one.
+    if let Some((old, new)) = step_aside(by)
+        && matches!(x, Op::Cells { .. } | Op::Name { .. })
+    {
+        return vec![rename_table_in(x, old, new)];
     }
     // A change to an object another op has removed is gone with it.
     if let (Op::Obj { s, kind, key, edit: ObjEdit::Put { props: Some(_), .. } }, Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Del }) = (x, by)
@@ -153,6 +175,49 @@ fn bind_sheet_name(text: &str, name: &str, id: SheetId) -> String {
         })
     });
     if hit.get() { gridcraft_formula::print(&e) } else { text.to_string() }
+}
+
+/// The key of a step-aside rename's item holding the name the table gave up. Only the listed
+/// property (`name`) of a rename is taken in, so it never reaches a model or a file.
+const STEPPED_FROM: &str = "steppedFrom";
+
+/// A rename made here for a table that stepped aside (see [`over`]): the name it gave up and
+/// the one it has now. Only the client whose table it is gets one, in the ops it takes in.
+pub(crate) fn step_aside(op: &Op) -> Option<(&str, &str)> {
+    let Op::Obj { kind: ObjKind::Table, edit: ObjEdit::Put { item, props: Some(_), .. }, .. } = op else { return None };
+    Some((item.get(STEPPED_FROM)?.as_str()?, item.get("name")?.as_str()?))
+}
+
+/// `x` with its formulas naming the table `old` naming `new` (a bare name too: a defined name of
+/// the table's name is not looked at here, on the wire).
+fn rename_table_in(x: &Op, old: &str, new: &str) -> Op {
+    // (A formula that does not name it keeps its text as it is.)
+    let text = |t: &str| {
+        let Ok(e) = gridcraft_formula::parse(t) else { return t.to_string() };
+        let n = crate::cmd::insert::rename_table_refs(e.clone(), old, new, true);
+        if n == e { t.to_string() } else { gridcraft_formula::print(&n) }
+    };
+    match x {
+        Op::Cells { s, items } => {
+            let items = items
+                .iter()
+                .map(|(r, c, cell)| {
+                    let mut cell = cell.clone();
+                    if let Some(f) = cell.as_mut().and_then(|c| c.formula.as_mut()) {
+                        f.text = text(&f.text);
+                    }
+                    (*r, *c, cell)
+                })
+                .collect();
+            Op::Cells { s: *s, items }
+        }
+        Op::Name { scope, key, def: Some(d) } => {
+            let mut d = d.clone();
+            d.formula = text(&d.formula);
+            Op::Name { scope: *scope, key: key.clone(), def: Some(d) }
+        }
+        _ => x.clone(),
+    }
 }
 
 /// The table an op names and the name it gives it (a new table, a rename).
