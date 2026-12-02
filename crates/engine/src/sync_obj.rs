@@ -522,7 +522,7 @@ pub fn diff(
     old_ids: &HashMap<String, SheetId>,
     ids: &HashMap<String, SheetId>,
     keys: &mut Keys,
-    next: &mut u64,
+    next: &mut crate::sync::Lease,
     renum: &mut Vec<Renum>,
 ) -> Vec<crate::sync::Op> {
     use crate::sync::Op;
@@ -597,8 +597,7 @@ pub fn diff(
             let key = match new_keys[j] {
                 Some(k) => k,
                 None => {
-                    let k = *next;
-                    *next += 1;
+                    let k = next.take();
                     let mut item = n.clone();
                     // Two people adding a chart at once would both take the next number.
                     if kind.has_id()

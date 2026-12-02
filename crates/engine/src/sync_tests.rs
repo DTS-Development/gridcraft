@@ -82,7 +82,7 @@ impl Room {
             .map(|k| {
                 let mut s = Session::new();
                 s.add_document(DocState::new(wb.clone(), None, "t".into()));
-                s.active_mut().expect("doc").sync_enable(&ids, 1000 * (k as u64 + 1), 0, 0).expect("enable");
+                s.active_mut().expect("doc").sync_enable(&ids, (1000 * (k as u64 + 1), 1000), 0, 0).expect("enable");
                 Client { s, seen: 0 }
             })
             .collect();
@@ -363,7 +363,7 @@ fn an_edit_makes_one_op_however_many_formulas_depend_on_it() {
     let rows: Vec<serde_json::Value> = (1..=1000).map(|i| json!([format!("=A1*{i}")])).collect();
     s.execute("range.setValues", json!({"range": "B1", "values": rows})).expect("fill");
     let d = s.active_mut().expect("doc");
-    d.sync_enable(&[1], 1000, 0, 0).expect("enable");
+    d.sync_enable(&[1], (1000, 1000), 0, 0).expect("enable");
     assert!(d.sync_take_local().is_empty());
     s.execute("cell.set", json!({"cell": "A1", "input": "5"})).expect("set");
     let out = s.active_mut().expect("doc").sync_take_local();
@@ -376,7 +376,7 @@ fn viewing_makes_no_ops_and_keeps_a_clean_document_clean() {
     let mut s = Session::new();
     s.new_workbook();
     let d = s.active_mut().expect("doc");
-    d.sync_enable(&[1], 1000, 0, 0).expect("enable");
+    d.sync_enable(&[1], (1000, 1000), 0, 0).expect("enable");
     assert!(!d.is_dirty());
     s.execute("view.zoom", json!({"percent": 150})).ok();
     s.execute("selection.set", json!({"range": "C3"})).expect("select");
@@ -797,7 +797,7 @@ fn big_sheet_timing() {
     for k in 0..2 {
         let mut s = Session::new();
         s.add_document(DocState::new(wb.clone(), None, "t".into()));
-        s.active_mut().expect("doc").sync_enable(&[1], 1000 * (k + 1), 0, 0).expect("enable");
+        s.active_mut().expect("doc").sync_enable(&[1], (1000 * (k + 1), 1000), 0, 0).expect("enable");
         room.clients.push(Client { s, seen: 0 });
     }
     #[allow(clippy::disallowed_methods)]
@@ -2115,4 +2115,40 @@ fn undo_is_not_offered_while_syncing() {
     room.settle();
     let v = room.clients[1].doc().wb.sheets[0].cells.get(gridcraft_core::CellRef::new(1, 9)).map(|c| format!("{:?}", c.value));
     assert_eq!(v.as_deref(), Some("Number(2.0)"));
+}
+
+#[test]
+fn a_used_up_lease_goes_on_in_the_next_one_and_keeps_its_author() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.active_mut().expect("doc").sync_enable(&[1], (1000, 3), 0, 0).expect("enable");
+    for _ in 0..3 {
+        s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+    }
+    let d = s.active_mut().expect("doc");
+    assert_eq!(d.sync_ids_left(), 0);
+    assert!(d.sync_lease(5000, 10));
+    // A lease below the ids already handed out would give them twice.
+    assert!(!d.sync_lease(1001, 10));
+    assert_eq!(d.sync_ids_left(), 10);
+    s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+    let d = s.active_mut().expect("doc");
+    d.sync_collect();
+    let refs: Vec<(u64, u64, u64)> = d
+        .sync
+        .as_ref()
+        .expect("sync")
+        .client
+        .pending()
+        .iter()
+        .filter_map(|o| match o {
+            Op::Lines { ids, .. } => Some((ids.base, ids.by, ids.n)),
+            _ => None,
+        })
+        .collect();
+    let bases: Vec<u64> = [1000u64, 1001, 1002, 5000].iter().map(|k| (1u64 << 63) | (k << 22)).collect();
+    assert_eq!(refs.iter().map(|r| r.0).collect::<Vec<_>>(), bases);
+    assert!(refs.iter().all(|r| r.1 == 1000), "{refs:?}");
+    assert!(refs.windows(2).all(|w| w[0].2 < w[1].2), "{refs:?}");
+    assert_eq!(d.sync_ids_left(), 9);
 }

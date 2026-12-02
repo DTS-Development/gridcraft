@@ -409,8 +409,8 @@ pub struct SyncState {
     last: Arc<Workbook>,
     /// Structural ops the commands that just ran report (see [`DocState::sync_log_lines`]).
     struct_log: Vec<Op>,
-    /// The next id this client may hand out (its leased range), for sheets and objects.
-    next_id: u64,
+    /// The ids this client may hand out (its leased ranges), for sheets, objects and line edits.
+    next_id: Lease,
     /// Who I am in the line edits I make: the first id of my lease.
     by: u64,
     /// Keys of the objects of the local workbook and of the confirmed one.
@@ -456,10 +456,56 @@ pub(crate) fn lids_for(l: &mut Lids, s: SheetId, rows: bool) -> &mut LineIds {
 }
 
 /// The id lease of a line insert: ids `base..` for its lines (one `next_id` per insert).
-pub(crate) fn new_line_base(next_id: &mut u64) -> u64 {
-    let b = (1u64 << 63) | (*next_id << 22);
-    *next_id += 1;
-    b
+pub(crate) fn new_line_base(next_id: &mut Lease) -> u64 {
+    (1u64 << 63) | (next_id.take() << 22)
+}
+
+/// The ids a client hands out: the range in use, then the ones the host leased for later (each
+/// above the last, so the ids also count my edits in order: see [`sync_ids::Stamp`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Lease {
+    next: u64,
+    end: u64,
+    later: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl Lease {
+    pub(crate) fn new(from: u64, count: u64) -> Self {
+        let from = from.max(1);
+        Lease { next: from, end: from.saturating_add(count), later: Default::default() }
+    }
+
+    /// The next id to hand out (moving on to the next range when this one is used up).
+    pub(crate) fn peek(&mut self) -> u64 {
+        if self.next >= self.end
+            && let Some((from, end)) = self.later.pop_front()
+        {
+            (self.next, self.end) = (from, end);
+        }
+        self.next
+    }
+
+    /// Hands out an id. Past every leased range it goes on counting (ids another client may
+    /// hand out too): the host asks for more before that (see [`DocState::sync_ids_left`]).
+    pub(crate) fn take(&mut self) -> u64 {
+        let k = self.peek();
+        self.next += 1;
+        k
+    }
+
+    fn left(&self) -> u64 {
+        self.end.saturating_sub(self.next) + self.later.iter().map(|(f, e)| e - f).sum::<u64>()
+    }
+
+    /// Adds a range for later; a range at or below the ids handed out or leased is turned down.
+    fn add(&mut self, from: u64, count: u64) -> bool {
+        let top = self.later.back().map_or(self.end.max(self.next), |x| x.1);
+        if count == 0 || from < top || from.checked_add(count).is_none() {
+            return false;
+        }
+        self.later.push_back((from, from + count));
+        true
+    }
 }
 
 // ------------------------------------------------------------------ wire conversion
@@ -667,11 +713,11 @@ pub fn diff(old: &Workbook, new: &Workbook) -> Vec<Op> {
 
 /// [`diff`], with the sheets' objects too: they are keyed in `keys`, which holds the keys of
 /// `old`'s on the way in and those of `new`'s on the way out.
-fn diff_objects(old: &Workbook, new: &Workbook, keys: &mut Keys, next: &mut u64, renum: &mut Vec<sync_obj::Renum>) -> Vec<Op> {
+fn diff_objects(old: &Workbook, new: &Workbook, keys: &mut Keys, next: &mut Lease, renum: &mut Vec<sync_obj::Renum>) -> Vec<Op> {
     diff_impl(old, new, Some((keys, next, renum)))
 }
 
-fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mut u64, &mut Vec<sync_obj::Renum>)>) -> Vec<Op> {
+fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mut Lease, &mut Vec<sync_obj::Renum>)>) -> Vec<Op> {
     let mut ops = Vec::new();
     let (old_ids, new_ids) = (sheet_ids(old), sheet_ids(new));
     for id in old_ids.iter().filter(|i| !new_ids.contains(i)) {
@@ -1730,7 +1776,7 @@ impl DocState {
     /// makes the current workbook the confirmed state as of `rev`. `last_seq` is the last batch
     /// number the server confirmed from this client (welcome). `id_base` is the first id this
     /// client may give a sheet it creates. Errors when the count doesn't match.
-    pub fn sync_enable(&mut self, ids: &[SheetId], id_base: SheetId, rev: u64, last_seq: u64) -> Result<(), String> {
+    pub fn sync_enable(&mut self, ids: &[SheetId], lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
         if ids.len() != self.wb.sheets.len() || ids.contains(&0) {
             return Err(format!("sheet id count mismatch: {} ids for {} sheets", ids.len(), self.wb.sheets.len()));
         }
@@ -1760,8 +1806,8 @@ impl DocState {
             confirmed,
             last: self.wb.clone(),
             struct_log: Vec::new(),
-            next_id: id_base.max(1),
-            by: id_base.max(1),
+            next_id: Lease::new(lease.0, lease.1),
+            by: lease.0.max(1),
             ckeys: keys.clone(),
             lids: Lids::new(),
             clids: Lids::new(),
@@ -1793,6 +1839,17 @@ impl DocState {
         self.sync.is_some()
     }
 
+    /// Ids leased by the host (`collabIdLease` → `ids(from, count)`) for after the ones in use.
+    /// Turned down (false) when the range starts at or below the ids already handed out or leased.
+    pub fn sync_lease(&mut self, from: u64, count: u64) -> bool {
+        self.sync.as_mut().is_some_and(|st| st.next_id.add(from, count))
+    }
+
+    /// How many leased ids are left: the host asks for more before they run out.
+    pub fn sync_ids_left(&self) -> u64 {
+        self.sync.as_ref().map_or(0, |st| st.next_id.left())
+    }
+
     /// A command just inserted or deleted lines (rows when `rows`): reported so the other clients
     /// replay it instead of seeing every moved cell. The stand-in sheet left when every sheet is
     /// deleted is not shared (nor are its cells).
@@ -1804,7 +1861,7 @@ impl DocState {
         {
             // The ids the edit carries, and the local list with them.
             // `n` counts up across all my edits (the id lease does), so it orders them.
-            let (by, seen, n) = (st.by, st.client.rev(), st.next_id);
+            let (by, seen, n) = (st.by, st.client.rev(), st.next_id.peek());
             let l = lids_for(&mut st.lids, s, rows);
             let ids = if insert {
                 let (base, before) = (new_line_base(&mut st.next_id), l.id_at(at).unwrap_or(0));
@@ -1813,7 +1870,7 @@ impl DocState {
                 l.insert((after != 0).then_some(after), at, base, count, ids.stamp(PENDING + n));
                 ids
             } else {
-                st.next_id += 1;
+                st.next_id.take();
                 let del = l.ids_at(at, count);
                 let ids = LineRef { base: 0, before: 0, after: 0, del, by, seen, n };
                 l.delete_ids(&ids.del, ids.stamp(PENDING + n));
@@ -1951,8 +2008,7 @@ impl DocState {
         if self.wb.sheets.iter().any(|s| s.sync_id == 0) {
             let wb = Arc::make_mut(&mut self.wb);
             for sh in wb.sheets.iter_mut().filter(|s| s.sync_id == 0) {
-                Arc::make_mut(sh).sync_id = st.next_id;
-                st.next_id += 1;
+                Arc::make_mut(sh).sync_id = st.next_id.take();
             }
         }
         if self.wb.sheets.len() > 1 && self.wb.sheets.iter().any(|s| s.sync_id == FALLBACK) {
