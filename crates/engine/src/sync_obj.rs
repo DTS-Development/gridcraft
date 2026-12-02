@@ -163,7 +163,7 @@ impl ObjKind {
 
     /// Objects of these kinds carry an `id` of their own: a change to one is a change of the
     /// same object, not a new one.
-    fn has_id(self) -> bool {
+    pub(crate) fn has_id(self) -> bool {
         matches!(self, ObjKind::Table | ObjKind::Chart | ObjKind::Image | ObjKind::Shape | ObjKind::Slicer | ObjKind::Pivot)
     }
 }

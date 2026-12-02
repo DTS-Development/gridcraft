@@ -2152,3 +2152,69 @@ fn a_used_up_lease_goes_on_in_the_next_one_and_keeps_its_author() {
     assert!(refs.windows(2).all(|w| w[0].2 < w[1].2), "{refs:?}");
     assert_eq!(d.sync_ids_left(), 9);
 }
+
+
+/// A third person opens the saved copy (the confirmed workbook through an xlsx file) in the
+/// middle of the session.
+fn join_from_saved_copy(room: &mut Room, from: usize) {
+    let (wb, meta, rev) = room.clients[from].doc().sync_snapshot().expect("snapshot");
+    assert_eq!(rev, room.server.log.len() as u64);
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).expect("write");
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).expect("read");
+    let mut s = Session::new();
+    s.add_document(DocState::new(back, None, "t".into()));
+    let k = room.clients.len() as u64 + 1;
+    s.active_mut().expect("doc").sync_join(&meta, (1000 * k, 1000), rev, 0).expect("join");
+    room.clients.push(Client { s, seen: room.server.log.len() });
+}
+
+#[test]
+fn someone_who_opens_the_saved_copy_midway_edits_along() {
+    let mut room = Room::new(2);
+    // Lines and objects made during the session get ids and keys no saved file holds.
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+    room.clients[1].s.execute("home.insertColumns", json!({"columns": "B:B"})).expect("insert");
+    room.settle();
+    room.clients[0].s.execute("home.mergeCells", json!({"range": "A12:B12"})).expect("merge");
+    room.clients[1].s.execute("insert.table", json!({"range": "L10:M12", "header": true})).expect("table");
+    room.clients[1].s.execute("review.newNote", json!({"cell": "A9", "text": "m"})).expect("note");
+    room.settle();
+    join_from_saved_copy(&mut room, 0);
+    let (a, b) = (normalized(&room.clients[0].doc().sync_confirmed().expect("c")), normalized(&room.clients[2].doc().sync_confirmed().expect("c")));
+    if a != b {
+        for (x, y) in a.lines().zip(b.lines()).filter(|(x, y)| x != y).take(12) {
+            eprintln!("A {}\nB {}", x.chars().take(400).collect::<String>(), y.chars().take(400).collect::<String>());
+        }
+        eprintln!("lines {} vs {}", a.lines().count(), b.lines().count());
+    }
+    assert_eq!(a, b, "the saved copy is the confirmed workbook");
+    // Now everyone edits what was made before the third person came.
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+    room.clients[1].s.execute("home.deleteRows", json!({"rows": "12:12"})).expect("delete");
+    room.clients[2].s.execute("home.insertRows", json!({"rows": "11:11"})).expect("insert");
+    room.clients[2].s.execute("home.deleteColumns", json!({"columns": "B:B"})).expect("delete");
+    room.clients[2].s.execute("table.rename", json!({"table": "Table2", "name": "Mine"})).expect("rename");
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "10:10"})).expect("insert");
+    assert_converged(&mut room, 0);
+    let ids: Vec<_> = (0..3).map(|i| room.clients[i].doc().sync_line_ids().expect("ids")).collect();
+    assert!(ids.iter().all(|x| *x == ids[0]), "{ids:?}");
+}
+
+#[test]
+fn a_meta_that_does_not_fit_the_file_is_turned_down() {
+    let mut room = Room::new(1);
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+    room.settle();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    assert_eq!(room.clients[0].doc().sync_snapshot().map(|x| x.1), Some(meta.clone()), "one state gives one text");
+    // A merge moved in the file: the meta's ids put it elsewhere.
+    let mut moved = wb.clone();
+    let m = moved.sheets[0].merges[0];
+    Arc::make_mut(&mut moved.sheets[0]).merges[0] = gridcraft_core::RangeRef::parse("A20:B20").unwrap_or(m);
+    let mut d = DocState::new(moved, None, "t".into());
+    assert!(d.sync_join(&meta, (2000, 1000), rev, 0).is_err());
+    assert!(!d.sync_active());
+    let mut d = DocState::new(wb, None, "t".into());
+    assert!(d.sync_join("{}", (2000, 1000), rev, 0).is_err());
+    assert!(d.sync_join(&meta, (2000, 1000), rev, 0).is_ok());
+}

@@ -25,7 +25,7 @@ pub const PENDING: u64 = 1 << 62;
 /// Who made a line edit and what they had seen: `by` the author (0: the lines a document starts
 /// with), `seen` the last server order they had, `n` the author's own count of line edits, `rev`
 /// the edit's server order ([`PENDING`] + `n` while it is not confirmed).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     pub by: u64,
     pub seen: u64,
@@ -46,7 +46,7 @@ impl Stamp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Run {
     id: u64,
     len: u32,
@@ -58,7 +58,7 @@ struct Run {
 }
 
 /// The ids of one axis of one sheet, in line order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LineIds {
     runs: Vec<Run>,
 }

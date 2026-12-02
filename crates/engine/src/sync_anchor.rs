@@ -29,7 +29,7 @@ use crate::sync_obj::{ObjEdit, ObjKind};
 pub type Part = [[u64; 2]; 2];
 
 /// What is kept of an object: the ids its ends stand on, and the object while it is hidden.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rec {
     /// All the ranges the object has.
     pub parts: Vec<Part>,
@@ -47,7 +47,7 @@ pub const SERIES_FIELDS: [&str; 4] = ["values", "categories", "name", "bubble_si
 /// One reference in a chart series text, standing on line ids. `meta` holds the way it is written:
 /// bit 0 a single cell, bits 1..=4 the `$` flags of the two corners, bit 5 a named sheet, the
 /// sheet's id from bit 8.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Slot {
     pub series: usize,
     pub field: usize,

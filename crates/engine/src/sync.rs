@@ -34,7 +34,9 @@
 //! Other structural commands (move columns, insert cells, sort, paste…) travel as the cell
 //! registers they changed: they converge, but formulas elsewhere that point into the moved cells
 //! are not rewritten in a concurrent edit. Objects (tables, charts, merges…) are in
-//! [`crate::sync_obj`]. Not here yet: an undo that leaves other people's cells alone; snapshot
+//! [`crate::sync_obj`]. Someone who comes midway opens the saved copy with its meta
+//! ([`DocState::sync_snapshot`], [`DocState::sync_join`]): the line ids, object keys and anchors
+//! a file does not hold. Not here yet: an undo that leaves other people's cells alone; snapshot
 //! undo restores whole workbooks, so `edit.undo`/`edit.redo` are off in sync mode.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -428,6 +430,24 @@ pub struct SyncState {
     notices: Vec<String>,
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
     rejected: Vec<String>,
+}
+
+/// What a saved copy needs besides its file for its reader to edit along: the confirmed line
+/// ids, object keys and anchors (and the objects' own numbers, which a file numbers again). Lists
+/// in a fixed order, so one state gives one text.
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    v: u32,
+    sheets: Vec<SheetId>,
+    lids: Vec<(SheetId, bool, LineIds)>,
+    keys: Vec<(SheetId, ObjKind, Vec<u64>)>,
+    ids: Vec<(SheetId, ObjKind, Vec<u64>)>,
+    recs: Vec<(SheetId, ObjKind, u64, sync_anchor::Rec)>,
+    order: Vec<(SheetId, ObjKind, Vec<u64>)>,
+}
+
+fn kind_rank(k: ObjKind) -> usize {
+    sync_obj::ALL.iter().position(|x| *x == k).unwrap_or(usize::MAX)
 }
 
 /// Told to the person whose merge lost to one the server ordered first.
@@ -1818,6 +1838,110 @@ impl DocState {
             notices: Vec::new(),
             rejected: Vec::new(),
         }));
+        Ok(())
+    }
+
+    /// The saved copy: the confirmed workbook, its meta (for [`Self::sync_join`]) and its
+    /// revision, read at one moment so they always match.
+    pub fn sync_snapshot(&self) -> Option<(Workbook, String, u64)> {
+        let st = self.sync.as_ref()?;
+        let wb = &st.confirmed.wb;
+        let live = |s: SheetId| s != FALLBACK;
+        let mut lids: Vec<(SheetId, bool, LineIds)> = st
+            .clids
+            .iter()
+            .filter(|((s, r), l)| live(*s) && **l != LineIds::new(sync_ids::initial_id(*s, *r, 0)))
+            .map(|((s, r), l)| (*s, *r, l.clone()))
+            .collect();
+        lids.sort_by_key(|x| (x.0, x.1));
+        let by_kind = |m: &HashMap<(SheetId, ObjKind), Vec<u64>>| {
+            let mut v: Vec<(SheetId, ObjKind, Vec<u64>)> = m.iter().filter(|((s, _), _)| live(*s)).map(|((s, k), l)| (*s, *k, l.clone())).collect();
+            v.sort_by_key(|x| (x.0, kind_rank(x.1)));
+            v
+        };
+        let mut ids = Vec::new();
+        for sh in wb.sheets.iter().filter(|x| live(x.sync_id)) {
+            for kind in sync_obj::ALL.into_iter().filter(|k| k.has_id()) {
+                let items = kind.items(sh);
+                if !items.is_empty() {
+                    ids.push((sh.sync_id, kind, items.iter().map(|i| i.get("id").and_then(Json::as_u64).unwrap_or(0)).collect()));
+                }
+            }
+        }
+        let mut recs: Vec<(SheetId, ObjKind, u64, sync_anchor::Rec)> =
+            st.canchors.recs.iter().filter(|(rk, _)| live(rk.0)).map(|(rk, r)| (rk.0, rk.1, rk.2, r.clone())).collect();
+        recs.sort_by_key(|x| (x.0, kind_rank(x.1), x.2));
+        let meta = Meta {
+            v: 1,
+            sheets: wb.sheets.iter().map(|x| x.sync_id).collect(),
+            lids,
+            keys: by_kind(&st.ckeys),
+            ids,
+            recs,
+            order: by_kind(&st.canchors.order),
+        };
+        Some(((**wb).clone(), serde_json::to_string(&meta).ok()?, st.client.rev()))
+    }
+
+    /// Starts simultaneous editing on a saved copy opened midway ([`Self::sync_snapshot`]):
+    /// as [`Self::sync_enable`], with the line ids, object keys and anchors the others have.
+    /// Errors (and stays off) when the meta doesn't fit the workbook: guessing would make the
+    /// edits of others land on other lines and objects.
+    pub fn sync_join(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
+        let m: Meta = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
+        if m.v != 1 {
+            return Err(format!("sync meta: version {}", m.v));
+        }
+        if m.sheets.len() != self.wb.sheets.len() {
+            return Err(format!("sync meta: {} sheets for {}", m.sheets.len(), self.wb.sheets.len()));
+        }
+        let clean = !self.is_dirty();
+        let wb = Arc::make_mut(&mut self.wb);
+        for (s, kind, ids) in &m.ids {
+            let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: an object on no sheet")?;
+            let mut items = kind.items(&wb.sheets[si]);
+            if items.len() != ids.len() {
+                return Err(format!("sync meta: {} {kind:?} for {}", ids.len(), items.len()));
+            }
+            for (it, id) in items.iter_mut().zip(ids) {
+                it["id"] = Json::from(*id);
+            }
+            if let Some(sh) = wb.sheet_mut(si) {
+                kind.set_items(sh, items);
+            }
+        }
+        if clean {
+            self.saved = self.wb.clone();
+        }
+        self.sync_enable(&m.sheets, lease, rev, last_seq)?;
+        let lids: Lids = m.lids.into_iter().map(|(s, r, l)| ((s, r), l)).collect();
+        let keys: Keys = m.keys.into_iter().map(|(s, k, l)| ((s, k), l)).collect();
+        let an = Anchors {
+            recs: m.recs.into_iter().map(|(s, k, key, r)| ((s, k, key), r)).collect(),
+            order: m.order.into_iter().map(|(s, k, l)| ((s, k), l)).collect(),
+        };
+        // Every list has its keys, and the anchors put the objects where the file has them.
+        let mut fits = self.wb.sheets.iter().all(|sh| {
+            sync_obj::ALL.into_iter().all(|kind| kind.items(sh).len() == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
+        });
+        let mut probe = self.wb.clone();
+        let (mut pk, mut pa) = (keys.clone(), an.clone());
+        for si in 0..probe.sheets.len() {
+            for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_range_kind(*k) || sync_anchor::is_float_kind(*k)) {
+                fits &= !settle_kind_wb(&mut probe, &mut pk, &lids, &mut pa, Some(&an), si, kind);
+            }
+        }
+        if !fits {
+            self.sync = None;
+            return Err("sync meta: the objects of the file are not where the meta has them".into());
+        }
+        let Some(st) = self.sync.as_mut() else { return Err("sync: not on".into()) };
+        st.lids = lids.clone();
+        st.clids = lids;
+        st.keys = keys.clone();
+        st.ckeys = keys;
+        st.anchors = an.clone();
+        st.canchors = an;
         Ok(())
     }
 
