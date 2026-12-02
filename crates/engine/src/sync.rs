@@ -711,6 +711,30 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
     }
 }
 
+/// Runs `f`, which adds, removes or reorders the sheets of `wb`, keeping each sheet-level name on
+/// its sheet (names hold a sheet index). The names of a sheet that goes go with it, as when the
+/// sheet is deleted by hand.
+fn keep_name_scopes(wb: &mut Workbook, f: impl FnOnce(&mut Workbook)) {
+    let ids: Vec<Option<SheetId>> = wb.names.iter().map(|n| n.scope.map(|i| wb.sheets.get(i).map_or(0, |s| s.sync_id))).collect();
+    f(wb);
+    if ids.iter().all(Option::is_none) {
+        return;
+    }
+    let at: HashMap<SheetId, usize> = wb.sheets.iter().enumerate().map(|(i, s)| (s.sync_id, i)).collect();
+    let mut ids = ids.into_iter();
+    wb.names.retain_mut(|n| match ids.next().flatten() {
+        // (A sheet without an id yet is not moved by the room.)
+        None | Some(0) => true,
+        Some(id) => match at.get(&id) {
+            Some(&i) => {
+                n.scope = Some(i);
+                true
+            }
+            None => false,
+        },
+    });
+}
+
 /// Adds, removes or moves a sheet of `wb`.
 fn apply_list_op(wb: &mut Workbook, op: &Op) {
     let mut order = sheet_ids(wb);
@@ -738,6 +762,15 @@ fn apply_list_op(wb: &mut Workbook, op: &Op) {
                 let order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
                 wb.sheets.remove(at);
                 sync_obj::sheet_deleted(wb, &name, &order);
+                // Its names go with it (see [`keep_name_scopes`]); the others that point at it become #REF!.
+                for n in wb.names.iter_mut() {
+                    if let Ok(e) = gridcraft_formula::parse(&n.formula) {
+                        let ne = gridcraft_formula::adjust::delete_sheet(e.clone(), &name, &order);
+                        if ne != e {
+                            n.formula = gridcraft_formula::print(&ne);
+                        }
+                    }
+                }
                 for sh in wb.sheets.iter_mut() {
                     let keys: Vec<(CellRef, Arc<gridcraft_model::Formula>)> =
                         sh.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect();
@@ -1255,7 +1288,7 @@ fn apply_to_doc(
                 if let (Op::SheetDelete { id }, Some(l)) = (op, lids.as_deref_mut()) {
                     l.retain(|(s, _), _| s != id);
                 }
-                apply_list_op(Arc::make_mut(&mut d.wb), op);
+                keep_name_scopes(Arc::make_mut(&mut d.wb), |wb| apply_list_op(wb, op));
                 structural = true;
                 changed = true;
             }
@@ -1309,7 +1342,7 @@ fn apply_to_doc(
     t.rows.sort_unstable();
     t.rows.dedup();
     let wb = Arc::make_mut(&mut d.wb);
-    drop_fallback(wb);
+    keep_name_scopes(wb, drop_fallback);
     if let Some(i) = active_id.and_then(|id| wb.sheets.iter().position(|s| s.sync_id == id)) {
         wb.active_sheet = i;
     } else {
@@ -1642,7 +1675,7 @@ impl DocState {
         }
         if self.wb.sheets.len() > 1 && self.wb.sheets.iter().any(|s| s.sync_id == FALLBACK) {
             let wb = Arc::make_mut(&mut self.wb);
-            drop_fallback(wb);
+            keep_name_scopes(wb, drop_fallback);
             // A formula naming the stand-in names no sheet now.
             self.calc.recalc_all(wb);
         }

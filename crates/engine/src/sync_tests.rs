@@ -1636,3 +1636,37 @@ fn a_formula_naming_the_stand_in_sheet_is_worked_out_again_when_that_sheet_goes(
         assert!(d.sync_healed().is_empty(), "client {i}: {:?}", d.sync_healed());
     }
 }
+
+/// The sheet each name of `wb` is scoped to, by sync id (0: the workbook), sorted.
+fn name_scopes(wb: &Workbook) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = wb.names.iter().map(|n| (n.name.clone(), n.scope.map_or(0, |i| wb.sheets[i].sync_id))).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_sheet_level_name_stays_on_its_sheet_when_others_add_move_and_delete_sheets() {
+    let mut room = Room::new(2);
+    for _ in 0..2 {
+        room.clients[0].s.execute("home.insertSheet", json!({"before": 9})).expect("sheet");
+    }
+    room.settle();
+    let names: Vec<String> = room.clients[0].doc().wb.sheets.iter().map(|s| s.name.clone()).collect();
+    let c = &mut room.clients[0].s;
+    c.execute("formulas.defineName", json!({"name": "Here", "refersTo": format!("={}!$A$1", names[1]), "scope": names[1]})).expect("name");
+    c.execute("formulas.defineName", json!({"name": "Gone", "refersTo": format!("={}!$A$1", names[0]), "scope": names[0]})).expect("name");
+    c.execute("formulas.defineName", json!({"name": "Book", "refersTo": format!("={}!$B$2", names[0])})).expect("name");
+    let before = name_scopes(&room.clients[0].doc().wb);
+    let mid = room.clients[0].doc().wb.sheets[1].sync_id;
+    let c = &mut room.clients[1].s;
+    c.execute("home.insertSheet", json!({"before": 0})).expect("sheet");
+    c.execute("sheet.move", json!({"sheet": names[2], "to": 0})).expect("move");
+    c.execute("home.deleteSheet", json!({"sheet": names[0]})).expect("delete");
+    room.settle();
+    let d = room.clients[0].doc();
+    let after = name_scopes(&d.wb);
+    assert!(after.contains(&("Here".to_string(), mid)), "{before:?} -> {after:?}");
+    assert!(!after.iter().any(|n| n.0 == "Gone"), "{after:?}");
+    let book = d.wb.names.iter().find(|n| n.name == "Book").expect("book");
+    assert!(book.formula.contains("#REF!"), "{}", book.formula);
+}
