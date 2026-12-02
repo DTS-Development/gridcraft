@@ -12,7 +12,7 @@ use gridcraft_formula::adjust::{Axis, Edit, adjust};
 
 use crate::sync::{LineRef, Op, SheetId, SheetProp, WireFormula, host_name, map_sheet_names, next_sheet_name};
 use crate::sync_anchor;
-use crate::sync_obj::{self, ObjEdit};
+use crate::sync_obj::{self, ObjEdit, ObjKind};
 
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
 /// travel with sheet ids in place of names ([`crate::sync`]), so no sheet list is needed here.
@@ -77,6 +77,25 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             vec![Op::Prop { s: bs, p: SheetProp::Name(next_sheet_name(bn)) }, x.clone()]
         };
     }
+    // Two tables given one name at once (names are unique in the workbook, as for sheets): the
+    // later one becomes `Name_2`. (Formulas pointing at the name keep pointing at the name.)
+    if let (Some((xs, xk, xn)), Some((bs, bk, bn))) = (table_name_of(x), table_name_of(by))
+        && (xs, xk) != (bs, bk)
+        && xn.eq_ignore_ascii_case(bn)
+    {
+        return if x_later {
+            vec![with_table_name(x, next_table_name(xn))]
+        } else {
+            let Op::Obj { edit: ObjEdit::Put { item, .. }, .. } = &with_table_name(by, next_table_name(bn)) else { return vec![x.clone()] };
+            let rename = Op::Obj {
+                s: bs,
+                kind: ObjKind::Table,
+                key: bk,
+                edit: ObjEdit::Put { item: item.clone(), props: Some(vec!["name".into()]), ends: Vec::new(), sizes: Vec::new() },
+            };
+            vec![rename, x.clone()]
+        };
+    }
     // A change to an object another op has removed is gone with it.
     if let (Op::Obj { s, kind, key, edit: ObjEdit::Put { props: Some(_), .. } }, Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Del }) = (x, by)
         && s == s2
@@ -134,6 +153,37 @@ fn bind_sheet_name(text: &str, name: &str, id: SheetId) -> String {
         })
     });
     if hit.get() { gridcraft_formula::print(&e) } else { text.to_string() }
+}
+
+/// The table an op names and the name it gives it (a new table, a rename).
+fn table_name_of(op: &Op) -> Option<(SheetId, u64, &str)> {
+    match op {
+        Op::Obj { s, kind: ObjKind::Table, key, edit: ObjEdit::Put { item, props, .. } } if props.as_ref().is_none_or(|p| p.iter().any(|x| x == "name")) => {
+            item.get("name").and_then(|v| v.as_str()).map(|n| (*s, *key, n))
+        }
+        _ => None,
+    }
+}
+
+/// `op` (see [`table_name_of`]) giving its table `name` instead.
+fn with_table_name(op: &Op, name: String) -> Op {
+    let mut op = op.clone();
+    if let Op::Obj { edit: ObjEdit::Put { item, .. }, .. } = &mut op {
+        item["name"] = serde_json::Value::String(name);
+    }
+    op
+}
+
+/// `Table1` → `Table1_2` → `Table1_3` (letters, digits and `_` stay a valid table name).
+fn next_table_name(name: &str) -> String {
+    let (base, k) = match name.rsplit_once('_') {
+        Some((b, d)) if !b.is_empty() && !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => {
+            (b, d.parse::<u32>().ok().and_then(|k| k.checked_add(1)).filter(|k| *k >= 2).unwrap_or(2))
+        }
+        _ => (name, 2),
+    };
+    let suffix = format!("_{k}");
+    format!("{}{suffix}", base.chars().take(255usize.saturating_sub(suffix.len())).collect::<String>())
 }
 
 /// The sheet an op names and the name it gives it (a new sheet, a rename).

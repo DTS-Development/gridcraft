@@ -166,6 +166,7 @@ fn normalized(wb: &Workbook) -> String {
     names.sort();
     out.extend(names);
     out.push(book_of(wb));
+    out.push(format!("{:?}", table_names(wb)));
     for sh in &wb.sheets {
         // The stand-in sheet of a document with no sheets is local; its content is not synced.
         if sh.sync_id == crate::sync::FALLBACK {
@@ -604,7 +605,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(35) {
+    match rng.below(37) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -724,6 +725,19 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             _ => c.s.execute("review.protectWorkbook", json!({})),
         }),
         34 => drop(c.s.execute("home.newCellStyle", json!({"name": format!("S{}", rng.below(3)), "fromCell": cell(rng)}))),
+        // Tables made and renamed at once (names are unique in the workbook).
+        35 => {
+            let r = 8 + rng.below(6);
+            let col = (b'A' + rng.below(5) as u8) as char;
+            drop(c.s.execute("insert.table", json!({"range": format!("{col}{r}:{col}{}", r + 1), "sheet": sheet, "header": true})));
+        }
+        36 => {
+            let names: Vec<String> = c.doc().wb.sheets.iter().flat_map(|s| s.tables.iter().map(|t| t.name.clone())).collect();
+            if !names.is_empty() {
+                let t = names[rng.below(names.len() as u64) as usize].clone();
+                drop(c.s.execute("table.rename", json!({"table": t, "name": format!("T{}", rng.below(3))})));
+            }
+        }
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
     };
 }
@@ -2030,4 +2044,36 @@ fn every_workbook_and_sheet_field_travels_or_is_local_on_purpose() {
         preserved: _,          // local: parts kept from the file
         sync_id: _,            // the sheet's room id itself
     } = gridcraft_model::Sheet::new("x".to_string());
+}
+
+fn table_names(wb: &Workbook) -> Vec<String> {
+    // (The stand-in sheet is each person's own.)
+    let mut v: Vec<String> = wb.sheets.iter().filter(|s| s.sync_id != crate::sync::FALLBACK).flat_map(|s| s.tables.iter().map(|t| t.name.clone())).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn two_tables_made_at_once_get_different_names() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "A10:B12", "header": true})).expect("table");
+        room.clients[1].s.execute("insert.table", json!({"range": "D10:E12", "header": true})).expect("table");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, first as u64);
+        let mut got = Vec::new();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            got.push(table_names(&d.wb));
+            got.push(table_names(&d.sync_confirmed().expect("confirmed")));
+        }
+        let want = got[0].clone();
+        assert!(got.iter().all(|g| *g == want), "first {first}: {got:?}");
+        assert!(want.windows(2).all(|w| !w[0].eq_ignore_ascii_case(&w[1])), "first {first}: {want:?}");
+        // The one the server put second steps aside.
+        let later = room.clients[0].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == if first == 0 { 3 } else { 0 }).map(|t| t.name.clone());
+        assert_eq!(later.as_deref(), Some("Table2_2"), "first {first}: {want:?}");
+    }
 }

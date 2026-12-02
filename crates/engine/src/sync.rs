@@ -22,6 +22,10 @@
 //!   name in lower case ([`Op::Name`]); their formulas follow line edits as the replay moves
 //!   them. Renaming a name is removing the old key and putting the new one: a change someone
 //!   made to the old one meanwhile puts it back (no edit is lost). A sheet's names go with it.
+//! * **Table names** are unique in the workbook: two tables given one name at once (made or
+//!   renamed), the one the server puts later becomes `Name_2`. A formula its author wrote with
+//!   the old name meanwhile then names the other table (tables have no room id in formulas). A
+//!   table may share its name with a defined name, as a rename alone allows (the defined name wins).
 //! * **Workbook settings** (properties, calculation, structure lock, theme, custom lists) are
 //!   registers by slot ([`BookProp`]); named cell styles are registers by name. With iterative
 //!   calculation on, a circular reference starts from the value it shows, so its value depends on
