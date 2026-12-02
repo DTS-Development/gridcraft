@@ -388,9 +388,15 @@ pub(crate) fn next_sheet_name(name: &str) -> String {
 /// `name`, or the first name after it no sheet of `wb` but `own` has (see [`next_sheet_name`]).
 /// The names tried are bounded: past them the sheet's id makes the name.
 pub(crate) fn free_sheet_name(wb: &Workbook, own: SheetId, name: &str) -> String {
-    let taken = |n: &str| wb.sheets.iter().any(|x| x.sync_id != own && x.name.eq_ignore_ascii_case(n));
+    let names: Vec<(SheetId, &str)> = wb.sheets.iter().map(|x| (x.sync_id, x.name.as_str())).collect();
+    free_name_among(&names, own, name)
+}
+
+/// [`free_sheet_name`] among the sheets `names` (id, name).
+fn free_name_among(names: &[(SheetId, &str)], own: SheetId, name: &str) -> String {
+    let taken = |n: &str| names.iter().any(|x| x.0 != own && x.1.eq_ignore_ascii_case(n));
     let mut next = name.to_string();
-    for _ in 0..=wb.sheets.len() {
+    for _ in 0..=names.len() {
         if !taken(&next) {
             return next;
         }
@@ -1366,6 +1372,53 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
                 }
             }
         }
+    }
+    changed
+}
+
+/// The sheet names: the confirmed ones with my unconfirmed renames and new sheets put on them in
+/// order, a name taken there stepping aside ([`free_sheet_name`]) as it does on the server. So a
+/// name two others gave at once steps aside from the name a sheet I renamed meanwhile still has
+/// there, the same way everywhere. Returns whether the local model changed.
+fn replay_sheet_names(d: &mut DocState, st: &SyncState, pending: &[Op]) -> bool {
+    let mut names: Vec<(SheetId, String)> = st.confirmed.wb.sheets.iter().map(|x| (x.sync_id, x.name.clone())).collect();
+    for op in pending {
+        let (id, name) = match op {
+            Op::Prop { s, p: SheetProp::Name(n) } => (*s, n.as_str()),
+            Op::SheetAdd { id, shell, .. } => (*id, shell.get("name").and_then(Json::as_str).unwrap_or_default()),
+            Op::SheetDelete { id } => {
+                names.retain(|x| x.0 != *id);
+                continue;
+            }
+            _ => continue,
+        };
+        let refs: Vec<(SheetId, &str)> = names.iter().map(|x| (x.0, x.1.as_str())).collect();
+        let free = free_name_among(&refs, id, name);
+        match names.iter_mut().find(|x| x.0 == id) {
+            Some(x) => x.1 = free,
+            None if matches!(op, Op::SheetAdd { .. }) => names.push((id, free)),
+            None => {}
+        }
+    }
+    let mut changed = false;
+    // A name another sheet still has here waits for that one to move (two sheets trading names).
+    for _ in 0..d.wb.sheets.len() {
+        let Some((si, name)) = d.wb.sheets.iter().enumerate().find_map(|(si, sh)| {
+            let (_, want) = names.iter().find(|x| x.0 == sh.sync_id && sh.sync_id != FALLBACK && x.1 != sh.name)?;
+            let free = !d.wb.sheets.iter().any(|o| o.sync_id != sh.sync_id && o.name.eq_ignore_ascii_case(want));
+            free.then(|| (si, want.clone()))
+        }) else {
+            break;
+        };
+        let r = crate::cmd::commit(d, |cx| {
+            cx.protection_checked = true;
+            crate::cmd::sheet::rename_sheet_core(cx, si, &name)
+        });
+        if let Err(e) = r {
+            log::warn!("sync: a sheet name the server will give failed: {e}");
+            break;
+        }
+        changed = true;
     }
     changed
 }
@@ -2346,9 +2399,15 @@ impl DocState {
             // from its far corner) and the print area (a range of positions) come out of crossed
             // edits by the order they are applied in. Locally they are the confirmed ones with my
             // unconfirmed edits replayed on them (as the server will order them).
-            moved.extend(st.client.pending().iter().filter_map(position_sheet));
+            let pend = st.client.pending();
+            moved.extend(pend.iter().filter_map(position_sheet));
             if replay_positions(self, &mut st, &got.confirmed, moved) {
                 changed = true;
+            }
+            let named = |o: &Op| matches!(o, Op::Prop { p: SheetProp::Name(_), .. } | Op::SheetAdd { .. });
+            if (got.confirmed.iter().any(named) || pend.iter().any(named)) && replay_sheet_names(self, &st, &pend) {
+                changed = true;
+                structural = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
             structural |=

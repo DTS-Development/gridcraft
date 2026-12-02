@@ -2218,3 +2218,29 @@ fn a_meta_that_does_not_fit_the_file_is_turned_down() {
     assert!(d.sync_join("{}", (2000, 1000), rev, 0).is_err());
     assert!(d.sync_join(&meta, (2000, 1000), rev, 0).is_ok());
 }
+
+#[test]
+fn a_sheet_name_two_people_give_at_once_steps_aside_from_the_confirmed_names() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("home.insertSheet", json!({})).expect("sheet");
+    s.execute("home.insertSheet", json!({})).expect("sheet");
+    for (i, n) in ["a", "b", "N (2)"].iter().enumerate() {
+        s.execute("sheet.rename", json!({"sheet": i, "name": n})).expect("rename");
+    }
+    let wb = (*s.doc().expect("doc").wb).clone();
+    let mut room = Room::with(wb, 3);
+    // My rename of the third sheet is not confirmed while the two others give one name at once.
+    room.clients[0].s.execute("sheet.rename", json!({"sheet": 2, "name": "X"})).expect("rename");
+    room.clients[1].s.execute("sheet.rename", json!({"sheet": 0, "name": "N"})).expect("rename");
+    room.clients[2].s.execute("sheet.rename", json!({"sheet": 1, "name": "N"})).expect("rename");
+    room.flush(1);
+    room.flush(2);
+    room.deliver(0, usize::MAX);
+    room.settle();
+    for i in 0..3 {
+        let d = room.clients[i].doc();
+        assert!(d.sync_healed().is_empty(), "c{i}: {:?}", d.sync_healed());
+    }
+    assert_converged(&mut room, 0);
+}
