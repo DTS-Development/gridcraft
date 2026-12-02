@@ -351,10 +351,8 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
         } else {
             let keep = Edit::DeleteKeep { axis, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
-            let held: u32 = holes.iter().map(|h| h.1).sum();
             if *xs == s
-                && let Some(m) =
-                    sync_obj::shift_item(*kind, &item, rows, at, count, false).and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true))
+                && let Some(m) = sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes)
             {
                 item = m;
             }
@@ -372,9 +370,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone(), sizes: sizes.clone() } }];
         }
         {
-            // An object sees it as the replay does: the whole span goes, then the lines that
-            // stand in it are put in again at its start.
-            let held: u32 = holes.iter().map(|h| h.1).sum();
+            // An object sees it as the replay does (see [`sync_obj::shift_item_keep`]).
             let mut item = item.clone();
             let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
@@ -385,7 +381,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     None => return vec![],
                 }
             } else if *xs == s {
-                match sync_obj::shift_item(*kind, &item, rows, at, count, false).and_then(|m| sync_obj::shift_item(*kind, &m, rows, at, held, true)) {
+                match sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes) {
                     Some(moved) => item = moved,
                     None => return vec![],
                 }
@@ -547,7 +543,7 @@ fn cmp_after(a: u64, b: u64) -> Option<std::cmp::Ordering> {
 type LineEdit = (u32, u32, bool, Vec<(u32, u32)>);
 
 /// The runs `(at, len)` a delete removes: its span without the holes.
-fn deleted_runs(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+pub(crate) fn deleted_runs(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut from = 0;
     for &(off, len) in holes {

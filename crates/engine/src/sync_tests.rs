@@ -312,6 +312,18 @@ fn assert_converged(room: &mut Room, seed: u64) {
                         n == 0
                     );
                 }
+                // A table has a column for each of its columns (the file names each one).
+                for t in &sh.tables {
+                    assert_eq!(
+                        t.columns.len(),
+                        (t.range.end.col - t.range.start.col + 1) as usize,
+                        "seed {seed}: client {i} table {} at {} has columns {:?} (local model first: {})",
+                        t.name,
+                        t.range.a1(),
+                        t.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                        n == 0
+                    );
+                }
             }
         }
         // The resync at an idle moment is a safety net: the ops alone must have made them equal.
@@ -606,7 +618,7 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
         format!("{a}:{}", a + rng.below(2))
     };
     let cell = |rng: &mut Rng| format!("{}{}", (b'A' + rng.below(5) as u8) as char, 1 + rng.below(6));
-    match rng.below(37) {
+    match rng.below(38) {
         0..=3 => random_edit(rng, c),
         4 => drop(c.s.execute("home.insertRows", json!({"rows": line(rng), "sheet": sheet}))),
         5 => drop(c.s.execute("home.deleteRows", json!({"rows": line(rng), "sheet": sheet}))),
@@ -737,6 +749,15 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             if !names.is_empty() {
                 let t = names[rng.below(names.len() as u64) as usize].clone();
                 drop(c.s.execute("table.rename", json!({"table": t, "name": format!("T{}", rng.below(3))})));
+            }
+        }
+        // A formula naming a table (it follows when the table steps aside for one made at once).
+        37 => {
+            let names: Vec<String> = c.doc().wb.sheets.iter().flat_map(|s| s.tables.iter().map(|t| t.name.clone())).collect();
+            if !names.is_empty() {
+                let t = &names[rng.below(names.len() as u64) as usize];
+                let f = if rng.below(2) == 0 { format!("=ROWS({t})") } else { format!("=COUNTA({t}[#All])") };
+                drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": f})));
             }
         }
         _ => drop(c.s.execute("cell.set", json!({"cell": cell(rng), "sheet": sheet, "input": format!("{}", rng.below(50))}))),
@@ -2424,4 +2445,27 @@ fn a_formula_naming_a_table_that_stepped_aside_and_moved_follows_it() {
     assert_eq!(f.as_deref(), Some(format!("ROWS({name}_2)").as_str()));
     room.settle();
     assert_converged(&mut room, 0);
+}
+
+
+/// Columns put into a table while someone deletes the columns around them: the columns put in
+/// stand (a delete takes only the lines its author saw), and the table keeps their names.
+#[test]
+fn table_columns_put_in_while_their_neighbours_go_keep_their_names() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("insert.table", json!({"range": "B20:C23", "header": true})).expect("table");
+    room.settle();
+    room.clients[0].s.execute("home.insertColumns", json!({"cols": "C:E"})).expect("insert");
+    room.clients[1].s.execute("home.deleteColumns", json!({"cols": "B:C"})).expect("delete");
+    room.flush(0);
+    room.flush(1);
+    room.settle();
+    let names = |room: &mut Room, i: usize| {
+        let d = room.clients[i].doc();
+        d.wb.sheets[0].tables.iter().find(|t| t.range.start.row == 19).map(|t| (t.range, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()))
+    };
+    eprintln!("DBG {:?} {:?}", names(&mut room, 0), names(&mut room, 1));
+    assert_converged(&mut room, 0);
+    let (r, cols) = names(&mut room, 0).expect("table");
+    assert_eq!((r.end.col - r.start.col + 1) as usize, cols.len(), "{cols:?}");
 }

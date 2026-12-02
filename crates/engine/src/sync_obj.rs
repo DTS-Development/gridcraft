@@ -352,6 +352,22 @@ pub fn shift_item(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, i
     kind.items(&sh).into_iter().next()
 }
 
+/// `item` after the span `at..at + count` is deleted but for the lines `holes` (which stand at
+/// `at`), as the replay moves it: the whole span goes, then the lines that stand are put in
+/// again at its start. A table's columns are lines of their own: those that stand keep their
+/// names, so for them only the lines that go are deleted (the later run first).
+pub fn shift_item_keep(kind: ObjKind, item: &Json, rows: bool, at: u32, count: u32, holes: &[(u32, u32)]) -> Option<Json> {
+    if kind == ObjKind::Table && !rows {
+        let mut item = item.clone();
+        for (a, n) in crate::sync_xform::deleted_runs(at, count, holes).into_iter().rev() {
+            item = shift_item(kind, &item, rows, a, n, false)?;
+        }
+        return Some(item);
+    }
+    let held: u32 = holes.iter().map(|h| h.1).sum();
+    shift_item(kind, item, rows, at, count, false).and_then(|m| shift_item(kind, &m, rows, at, held, true))
+}
+
 /// The cell of a per-cell object (see [`ObjKind::at_keyed`]), in the order its map keeps them.
 pub fn at_cell(item: &Json) -> Option<gridcraft_core::CellRef> {
     serde_json::from_value(item.get("at")?.clone()).ok()

@@ -1646,11 +1646,10 @@ fn apply_to_doc(
                             // A cell's own object stays with its cell when its line is one that stands.
                             return sync_obj::keep_at_item(it, *rows, *at, *count, holes);
                         }
-                        let mut kept = sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert);
                         if held > 0 {
-                            kept = sync_obj::survivors(kept, *kind, *rows, *at, held, true);
+                            return sync_obj::shift_item_keep(*kind, it, *rows, *at, *count, holes);
                         }
-                        kept.into_iter().next().map(|x| x.1)
+                        sync_obj::survivors(vec![(0, it.clone())], *kind, *rows, *at, *count, *insert).into_iter().next().map(|x| x.1)
                     };
                     let kept = match anchors.as_deref_mut() {
                         Some(an) if tracking && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind)) && an.any(*s, *kind) => {
@@ -1696,7 +1695,12 @@ fn apply_to_doc(
                     let tracked = tracking && sync_anchor::is_range_kind(kind) && anchors.as_deref().is_some_and(|an| an.any(*s, kind));
                     // The command's own result stands (a table's new column is named by it) when it
                     // kept the same objects; the ranges are the ones worked out from the ids below.
-                    if tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() != kept.len()) && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                    // Not the tables' columns after a delete with holes: the command put the
+                    // standing columns in again as new ones, while they keep their own names.
+                    let columns = held > 0 && !*rows && kind == ObjKind::Table;
+                    if (columns || tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() != kept.len()))
+                        && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si)
+                    {
                         kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
                     }
                     if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
