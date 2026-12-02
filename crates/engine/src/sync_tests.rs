@@ -2677,3 +2677,34 @@ fn recording_an_undo_step_uses_no_ids() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// A new object (it takes a number of its own) collected with a line edit on a sheet with table
+/// headers still goes out with it, numbered as the others get it.
+#[test]
+fn a_new_chart_collected_with_a_line_edit_reaches_the_others() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    // (On a sheet without charts yet: line edits do not keep track of where charts are.)
+    let chart = {
+        let d = room.clients[0].doc();
+        let sh = Arc::make_mut(&mut d.wb).sheet_mut(0).expect("sheet");
+        let items = ObjKind::Chart.items(sh);
+        ObjKind::Chart.set_items(sh, Vec::new());
+        d.sync_collect();
+        items[0].clone()
+    };
+    room.settle();
+    {
+        let s = &mut room.clients[0].s;
+        s.sync_log_lines(0, gridcraft_formula::adjust::Axis::Rows, 30, 1, true);
+        let d = s.active_mut().expect("doc");
+        let sh = Arc::make_mut(&mut d.wb).sheet_mut(0).expect("sheet");
+        ObjKind::Chart.set_items(sh, vec![chart]);
+        d.sync_collect();
+    }
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(room.clients[i].doc().wb.sheets[0].charts.len(), 1, "client {i}");
+    }
+    assert_converged(&mut room, 0);
+}
