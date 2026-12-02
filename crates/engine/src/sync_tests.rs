@@ -2708,3 +2708,40 @@ fn a_new_chart_collected_with_a_line_edit_reaches_the_others() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// A table made by one person while another puts in or deletes columns in its range (the delete
+/// may cover a column a third one put in): it has a column for each of its columns everywhere.
+#[test]
+fn a_new_table_keeps_a_column_for_each_when_its_columns_change_at_once() {
+    let edits: [&[(usize, &str, &str)]; 4] = [
+        &[(1, "home.insertColumns", "B:B")],
+        &[(1, "home.deleteColumns", "B:B")],
+        &[(1, "home.insertColumns", "B:C")],
+        &[(2, "home.insertColumns", "C:C"), (1, "home.deleteColumns", "B:C")],
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        for first in [0usize, 1] {
+            let mut room = Room::new(3);
+            room.clients[0].s.execute("insert.table", json!({"range": "A10:D12", "header": true})).expect("table");
+            for &(i, c, cols) in *edit {
+                room.clients[i].s.execute(c, json!({"cols": cols})).expect("run");
+                if i == 2 {
+                    room.flush(2);
+                    room.deliver(1, usize::MAX);
+                }
+            }
+            room.flush(first);
+            room.flush(1 - first);
+            room.settle();
+            for i in 0..3 {
+                let d = room.clients[i].doc();
+                assert!(d.sync_healed().is_empty(), "edit {n} first {first} c{i}: {:?}", d.sync_healed());
+                for wb in [d.wb.clone(), Arc::new(d.sync_confirmed().expect("confirmed"))] {
+                    for t in &wb.sheets[0].tables {
+                        assert_eq!(t.columns.len(), (t.range.end.col - t.range.start.col + 1) as usize, "edit {n} first {first} c{i}: {} {}", t.name, t.range.a1());
+                    }
+                }
+            }
+        }
+    }
+}
