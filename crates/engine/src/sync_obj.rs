@@ -438,6 +438,8 @@ pub struct Gate<'a> {
     pub confirmed: Option<&'a Keys>,
     /// The confirmed model's hidden objects, for the same.
     pub confirmed_anchors: Option<&'a crate::sync_anchor::Anchors>,
+    /// Set when a line insert pushed cells with something in them off the sheet (local model).
+    pub pushed_off: bool,
 }
 
 impl<'a> Gate<'a> {
@@ -446,7 +448,7 @@ impl<'a> Gate<'a> {
         self
     }
     pub fn new(mode: GateMode, own: &'a std::collections::HashSet<u64>, confirmed: Option<&'a Keys>) -> Self {
-        Gate { mode, own, confirmed, confirmed_anchors: None }
+        Gate { mode, own, confirmed, confirmed_anchors: None, pushed_off: false }
     }
 }
 

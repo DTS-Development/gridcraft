@@ -464,6 +464,10 @@ fn kind_rank(k: ObjKind) -> usize {
 /// Told to the person whose merge lost to one the server ordered first.
 pub const MERGE_DROPPED: &str = "다른 사람이 먼저 병합한 영역과 겹쳐 병합하지 않았습니다";
 
+/// Told to the person whose value went off the end of the sheet: someone put a line in before
+/// it at the same time.
+pub const PUSHED_OFF: &str = "다른 사람이 동시에 줄을 넣어 시트 끝의 값이 시트 밖으로 밀려 빠졌습니다";
+
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
 pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
@@ -1659,6 +1663,14 @@ fn apply_to_doc(
                     };
                     left.push((*kind, kept));
                 }
+                // The insert wins over a value typed at the same time in the lines it pushes off
+                // the sheet (the server orders the two either way); the person who sees it go is told.
+                if *insert && gate.mode == sync_obj::GateMode::Local
+                    && let Some(u) = d.wb.sheets.get(si).and_then(|sh| sh.used_range())
+                {
+                    let last = if *rows { u.end.row } else { u.end.col };
+                    gate.pushed_off |= last >= *at && last as u64 + *count as u64 >= limit as u64;
+                }
                 let r = crate::cmd::commit_with(d, calc, |cx| {
                     if *insert {
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
@@ -2418,6 +2430,9 @@ impl DocState {
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
             if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, entry.rev) {
                 changed = true;
+            }
+            if gate.pushed_off {
+                st.notices.push(PUSHED_OFF.into());
             }
             // A table of mine stepped aside: my unconfirmed formulas that named it name it by its
             // new name now (the transform rewrote them), and the replay below sets them so here.

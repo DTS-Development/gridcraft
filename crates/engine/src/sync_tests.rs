@@ -9,7 +9,7 @@ use craft_collab_ot::client::{Batch, Entry};
 
 use std::sync::Arc;
 
-use crate::sync::{MERGE_DROPPED, Op, diff};
+use crate::sync::{MERGE_DROPPED, Op, PUSHED_OFF, diff};
 use crate::{DocState, Session};
 
 /// xorshift: the same seed always makes the same run.
@@ -884,24 +884,32 @@ fn big_sheet_timing() {
     let (r, c) = (crate::sync::stash_len(&wb, 0, true, 100, &[(0, 1000)]), crate::sync::stash_len(&wb, 0, false, 0, &[(0, 2)]));
     eprintln!("stash of 1000 rows ({r} cells) and 2 columns ({c} cells): {:?}", t.elapsed() - from);
     // A long session: two people put a row in and take one out by turns (5000 rows, 1000
-    // merges); the id lists grow by a run or so an edit. The cost of 100 edits early and late.
+    // merges); the id lists grow by a run or so an edit (they are never cut down). The cost of
+    // 100 edits at each twentieth of the session, and the runs then. `LONG_EDITS` sets the
+    // length (2000 by default).
+    let edits: u32 = std::env::var("LONG_EDITS").ok().and_then(|x| x.parse().ok()).unwrap_or(2000).max(2000);
     let mut wb = Workbook::new();
     if let Some(sh) = wb.sheet_mut(0) {
         sh.merges = (0..1000u32).map(|i| gridcraft_core::RangeRef::new(CellRef::new(2 * i, 0), CellRef::new(2 * i, 1))).collect();
     }
     let mut room = Room::with(wb, 2);
-    let mut laps = Vec::new();
-    for k in 0..2000u32 {
-        if k % 100 == 0 {
-            laps.push(t.elapsed());
-        }
+    let step = edits / 20;
+    let (mut lap, mut laps) = (std::time::Duration::ZERO, Vec::new());
+    for k in 0..edits {
+        let from = t.elapsed();
         let (cmd, row) = if k % 2 == 0 { ("home.insertRows", 7 + (k * 37) % 3000) } else { ("home.deleteRows", 5 + (k * 53) % 3000) };
         room.clients[(k % 2) as usize].s.execute(cmd, json!({"rows": format!("{row}:{row}")})).expect("edit");
         room.settle();
+        if k % step < 100 {
+            lap += t.elapsed() - from;
+        }
+        if k % step == 99 {
+            let runs = room.clients[0].doc().sync_line_ids().expect("ids").0.get(&(1, true)).map_or(0, |l| l.run_count());
+            laps.push(format!("{}: {lap:?} ({runs} runs)", k - 99));
+            lap = std::time::Duration::ZERO;
+        }
     }
-    laps.push(t.elapsed());
-    let runs = room.clients[0].doc().sync_line_ids().expect("ids").0.get(&(1, true)).map_or(0, |l| l.run_count());
-    eprintln!("long session: first 100 edits {:?}, last 100 {:?}, row runs {runs}", laps[1] - laps[0], laps[20] - laps[19]);
+    eprintln!("long session of {edits} edits, 100 edits from: {}", laps.join(", "));
 }
 
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
@@ -2468,4 +2476,33 @@ fn table_columns_put_in_while_their_neighbours_go_keep_their_names() {
     assert_converged(&mut room, 0);
     let (r, cols) = names(&mut room, 0).expect("table");
     assert_eq!((r.end.col - r.start.col + 1) as usize, cols.len(), "{cols:?}");
+}
+
+/// A value typed in the last row (column) while someone puts a row (column) in at the top goes
+/// off the sheet whichever reaches the server first (the insert wins, the same everywhere), and the
+/// person who typed it is told.
+fn last_line_value_goes(cell: &str, cmd: &str, p: serde_json::Value, insert_first: bool) {
+    let mut room = Room::new(2);
+    room.settle();
+    room.clients[0].s.execute("cell.set", json!({"cell": cell, "input": "keep"})).expect("type");
+    room.clients[1].s.execute(cmd, p).expect("insert");
+    let order = if insert_first { [1, 0] } else { [0, 1] };
+    room.flush(order[0]);
+    room.flush(order[1]);
+    room.settle();
+    for c in &mut room.clients {
+        let kept = c.doc().wb.sheets[0].cells.iter().any(|(_, cell)| format!("{:?}", cell.value).contains("keep"));
+        assert!(!kept, "{cell}, insert first {insert_first}: client {} kept the value", c.doc().uid);
+    }
+    let told: Vec<_> = room.clients.iter_mut().map(|c| c.doc().sync_take_notices()).collect();
+    assert_eq!(told, [vec![PUSHED_OFF.to_string()], vec![]], "{cell}, insert first {insert_first}");
+    assert_converged(&mut room, 0);
+}
+
+#[test]
+fn a_value_on_the_last_row_or_column_goes_off_with_a_line_put_in_at_once_and_its_writer_is_told() {
+    for insert_first in [false, true] {
+        last_line_value_goes("A1048576", "home.insertRows", json!({"rows": "1:1"}), insert_first);
+        last_line_value_goes("XFD1", "home.insertColumns", json!({"columns": "A:A"}), insert_first);
+    }
 }
