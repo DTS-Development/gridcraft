@@ -410,6 +410,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Workbook calculation" => "Вычисления в книге",
         "Enable iterative calculation" => "Включить итеративные вычисления",
         "Calculation settings are saved with the workbook." => "Параметры вычислений сохраняются вместе с книгой.",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Не отменено: кто-то другой уже изменил эту правку.",
+        "Not merged: it overlaps an area someone else merged first." => "Не объединено: диапазон пересекается с областью, которую кто-то другой объединил раньше.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Кто-то другой одновременно вставил строки или столбцы: значения в конце листа вытеснены за его пределы.",
         _ => return None,
     })
 }

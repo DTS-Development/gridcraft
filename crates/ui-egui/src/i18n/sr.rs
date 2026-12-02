@@ -408,6 +408,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Bottom Margin" => "Donja margina",
         "Header Margin" => "Margina zaglavlja",
         "Footer Margin" => "Margina podnožja",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Nije opozvano: neko drugi je već promenio tu izmenu.",
+        "Not merged: it overlaps an area someone else merged first." => "Nije objedinjeno: preklapa se sa oblašću koju je neko drugi prvi objedinio.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Neko drugi je istovremeno umetnuo redove ili kolone: vrednosti na kraju lista su potisnute van njega.",
         _ => return None,
     })
 }

@@ -535,6 +535,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Zoom Out" => "Oddálit",
         // widgets.rs (alphabetical keys).
         "Dismiss" => "Zavřít",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Nevráceno: někdo jiný už tuto úpravu změnil.",
+        "Not merged: it overlaps an area someone else merged first." => "Nesloučeno: oblast se překrývá s oblastí, kterou někdo jiný sloučil dříve.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Někdo jiný současně vložil řádky nebo sloupce: hodnoty na konci listu byly vytlačeny mimo list.",
         _ => return None,
     })
 }

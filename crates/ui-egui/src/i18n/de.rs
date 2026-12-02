@@ -411,6 +411,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Dark" => "Dunkel",
         "Sheet Options|View" => "Anzeige",
         "Print" => "Drucken",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Nicht rückgängig gemacht: Jemand anderes hat diese Bearbeitung bereits geändert.",
+        "Not merged: it overlaps an area someone else merged first." => "Nicht verbunden: Der Bereich überschneidet sich mit einem Bereich, den jemand anderes zuerst verbunden hat.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Jemand anderes hat gleichzeitig Zeilen oder Spalten eingefügt: Werte am Ende des Blatts wurden aus dem Blatt verschoben.",
         _ => return None,
     })
 }

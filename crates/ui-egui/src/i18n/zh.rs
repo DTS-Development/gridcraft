@@ -402,6 +402,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Workbook calculation" => "工作簿计算",
         "Enable iterative calculation" => "启用迭代计算",
         "Calculation settings are saved with the workbook." => "计算设置随工作簿一起保存。",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "未撤消：其他人已更改了该编辑。",
+        "Not merged: it overlaps an area someone else merged first." => "未合并：与其他人先合并的区域重叠。",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "其他人同时插入了行或列：工作表末尾的值被挤出了工作表。",
         _ => return None,
     })
 }

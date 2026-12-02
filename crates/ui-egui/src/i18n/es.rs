@@ -440,6 +440,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Compact" => "Compacto",
         "Outline" => "Esquema",
         "Tabular" => "Tabular",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "No se deshizo: otra persona ya cambió esa edición.",
+        "Not merged: it overlaps an area someone else merged first." => "No se combinó: se superpone con un área que otra persona combinó antes.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Otra persona insertó filas o columnas al mismo tiempo: los valores del final de la hoja quedaron fuera de ella.",
         _ => return None,
     })
 }

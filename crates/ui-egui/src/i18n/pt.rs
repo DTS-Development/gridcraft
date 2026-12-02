@@ -956,6 +956,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Protect\nSheet" => "Proteger\nPlanilha",
         "Watch\nWindow" => "Janela de\nInspeção",
         "Workbook\nStatistics" => "Estatísticas da\nPasta de Trabalho",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Não desfeito: outra pessoa já alterou essa edição.",
+        "Not merged: it overlaps an area someone else merged first." => "Não mesclado: sobrepõe uma área que outra pessoa mesclou primeiro.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Outra pessoa inseriu linhas ou colunas ao mesmo tempo: valores no fim da planilha foram empurrados para fora dela.",
         _ => return None,
     })
 }

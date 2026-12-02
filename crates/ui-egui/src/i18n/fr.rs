@@ -410,6 +410,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Workbook calculation" => "Calcul du classeur",
         "Enable iterative calculation" => "Activer le calcul itératif",
         "Calculation settings are saved with the workbook." => "Les paramètres de calcul sont enregistrés avec le classeur.",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+        "Not undone: someone else has already changed that edit." => "Non annulé : quelqu’un d’autre a déjà modifié cette édition.",
+        "Not merged: it overlaps an area someone else merged first." => "Non fusionné : la plage chevauche une zone que quelqu’un d’autre a fusionnée en premier.",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Quelqu’un d’autre a inséré des lignes ou des colonnes en même temps : des valeurs en fin de feuille en ont été repoussées.",
         _ => return None,
     })
 }
