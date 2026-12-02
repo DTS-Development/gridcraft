@@ -295,6 +295,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
     let first = normalized(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
     let mut ref_ids = None;
     assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "seed {seed}: line ids and positions disagreed");
+    assert_eq!(crate::sync::LINES_DROPPED_HERE.with(|c| c.get()), 0, "seed {seed}: a line edit was left out");
     for i in 0..room.clients.len() {
         let d = room.clients[i].doc();
         assert_eq!(d.sync_pending(), 0, "seed {seed}: client {i} still has unconfirmed batches");
@@ -318,7 +319,7 @@ fn assert_converged(room: &mut Room, seed: u64) {
             for h in d.sync_healed() {
                 eprintln!("HEAL seed {seed} client {i}: {}", h.split_once("]]: ").map_or(h.as_str(), |x| x.1).chars().take(400).collect::<String>());
             }
-        } else if std::env::var_os("SYNC_STRICT").is_some() {
+        } else if strict() {
             assert!(d.sync_healed().is_empty(), "seed {seed}: client {i} was healed by the resync: {:?}", d.sync_healed());
         }
         let confirmed = d.sync_confirmed().expect("confirmed");
@@ -742,6 +743,12 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
     };
 }
 
+/// Whether a resync or keys given out afresh fail the test: always, unless `SYNC_STRICT=0`
+/// (to list them with `SYNC_HEAL_REPORT` while looking into one).
+fn strict() -> bool {
+    std::env::var_os("SYNC_STRICT").is_none_or(|v| v != "0")
+}
+
 #[test]
 fn random_structural_edits_converge() {
     let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(60);
@@ -766,7 +773,7 @@ fn random_structural_edits_converge() {
         assert_converged(&mut room, seed);
         // Keys given out afresh would cover up objects that went astray.
         let redone = crate::sync_obj::KEYS_REDONE.with(|c| c.replace(0));
-        if std::env::var_os("SYNC_STRICT").is_some() {
+        if strict() {
             assert_eq!(redone, 0, "seed {seed}: object keys were given out afresh");
         }
         if std::env::var_os("SYNC_STATS").is_some() && seed + 1 == seeds {

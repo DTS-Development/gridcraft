@@ -467,6 +467,8 @@ pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomi
 #[cfg(test)]
 thread_local! {
     pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Line edits a model could not take in (left out, or their command failed).
+    pub(crate) static LINES_DROPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Totals for the tests to report: resync heals and id list alignments.
@@ -1576,12 +1578,18 @@ fn apply_to_doc(
                 flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let (axis, limit) = if *rows { (Axis::Rows, MAX_ROWS) } else { (Axis::Cols, MAX_COLS) };
-                if *count == 0 || *at >= limit || at.checked_add(*count).is_none_or(|e| e > limit) {
-                    continue;
-                }
                 // What a delete with holes does: the whole span goes, and the lines standing in
                 // it come back at its start (so the ranges that ended in it end before them).
                 let held: u32 = holes.iter().map(|h| h.1).sum();
+                // A delete's span holds the lines it keeps: those were put in by someone at the
+                // same time, so the span may reach past the end by them.
+                let reach = if *insert { *count } else { count.saturating_sub(held) };
+                if *count == 0 || *at >= limit || at.checked_add(reach).is_none_or(|e| e > limit) {
+                    log::warn!("sync: a line edit outside the sheet was left out");
+                    #[cfg(test)]
+                    LINES_DROPPED_HERE.with(|c| c.set(c.get() + 1));
+                    continue;
+                }
                 // The ids: an insert puts its new ids in, a delete marks the ids it names.
                 if let Some(lids) = lids.as_deref_mut() {
                     #[cfg(test)]
@@ -1665,6 +1673,8 @@ fn apply_to_doc(
                 });
                 if let Err(e) = r {
                     log::warn!("sync: a replayed line edit failed: {e}");
+                    #[cfg(test)]
+                    LINES_DROPPED_HERE.with(|c| c.set(c.get() + 1));
                     recalc = true;
                 }
                 // The commit worked every value out; the tables (structured references) and
