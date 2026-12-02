@@ -34,7 +34,10 @@
 //!   `collab-resync { reason }`, `collab-blob-out { hash, b64 }` (before the change naming it), `collab-need-blob { hash }`.
 //!   `request-bytes` with `save` then answers with the workbook the server confirmed (values calculated) and
 //!   `collab: { rev, meta }`, after a `collab-meta { meta }`; with `snapshot: true` (the server's own copy) the
-//!   unsaved-changes state stays as it was, else the workbook counts as saved.
+//!   unsaved-changes state stays as it was, else the workbook counts as saved. With `local: true` (as wordcraft's)
+//!   it is the workbook as shown, my unconfirmed edits included (to keep them when simultaneous editing stopped):
+//!   only read, like `check`, the saved state stays, and a view-only page gives it too. Both flags at once fails
+//!   with `invalid-argument`.
 //! - `gridcraft:failed` (to the parent): `{ error }` when the app couldn't start, or when a `keepView` open was refused (`unsaved-changes: ...`).
 //! - `gridcraft:export` (from the parent, PPM build opened with `&jsontools=1` only): `{ id }`, a
 //!   request for the active workbook as GridCraft JSON, as it is now (unsaved edits included).
@@ -100,8 +103,8 @@ pub struct Bridge {
     opens: Rc<RefCell<Vec<gridcraft_ui_egui::HostOpen>>>,
     /// A `gridcraft:open` has arrived, so there is a workbook to answer `gridcraft:request-bytes` with.
     opened: Rc<Cell<bool>>,
-    /// `gridcraft:request-bytes` requests (id, purpose, `snapshot`) the next frame answers.
-    byte_requests: Rc<RefCell<Vec<(String, &'static str, bool)>>>,
+    /// `gridcraft:request-bytes` requests (id, purpose, `snapshot`, `local`) the next frame answers.
+    byte_requests: Rc<RefCell<Vec<(String, &'static str, bool, bool)>>>,
     /// The simultaneous-editing messages from the parent and an `open` marker per `gridcraft:open`, in
     /// the order they came, until the next frame hands them to the app.
     sync_in: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -281,8 +284,9 @@ impl Bridge {
     /// Answers the pending `gridcraft:request-bytes` requests with the active workbook as .xlsx.
     fn answer_byte_requests(&self, app: &mut SheetApp) {
         let requests = std::mem::take(&mut *self.byte_requests.borrow_mut());
-        for (id, purpose, snapshot) in requests {
-            let sent = match self.workbook_bytes(app, purpose, snapshot) {
+        for (id, purpose, snapshot, local) in requests {
+            let made = crate::gate::HostSave::from_flags(snapshot, local).map_err(str::to_string).and_then(|kind| self.workbook_bytes(app, purpose, kind));
+            let sent = match made {
                 Ok((name, bytes, collab)) => {
                     let buffer = js_sys::Uint8Array::from(bytes.as_slice()).buffer();
                     let mut fields = vec![
@@ -305,7 +309,7 @@ impl Bridge {
                     let sent = message(&fields).is_some_and(|m| self.parent.post_message_with_transfer(&m, &self.origin, &js_sys::Array::of1(&buffer)).is_ok());
                     // Handed over for storing: it counts as saved under that name (see `sync`); the
                     // server's own copy (`snapshot`) does not.
-                    if sent && purpose == "save" && !(collab.is_some() && snapshot) {
+                    if sent && purpose == "save" && !local && !(collab.is_some() && snapshot) {
                         self.saved.borrow_mut().push(name);
                     }
                     sent
@@ -326,11 +330,14 @@ impl Bridge {
     /// The active workbook as .xlsx and the name Save gives it. `save` first takes in a cell still
     /// being edited and the view (as Save does); `check` and `preview` leave the app untouched but
     /// still count that cell. While syncing, `save` is the workbook the server confirmed, with its
-    /// `(meta, rev)`: nothing of the app is touched (see [`SheetApp::sync_save`]).
-    fn workbook_bytes(&self, app: &mut SheetApp, purpose: &str, snapshot: bool) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
+    /// `(meta, rev)`: nothing of the app is touched (see [`SheetApp::sync_save`]). `local` is read
+    /// as `check` is: the workbook as shown.
+    fn workbook_bytes(&self, app: &mut SheetApp, purpose: &str, kind: crate::gate::HostSave) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
         if !self.opened.get() || app.session.active().is_none() {
             return Err("not-ready".into());
         }
+        let purpose = if kind == crate::gate::HostSave::Local { "check" } else { purpose };
+        let snapshot = kind == crate::gate::HostSave::Snapshot;
         if purpose == "save" && app.host_sync.on() {
             if !snapshot && app.host_sync.watching() {
                 return Err("read-only".into());
@@ -440,7 +447,8 @@ impl Bridge {
                     if let Some(id) = string(&data, "id").and_then(|id| crate::gate::export_id(&id)) {
                         match string(&data, "purpose").as_deref().and_then(crate::gate::bytes_purpose) {
                             Some(purpose) => {
-                                byte_requests.borrow_mut().push((id, purpose, boolean(&data, "snapshot") == Some(true)));
+                                let flag = |k: &str| boolean(&data, k) == Some(true);
+                                byte_requests.borrow_mut().push((id, purpose, flag("snapshot"), flag("local")));
                                 ctx.request_repaint();
                             }
                             None => {

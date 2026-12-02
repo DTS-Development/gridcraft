@@ -1007,6 +1007,26 @@ mod tests {
         assert!(!a.session.active().unwrap().is_dirty(), "the user's save counts as saved");
     }
 
+    /// The host's `local` copy (when simultaneous editing stopped) is the workbook as shown, my
+    /// unconfirmed edits included, and it leaves the unsaved-changes state alone.
+    #[test]
+    fn the_local_copy_holds_the_unconfirmed_edits() {
+        let mut a = joined(1000);
+        set(&mut a, "A1", "confirmed");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        a.pump_sync();
+        set(&mut a, "A2", "unconfirmed");
+        let (name, bytes) = a.xlsx_bytes_with_pending_edit().expect("a workbook").expect("its bytes");
+        assert!(a.session.active().unwrap().is_dirty(), "a local copy is no save");
+        let (wb, _) = gridcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+        let text = |c: &str| gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], CellRef::parse(c).unwrap());
+        assert_eq!((text("A1").as_str(), text("A2").as_str()), ("confirmed", "unconfirmed"));
+        let (_, confirmed, _, _) = a.sync_save(true).unwrap().unwrap();
+        let (wb, _) = gridcraft_engine::io::open_bytes(&name, &confirmed).unwrap();
+        assert_eq!(gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], CellRef::parse("A2").unwrap()), "", "the confirmed copy has not got it");
+    }
+
     /// A page that opens the saved copy midway joins with its meta and keeps up with the others.
     #[test]
     fn a_late_page_joins_from_the_saved_copy() {

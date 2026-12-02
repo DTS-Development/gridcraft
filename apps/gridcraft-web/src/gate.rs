@@ -94,6 +94,30 @@ pub fn bytes_purpose(purpose: &str) -> Option<&'static str> {
     ["save", "check", "preview"].into_iter().find(|p| *p == purpose)
 }
 
+/// Whose bytes a `request-bytes` asks for (its `snapshot` and `local` flags, as wordcraft's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostSave {
+    /// The user's save: while syncing the confirmed workbook, and it counts as saved.
+    User,
+    /// The server's own copy (`snapshot`): the confirmed workbook, the saved state stays.
+    Snapshot,
+    /// The workbook as shown, my unconfirmed edits included (`local`: kept when simultaneous
+    /// editing stopped); only read, like `check`, so a view-only page gives it too.
+    Local,
+}
+
+impl HostSave {
+    /// Both flags at once is `invalid-argument`.
+    pub fn from_flags(snapshot: bool, local: bool) -> Result<Self, &'static str> {
+        match (snapshot, local) {
+            (true, true) => Err("invalid-argument"),
+            (true, false) => Ok(Self::Snapshot),
+            (false, true) => Ok(Self::Local),
+            (false, false) => Ok(Self::User),
+        }
+    }
+}
+
 /// The most `gridcraft:goto` requests waiting for the next frame; a newer one pushes out the oldest.
 #[cfg_attr(not(feature = "ppm-host"), allow(dead_code))]
 pub const MAX_PENDING_GOTOS: usize = 16;
@@ -356,6 +380,14 @@ mod tests {
         for p in ["", "Save", "export", "save ", "check\0"] {
             assert_eq!(bytes_purpose(p), None, "{p:?}");
         }
+    }
+
+    #[test]
+    fn snapshot_and_local_are_not_asked_for_together() {
+        assert_eq!(HostSave::from_flags(false, false), Ok(HostSave::User));
+        assert_eq!(HostSave::from_flags(true, false), Ok(HostSave::Snapshot));
+        assert_eq!(HostSave::from_flags(false, true), Ok(HostSave::Local));
+        assert_eq!(HostSave::from_flags(true, true), Err("invalid-argument"));
     }
 
     #[test]
