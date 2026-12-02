@@ -2077,3 +2077,25 @@ fn two_tables_made_at_once_get_different_names() {
         assert_eq!(later.as_deref(), Some("Table2_2"), "first {first}: {want:?}");
     }
 }
+
+#[test]
+fn a_formula_over_a_row_put_in_whose_neighbours_both_went_at_once_reads_the_same_everywhere() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("range.setValues", json!({"range": "J1", "values": [["=SUM(B1:C3)"]]})).expect("set");
+        room.settle();
+        let c = &mut room.clients[0].s;
+        c.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+        c.execute("home.deleteRows", json!({"rows": "2:2"})).expect("delete");
+        c.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "2:3"})).expect("delete");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+        }
+        assert_converged(&mut room, first as u64);
+    }
+}

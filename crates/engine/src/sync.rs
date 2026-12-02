@@ -1168,7 +1168,10 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     }
     // The defined names point at ranges of positions on any sheet.
     let names = (!d.wb.names.is_empty() || !st.confirmed.wb.names.is_empty()) && both_lines;
-    if floats.is_empty() && areas.is_empty() && formats.is_empty() && !names {
+    // So do the cells' formulas: a range whose edge line went takes its edge from the order of
+    // the line edits (a line put in just inside it, its neighbours gone at once).
+    let formulas = both_lines;
+    if floats.is_empty() && areas.is_empty() && formats.is_empty() && !names && !formulas {
         return false;
     }
     floats.sort_unstable();
@@ -1180,12 +1183,19 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     st.confirmed.calc = calc;
     st.confirmed.undo = undo;
     st.confirmed.redo = redo;
-    // (For the names, their own edits and the renames that rewrite them as well.)
+    // (For the names, their own edits and the renames that rewrite them as well; for the
+    // formulas, the cells written among the line edits and the renames.)
     let ops: Vec<Op> = st
         .client
         .pending()
         .iter()
-        .filter(|o| o.is_list() || position_sheet(o).is_some() || (names && matches!(o, Op::Name { .. } | Op::Prop { p: SheetProp::Name(_), .. })))
+        .filter(|o| {
+            o.is_list()
+                || position_sheet(o).is_some()
+                || (names && matches!(o, Op::Name { .. }))
+                || ((names || formulas) && matches!(o, Op::Prop { p: SheetProp::Name(_), .. }))
+                || (formulas && matches!(o, Op::Cells { .. }))
+        })
         .cloned()
         .collect();
     let (mut keys, mut lids, mut an) = (st.ckeys.clone(), st.clids.clone(), st.canchors.clone());
@@ -1226,6 +1236,32 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
         if got != d.wb.names {
             Arc::make_mut(&mut d.wb).names = got;
             changed = true;
+        }
+    }
+    if formulas {
+        // Only the text of a formula both have (the rest of a cell is no position).
+        for si in 0..d.wb.sheets.len() {
+            let id = d.wb.sheets[si].sync_id;
+            let Some(sc) = scratch.wb.sheets.iter().find(|x| x.sync_id == id && id != FALLBACK) else { continue };
+            let fix: Vec<(CellRef, Arc<gridcraft_model::Formula>)> = d.wb.sheets[si]
+                .cells
+                .iter()
+                .filter_map(|(c, x)| {
+                    let (a, b) = (x.formula.as_ref()?, sc.cells.get(c)?.formula.as_ref()?);
+                    (a.text != b.text && a.array == b.array).then(|| (c, b.clone()))
+                })
+                .collect();
+            if fix.is_empty() {
+                continue;
+            }
+            if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+                for (c, f) in fix {
+                    if let Some(cell) = sh.cells.get_mut(c) {
+                        cell.formula = Some(f);
+                    }
+                }
+                changed = true;
+            }
         }
     }
     // The lines' formats: an object sized by its cells is placed on them again.
