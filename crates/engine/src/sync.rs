@@ -35,7 +35,7 @@
 //! registers they changed: they converge, but formulas elsewhere that point into the moved cells
 //! are not rewritten in a concurrent edit. Objects (tables, charts, merges…) are in
 //! [`crate::sync_obj`]. Not here yet: an undo that leaves other people's cells alone; snapshot
-//! undo restores whole workbooks, so a document in sync mode must not offer it.
+//! undo restores whole workbooks, so `edit.undo`/`edit.redo` are off in sync mode.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;

@@ -2099,3 +2099,20 @@ fn a_formula_over_a_row_put_in_whose_neighbours_both_went_at_once_reads_the_same
         assert_converged(&mut room, first as u64);
     }
 }
+
+#[test]
+fn undo_is_not_offered_while_syncing() {
+    // Snapshot undo would send the whole earlier workbook, taking back other people's edits.
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J1", "values": [[1]]})).expect("set");
+    room.clients[1].s.execute("range.setValues", json!({"range": "J2", "values": [[2]]})).expect("set");
+    room.settle();
+    assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err());
+    let d = room.clients[0].doc();
+    let e = crate::HistoryEntry { label: "x".into(), wb: d.wb.clone(), selection: d.selection.clone() };
+    d.redo.push(e);
+    assert!(room.clients[0].s.execute("edit.redo", json!({})).is_err());
+    room.settle();
+    let v = room.clients[1].doc().wb.sheets[0].cells.get(gridcraft_core::CellRef::new(1, 9)).map(|c| format!("{:?}", c.value));
+    assert_eq!(v.as_deref(), Some("Number(2.0)"));
+}

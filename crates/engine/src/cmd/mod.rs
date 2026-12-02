@@ -96,11 +96,18 @@ pub fn has_doc(s: &Session) -> std::result::Result<(), String> {
 }
 pub fn can_undo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
+    not_syncing(s)?;
     if s.active().is_some_and(|d| !d.undo.is_empty()) { Ok(()) } else { Err("nothing to undo".into()) }
 }
 pub fn can_redo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
+    not_syncing(s)?;
     if s.active().is_some_and(|d| !d.redo.is_empty()) { Ok(()) } else { Err("nothing to redo".into()) }
+}
+/// Snapshot undo restores a whole workbook: while editing with others it would take back their
+/// edits, so it is not offered until an undo of one's own edits replaces it.
+fn not_syncing(s: &Session) -> std::result::Result<(), String> {
+    if s.active().is_some_and(|d| d.sync.is_some()) { Err("undo is off while editing with others".into()) } else { Ok(()) }
 }
 pub fn has_clipboard(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
