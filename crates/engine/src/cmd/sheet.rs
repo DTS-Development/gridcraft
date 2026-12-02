@@ -392,6 +392,44 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     Ok(out)
 }
 
+/// Runs the ops of an undo step while editing with others (see
+/// [`crate::DocState::sync_undo_take`]): line edits as the commands make them (the lines put
+/// back get new ids), each collected before the changes that follow it, which apply as they are.
+pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Result<()> {
+    use crate::sync::Op;
+    let mut i = 0;
+    while i < ops.len() {
+        let Op::Lines { s: sid, rows, at, count, insert, holes, .. } = &ops[i] else {
+            let end = ops[i..].iter().position(|o| matches!(o, Op::Lines { .. })).map_or(ops.len(), |n| i + n);
+            s.doc_mut()?.sync_apply_inverse(&ops[i..end]);
+            i = end;
+            continue;
+        };
+        i += 1;
+        let Some(sheet) = s.doc()?.wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
+        let axis = if *rows { Axis::Rows } else { Axis::Cols };
+        // The lines a delete takes: the span but for the runs kept in it (`holes`), last first.
+        let mut spans = Vec::new();
+        let mut from = 0;
+        for &(off, len) in holes {
+            if off > from {
+                spans.push((at + from, off - from));
+            }
+            from = off + len;
+        }
+        if *count > from {
+            spans.push((at + from, count - from));
+        }
+        for &(a, n) in spans.iter().rev() {
+            edit(s, |cx| if *insert { insert_lines_core(cx, sheet, axis, a, n) } else { delete_lines_core(cx, sheet, axis, a, n) })?;
+            s.sync_log_lines(sheet, axis, a, n, *insert);
+        }
+        // What follows is in the places after these lines.
+        s.doc_mut()?.sync_collect();
+    }
+    Ok(())
+}
+
 /// Reorders a contiguous block of whole columns without replacing the destination columns.
 /// `before` is a boundary in the original sheet: moving B:C before E produces A,D,B,C,E.
 fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {

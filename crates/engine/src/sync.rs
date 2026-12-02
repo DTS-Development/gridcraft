@@ -448,6 +448,9 @@ pub struct SyncState {
     /// an undo or redo running now records it as.
     last_inv: Option<Inverse>,
     replaying: Option<bool>,
+    /// The keys of the objects as an undo or redo left them (the edit that sends it gives some
+    /// others).
+    applied: Option<Keys>,
     /// My edits are counted (`edits`); `sent` were in the batch on its way, `acked` are ordered.
     edits: u64,
     sent: u64,
@@ -461,13 +464,144 @@ pub(crate) struct Step {
     inv: Vec<Op>,
     /// The edit the step takes back (see `SyncState::edits`): it is unconfirmed while above `acked`.
     edit: u64,
+    /// The command changed nothing (taking it back says nothing either).
+    quiet: bool,
 }
 
-/// What takes back an edit: the ops, or none yet for a line edit (the history starts again).
+/// What takes back an edit: the ops (line edits among them run as commands do), or none (the
+/// history starts again).
 #[derive(Clone, Debug)]
 enum Inverse {
     Ops(Vec<Op>),
-    Lines,
+    None,
+}
+
+impl Inverse {
+    /// What takes back `self`'s edit and then the edit `earlier` took back (one command
+    /// collected more than once).
+    fn then(self, earlier: Option<Inverse>) -> Inverse {
+        match (self, earlier) {
+            (Inverse::Ops(mut n), Some(Inverse::Ops(o))) => {
+                n.extend(o);
+                Inverse::Ops(n)
+            }
+            (n @ Inverse::Ops(_), None) => n,
+            _ => Inverse::None,
+        }
+    }
+}
+
+/// What takes `now` back to `then`: the line edits `lines` (each turned round, last first),
+/// then the changes from there (objects it brings back get keys of their own: see
+/// [`UNDO_KEYS`]). `keys` are those of `now`.
+fn inverse_of(now: &Arc<Workbook>, lines: &[Op], then: &Workbook, keys: &Keys, then_keys: &Keys) -> Inverse {
+    let here = sheet_ids(now);
+    let mut keys: Keys = keys.iter().filter(|((sh, _), _)| here.contains(sh)).map(|(k, v)| (*k, v.clone())).collect();
+    let mut back = Vec::new();
+    for op in lines.iter().rev() {
+        let Op::Lines { s, rows, at, count, insert, holes, .. } = op else { continue };
+        if !holes.is_empty() {
+            return Inverse::None;
+        }
+        back.push(Op::Lines { s: *s, rows: *rows, at: *at, count: *count, insert: !*insert, holes: Vec::new(), ids: LineRef::default() });
+    }
+    let mut renum = Vec::new();
+    let mut scratch = Lease::new(UNDO_KEYS, 1 << 32);
+    let regs = if back.is_empty() {
+        diff_objects(now, then, &mut keys, &mut scratch, &mut renum)
+    } else {
+        let mut probe = DocState::new((**now).clone(), None, String::new());
+        let none = HashSet::new();
+        apply_to_doc(&mut probe, &back, &mut keys, None, None, &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None), false, 0);
+        diff_objects(&probe.wb, then, &mut keys, &mut scratch, &mut renum)
+    };
+    // A sheet that was deleted cannot come back under its id yet. (New numbers objects that
+    // come back take here are local: the edit that brings them back gives them leased ones.)
+    if regs.iter().any(|o| matches!(o, Op::SheetAdd { .. })) {
+        return Inverse::None;
+    }
+    let mut regs = replacements(regs, UNDO_KEYS);
+    // An object my edit removed comes back under its key (the steps below name it so).
+    let mut was: HashMap<(SheetId, ObjKind, u64), u64> = HashMap::new();
+    for (sk, ks) in &keys {
+        if let Some(old) = then_keys.get(sk).filter(|o| o.len() == ks.len()) {
+            was.extend(ks.iter().zip(old).filter(|(k, _)| **k >= UNDO_KEYS).map(|(k, o)| ((sk.0, sk.1, *k), *o)));
+        }
+    }
+    for op in &mut regs {
+        if let Op::Obj { s, kind, key, .. } = op
+            && let Some(k) = was.get(&(*s, *kind, *key))
+        {
+            *key = *k;
+        }
+    }
+    back.extend(regs);
+    Inverse::Ops(back)
+}
+
+/// Pairs (in order) each object a diff removes with a new one of the same kind it puts in, as
+/// the object changed (an object without an id or a cell is not matched otherwise): so an undo
+/// puts the old one back in its place, and one changed or removed by someone else since stays
+/// theirs. New objects are the ones with keys from `fresh` on.
+fn replacements(ops: Vec<Op>, fresh: u64) -> Vec<Op> {
+    let mut dels: HashMap<(SheetId, ObjKind), std::collections::VecDeque<u64>> = HashMap::new();
+    for op in &ops {
+        if let Op::Obj { s, kind, key, edit: ObjEdit::Del } = op {
+            dels.entry((*s, *kind)).or_default().push_back(*key);
+        }
+    }
+    let mut out = Vec::with_capacity(ops.len());
+    let mut paired = HashSet::new();
+    for op in ops {
+        match op {
+            Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: None, ends, sizes } } if key >= fresh => {
+                match dels.get_mut(&(s, kind)).and_then(|d| d.pop_front()) {
+                    Some(old) => {
+                        paired.insert((s, kind, old));
+                        out.push(Op::Obj { s, kind, key: old, edit: ObjEdit::Put { item, props: None, ends, sizes } });
+                    }
+                    None => out.push(Op::Obj { s, kind, key, edit: ObjEdit::Put { item, props: None, ends, sizes } }),
+                }
+            }
+            op => out.push(op),
+        }
+    }
+    out.retain(|o| !matches!(o, Op::Obj { s, kind, key, edit: ObjEdit::Del } if paired.contains(&(*s, *kind, *key))));
+    out
+}
+
+/// The keys an edit of mine gave objects it changed (one removed and one new of a kind, see
+/// [`replacements`]), put in the steps of the undo history that name them.
+fn follow_keys(st: &mut SyncState, ops: &[Op], fresh: u64) {
+    let mut moved: HashMap<(SheetId, ObjKind), (Vec<u64>, Vec<u64>)> = HashMap::new();
+    for op in ops {
+        match op {
+            Op::Obj { s, kind, key, edit: ObjEdit::Del } => moved.entry((*s, *kind)).or_default().0.push(*key),
+            Op::Obj { s, kind, key, edit: ObjEdit::Put { props: None, .. } } if *key >= fresh && *key < UNDO_KEYS => {
+                moved.entry((*s, *kind)).or_default().1.push(*key)
+            }
+            _ => {}
+        }
+    }
+    let alias: HashMap<(SheetId, ObjKind, u64), u64> =
+        moved.into_iter().filter(|(_, (d, p))| d.len() == 1 && p.len() == 1).map(|((s, k), (d, p))| ((s, k, d[0]), p[0])).collect();
+    rename_keys(st, &alias);
+}
+
+/// Puts the keys `alias` gives in the steps of the undo history.
+fn rename_keys(st: &mut SyncState, alias: &HashMap<(SheetId, ObjKind, u64), u64>) {
+    if alias.is_empty() {
+        return;
+    }
+    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()) {
+        for op in &mut step.inv {
+            if let Op::Obj { s, kind, key, .. } = op
+                && let Some(k) = alias.get(&(*s, *kind, *key))
+            {
+                *key = *k;
+            }
+        }
+    }
 }
 
 /// The keys of objects an undo step brings back, apart from the leased ones (which count up from
@@ -2067,6 +2201,7 @@ impl DocState {
             hist_redo: Vec::new(),
             last_inv: None,
             replaying: None,
+            applied: None,
             edits: 0,
             sent: 0,
             acked: 0,
@@ -2269,6 +2404,7 @@ impl DocState {
             // A structural command ran: its effect is exactly these ops, not a diff.
             let ops = std::mem::take(&mut st.struct_log);
             let before = st.keys.clone();
+            let then_keys = before.clone();
             // The objects the command left, from those of the last diff.
             let mut state: HashMap<(SheetId, ObjKind), Vec<(u64, Json)>> = HashMap::new();
             for op in &ops {
@@ -2361,7 +2497,9 @@ impl DocState {
                     }
                 }
                 let mut renum = Vec::new();
+                let fresh = st.next_id.peek();
                 let mut extra = diff_objects(&probe.wb, &self.wb, &mut pk, &mut st.next_id, &mut renum);
+                follow_keys(st, &extra, fresh);
                 fill_ends(&mut extra, &st.lids, &self.wb);
                 if !extra.is_empty() {
                     st.keys = pk;
@@ -2378,10 +2516,11 @@ impl DocState {
             for sh in self.wb.sheets.iter() {
                 sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
+            let inv = inverse_of(&self.wb, &ops, &st.last, &st.keys, &then_keys);
             st.client.local_edit(ops);
             st.last = self.wb.clone();
             st.edits += 1;
-            st.last_inv = Some(Inverse::Lines);
+            st.last_inv = Some(inv.then(st.last_inv.take()));
             return;
         }
         // Sheets without an id (new, or a copy: a copy is given id 0 by its command) get one.
@@ -2400,7 +2539,21 @@ impl DocState {
         if !Arc::ptr_eq(&st.last, &self.wb) {
             let before = st.last.clone();
             let mut renum = Vec::new();
+            let fresh = st.next_id.peek();
+            let then_keys = st.keys.clone();
             let mut ops = diff_objects(&st.last, &self.wb, &mut st.keys, &mut st.next_id, &mut renum);
+            follow_keys(st, &ops, fresh);
+            // An undo or redo just applied: the keys it gave objects are the ones this edit gives
+            // them now (the steps below name them so).
+            if let Some(applied) = st.applied.take() {
+                let mut alias = HashMap::new();
+                for (sk, ks) in &st.keys {
+                    if let Some(a) = applied.get(sk).filter(|a| a.len() == ks.len()) {
+                        alias.extend(a.iter().zip(ks).filter(|(a, k)| a != k).map(|(a, k)| ((sk.0, sk.1, *a), *k)));
+                    }
+                }
+                rename_keys(st, &alias);
+            }
             fill_ends(&mut ops, &st.lids, &self.wb);
             note_local(&mut st.anchors, &ops);
             let mut sized: Vec<SheetId> = ops.iter().filter_map(sized_sheet).collect();
@@ -2427,19 +2580,12 @@ impl DocState {
             }
             st.last = self.wb.clone();
             if !ops.is_empty() {
-                // What takes it back: the change from now to before (objects it removed come back
-                // under new keys).
-                let mut renum = Vec::new();
-                let here = sheet_ids(&self.wb);
-                let mut keys: Keys = st.keys.iter().filter(|((sh, _), _)| here.contains(sh)).map(|(k, v)| (*k, v.clone())).collect();
-                // Objects it brings back get keys of their own (no lease is used up; what is sent
-                // when it is taken back is collected then, under leased keys).
-                let mut scratch = Lease::new(UNDO_KEYS, 1 << 32);
-                let inv = diff_objects(&self.wb, &before, &mut keys, &mut scratch, &mut renum);
+                let inv = inverse_of(&self.wb, &[], &before, &st.keys, &then_keys);
                 st.edits += 1;
-                // A sheet that was deleted cannot come back under its id yet: like a line edit.
-                let back = inv.iter().any(|o| matches!(o, Op::SheetAdd { .. }));
-                st.last_inv = Some(if renum.is_empty() && !back { Inverse::Ops(inv) } else { Inverse::Lines });
+                st.last_inv = Some(inv.then(st.last_inv.take()));
+            } else if st.last_inv.is_none() {
+                // The command wrote what was there.
+                st.last_inv = Some(Inverse::Ops(Vec::new()));
             }
             st.client.local_edit(ops);
         }
@@ -2451,17 +2597,19 @@ impl DocState {
         let Some(st) = self.sync.as_mut() else { return };
         let inv = st.last_inv.take();
         match (st.replaying.take(), inv) {
-            (Some(undo), Some(Inverse::Ops(inv))) => {
-                let step = Step { inv, edit: st.edits };
-                if undo { st.hist_redo.push(step) } else { st.hist.push(step) }
-            }
-            // A line edit cannot be taken back yet: the steps before it go too.
-            (_, Some(Inverse::Lines)) => {
+            // An edit that cannot be taken back: the steps before it go too.
+            (_, Some(Inverse::None)) => {
                 st.hist.clear();
                 st.hist_redo.clear();
             }
+            // (A step that changed nothing is a step too, as without others.)
+            (Some(undo), inv) => {
+                let inv = if let Some(Inverse::Ops(inv)) = inv { inv } else { Vec::new() };
+                let step = Step { quiet: inv.is_empty(), inv, edit: st.edits };
+                if undo { st.hist_redo.push(step) } else { st.hist.push(step) }
+            }
             (None, Some(Inverse::Ops(inv))) if undoable => {
-                st.hist.push(Step { inv, edit: st.edits });
+                st.hist.push(Step { quiet: inv.is_empty(), inv, edit: st.edits });
                 if st.hist.len() > crate::UNDO_LIMIT {
                     st.hist.remove(0);
                 }
@@ -2476,27 +2624,31 @@ impl DocState {
         self.sync.as_ref().is_some_and(|st| !if redo { &st.hist_redo } else { &st.hist }.is_empty())
     }
 
-    /// Takes back my last edit (`redo`: makes the last one taken back again), leaving what others
-    /// changed since as they left it: a cell or setting someone else wrote after me stays theirs.
-    /// The change goes out as an edit of mine (the command that runs this collects it).
-    pub(crate) fn sync_undo(&mut self, redo: bool) -> bool {
-        let Some(mut st) = self.sync.take() else { return false };
-        let step = if redo { st.hist_redo.pop() } else { st.hist.pop() };
-        let Some(step) = step else {
-            self.sync = Some(st);
-            return false;
-        };
-        if step.inv.is_empty() {
+    /// The ops that take back my last edit (`redo`: make the last one taken back again), as they
+    /// apply now: they leave what others changed since as they left it (a cell or setting someone
+    /// else wrote after me stays theirs). `None` when there is none; empty when nothing of it is
+    /// left (the person is told). The command running them collects what they change as an edit
+    /// of mine (see [`crate::cmd::sync_run_inverse`]).
+    pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Vec<Op>> {
+        let st = self.sync.as_mut()?;
+        let step = if redo { st.hist_redo.pop() } else { st.hist.pop() }?;
+        if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
-        } else {
-            st.replaying = Some(!redo);
-            let mut keys = st.keys.clone();
-            let none = HashSet::new();
-            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None);
-            apply_to_doc(self, &step.inv, &mut keys, None, None, &mut gate, true, 0);
         }
+        st.replaying = Some(!redo);
+        Some(step.inv)
+    }
+
+    /// Applies ops of an undo step that are not line edits (see [`Self::sync_undo_take`]).
+    pub(crate) fn sync_apply_inverse(&mut self, ops: &[Op]) {
+        let Some(st) = self.sync.take() else { return };
+        let mut keys = st.keys.clone();
+        let none = HashSet::new();
+        let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None);
+        apply_to_doc(self, ops, &mut keys, None, None, &mut gate, true, 0);
+        let mut st = st;
+        st.applied = Some(keys);
         self.sync = Some(st);
-        true
     }
 
     /// Forgets the undo history (the document was opened again under it).
