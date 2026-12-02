@@ -1438,6 +1438,10 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "this page is view-only" => "이 페이지는 보기 전용입니다",
         "the document's ids are too far ahead for the server to give out more" => "문서의 번호가 서버가 내줄 수 있는 범위보다 너무 앞서 있습니다",
         "the server gave ids that the document already uses" => "서버가 준 번호를 문서가 이미 쓰고 있습니다",
+        // The engine's notices about an edit of mine (`gridcraft_engine::sync`; its own wording).
+        "Not undone: someone else has already changed that edit." => "되돌릴 편집을 다른 사람이 이미 바꿔 되돌리지 않았습니다",
+        "Not merged: it overlaps an area someone else merged first." => "다른 사람이 먼저 병합한 영역과 겹쳐 병합하지 않았습니다",
+        "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "다른 사람이 동시에 줄을 넣어 시트 끝의 값이 시트 밖으로 밀려 빠졌습니다",
         _ => return None,
     })
 }

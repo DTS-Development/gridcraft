@@ -635,10 +635,9 @@ impl SheetApp {
                 log::warn!("sync: an edit of someone else was turned down: {r}");
             }
             let notices = d.sync_take_notices();
-            // Each says what became of an edit of mine (a merge that lost, a change pushed off);
-            // the engine writes them for the user.
+            // Each says what became of an edit of mine (a merge that lost, a change pushed off).
             if let Some(n) = notices.last() {
-                self.toast = Some((n.clone(), crate::now_ms()));
+                self.toast = Some((self.ui.language.tr_exact(notice_text(n)).to_string(), crate::now_ms()));
             }
         }
         self.relock();
@@ -722,6 +721,19 @@ impl SheetApp {
             }
         }
         self.host_sync.opened.push_back(uid);
+    }
+}
+
+/// The interface text of an engine notice: the engine writes them in Korean, the notice is known
+/// by that text (its constant) and shown in the interface language. One it does not know yet
+/// comes as the engine wrote it.
+fn notice_text(n: &str) -> &str {
+    use gridcraft_engine::sync::{MERGE_DROPPED, PUSHED_OFF, UNDO_NOTHING};
+    match n {
+        UNDO_NOTHING => "Not undone: someone else has already changed that edit.",
+        MERGE_DROPPED => "Not merged: it overlaps an area someone else merged first.",
+        PUSHED_OFF => "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it.",
+        other => other,
     }
 }
 
@@ -1294,7 +1306,13 @@ mod tests {
         b.toast = None;
         b.pump_sync();
         let toast = b.toast.as_ref().map(|t| t.0.clone());
-        assert_eq!(toast.as_deref(), Some(gridcraft_engine::sync::MERGE_DROPPED));
+        assert_eq!(toast.as_deref(), Some("Not merged: it overlaps an area someone else merged first."), "in the interface language");
+        // In Korean: the engine's own words. Each notice the engine has is known here.
+        assert_eq!(crate::i18n::Language::Ko.tr_exact(notice_text(gridcraft_engine::sync::MERGE_DROPPED)), gridcraft_engine::sync::MERGE_DROPPED);
+        for n in [gridcraft_engine::sync::UNDO_NOTHING, gridcraft_engine::sync::MERGE_DROPPED, gridcraft_engine::sync::PUSHED_OFF] {
+            assert_ne!(notice_text(n), n);
+            assert_eq!(crate::i18n::Language::Ko.tr_exact(notice_text(n)), n);
+        }
     }
 
     /// A change that waits for picture bytes the host never sends: past [`BLOB_WAIT_MS`] the page
