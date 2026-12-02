@@ -1523,7 +1523,6 @@ fn a_chart_put_in_while_lines_under_it_change_size_or_come_in_is_the_same_everyw
 }
 
 #[test]
-#[ignore = "resize and delete of one line under a chart cross: the order is lost on the side that deleted it (12-01, waiting on team lead)"]
 fn a_column_under_a_chart_widened_and_deleted_at_once_leaves_one_size() {
     for order in 0..2 {
         let mut room = Room::new(2);

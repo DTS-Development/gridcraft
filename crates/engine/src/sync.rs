@@ -764,11 +764,6 @@ fn reorder(wb: &mut Workbook, order: &[SheetId]) {
     wb.sheets.sort_by_key(|s| order.iter().position(|x| *x == s.sync_id).unwrap_or(usize::MAX));
 }
 
-/// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
-/// the same code the commands use. One calculation for the whole slice.
-/// One sheet's `kind` objects worked out again from their anchors on `lids`: the numbers, which
-/// ones are hidden and which come back.
-/// Returns whether the sheet's list changed.
 /// A floating object sized by its cells that came with its author's line sizes gets the size its
 /// author gave it (see [`sync_anchor::author_size`]), and its far corner is set again from that.
 fn fit_to_author(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, si: usize, (kind, key): (ObjKind, u64), (author, sizes): (&Json, &[(u64, u32)])) {
@@ -807,6 +802,11 @@ fn refit_sheets(wb: &Workbook, sheets: &[SheetId], an: &mut Anchors, keys: &mut 
     }
 }
 
+/// Applies `ops` to a document: registers directly; `Lines`, renames and the sheet list through
+/// the same code the commands use. One calculation for the whole slice.
+/// One sheet's `kind` objects worked out again from their anchors on `lids`: the numbers, which
+/// ones are hidden and which come back.
+/// Returns whether the sheet's list changed.
 fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
     settle_kind_wb(&mut d.wb, keys, lids, an, conf, si, kind)
 }
@@ -874,6 +874,70 @@ fn lids_same(a: &Lids, b: &Lids) -> bool {
         .chain(b.keys())
         .filter(|k| k.0 != FALLBACK)
         .all(|k| a.get(k).cloned().unwrap_or_else(|| initial(k)).same_lines(&b.get(k).cloned().unwrap_or_else(|| initial(k))))
+}
+
+/// The sheet an op can move a floating object on or change a line size of (none for the others).
+fn float_sheet(op: &Op) -> Option<SheetId> {
+    match op {
+        Op::Lines { s, .. } => Some(*s),
+        Op::Obj { s, kind, .. } if sync_anchor::is_float_kind(*kind) => Some(*s),
+        _ => sized_sheet(op),
+    }
+}
+
+/// The floating objects sized by their cells, on the sheets that both my unconfirmed edits
+/// (`moved`, as they were before the entry and after) and the ops just confirmed (`incoming`)
+/// move them on, get the anchors my edits give them on top of
+/// the confirmed ones: my edits replayed on a copy of the confirmed model, as each client works it
+/// out from the confirmed state and its own edits alone (see [`replay_lids`]). Returns whether the
+/// local objects changed.
+fn replay_floats(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved: Vec<SheetId>) -> bool {
+    let pending = st.client.pending();
+    let sized = |an: &Anchors, s: SheetId| an.recs.iter().any(|(rk, r)| rk.0 == s && r.hidden.is_none() && r.float.is_some_and(|f| f.2));
+    let mut sheets: Vec<SheetId> = moved
+        .into_iter()
+        .filter(|s| incoming.iter().any(|o| float_sheet(o) == Some(*s)) && (sized(&st.anchors, *s) || sized(&st.canchors, *s)))
+        .collect();
+    if sheets.is_empty() {
+        return false;
+    }
+    sheets.sort_unstable();
+    sheets.dedup();
+    // The copy needs no calculation state or history (the cells it moves are thrown away).
+    let calc = std::mem::take(&mut st.confirmed.calc);
+    let (undo, redo) = (std::mem::take(&mut st.confirmed.undo), std::mem::take(&mut st.confirmed.redo));
+    let mut scratch = (*st.confirmed).clone();
+    st.confirmed.calc = calc;
+    st.confirmed.undo = undo;
+    st.confirmed.redo = redo;
+    let ops: Vec<Op> = pending.iter().filter(|o| o.is_list() || float_sheet(o).is_some()).cloned().collect();
+    let (mut keys, mut lids, mut an) = (st.ckeys.clone(), st.clids.clone(), st.canchors.clone());
+    let none = std::collections::HashSet::new();
+    let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
+    apply_to_doc(&mut scratch, &ops, &mut keys, Some(&mut lids), Some(&mut an), &mut gate, false, 0);
+    debug_assert!(lids_same(&lids, &st.lids), "the replayed id lists differ from the local ones");
+    let mut touched = false;
+    for (rk, r) in an.recs.iter().filter(|(rk, r)| sheets.contains(&rk.0) && sync_anchor::is_float_kind(rk.1) && r.float.is_some()) {
+        if let Some(l) = st.anchors.recs.get_mut(rk)
+            && (l.parts != r.parts || l.float != r.float)
+        {
+            l.parts.clone_from(&r.parts);
+            l.float = r.float;
+            touched = true;
+        }
+    }
+    if !touched {
+        return false;
+    }
+    let mut changed = false;
+    for si in 0..d.wb.sheets.len() {
+        if sheets.contains(&d.wb.sheets[si].sync_id) {
+            for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_float_kind(*k)) {
+                changed |= settle_kind(d, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), si, kind);
+            }
+        }
+    }
+    changed
 }
 
 /// The id lists of the local model: the confirmed lists with my unconfirmed line edits put on them
@@ -1630,6 +1694,9 @@ impl DocState {
                     &emptied
                 }
             };
+            // The sheets my unconfirmed edits move floating objects on (before the entry is
+            // transformed over them: one it drops still moved them here).
+            let mut moved: Vec<SheetId> = st.client.pending().iter().filter_map(float_sheet).collect();
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {
@@ -1711,6 +1778,13 @@ impl DocState {
                 {
                     changed = true;
                 }
+            }
+            // A floating object sized by its cells: a resize keeps its size and a line edit sizes it
+            // from its far corner, so the two do not commute. Its local anchors are the confirmed
+            // ones with my unconfirmed edits replayed on them (as the server will order them).
+            moved.extend(st.client.pending().iter().filter_map(float_sheet));
+            if replay_floats(self, &mut st, &got.confirmed, moved) {
+                changed = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
             structural |=
