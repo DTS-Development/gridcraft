@@ -150,7 +150,7 @@ impl Default for ViewOptions {
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-const UNDO_LIMIT: usize = 100;
+pub(crate) const UNDO_LIMIT: usize = 100;
 
 impl DocState {
     pub fn new(mut wb: Workbook, path: Option<String>, title: String) -> DocState {
@@ -412,6 +412,8 @@ impl Session {
         // Simultaneous editing: what was edited before this command is found (and sent) before it.
         if let Some(d) = self.active_mut() {
             d.sync_collect();
+            // (An edit made outside a command is not a step of the undo history.)
+            d.sync_record(false);
         }
         let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
@@ -459,6 +461,7 @@ impl Session {
             && let Some(d) = self.active_mut()
         {
             d.sync_collect();
+            d.sync_record(spec.undoable);
         }
         result
     }

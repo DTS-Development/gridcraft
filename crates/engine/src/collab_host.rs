@@ -128,9 +128,9 @@ impl DocState {
             st.last = self.wb.clone();
             st.client.local_edit(kept);
         }
-        // TODO(ppm/sim-edit merge): self.sync_clear_history() here — undo steps made before the
-        // reset would take back edits of the old copy.
         self.sync = Some(st);
+        // Undo steps made before the reset would take back edits of the old copy.
+        self.sync_clear_history();
         Ok(lost)
     }
 

@@ -15,10 +15,9 @@
 //! Pictures above [`BLOB_INLINE_MAX`] travel on the blob channel: in the ops their `data` is
 //! `blob:<sha256>` and the change lists the hashes in `data.blobs`.
 //!
-//! Undo: the engine refuses `edit.undo`/`edit.redo` while syncing (`cmd::not_syncing`: snapshot undo
-//! would take back the others' edits). An undo of one's own edits goes in there once the engine can
-//! invert a local batch; nothing on this side changes for it, since an undo is then an edit like any
-//! other and leaves through [`SheetApp::pump_sync`].
+//! Undo: while syncing, `edit.undo`/`edit.redo` take back only my own edits (the engine's sync
+//! history); an undo is an edit like any other and leaves through [`SheetApp::pump_sync`]. What
+//! could not be taken back comes as a notice. A reset clears that history.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -1259,6 +1258,24 @@ mod tests {
         assert_eq!(places, ["0:C5:D6", "0:B8"]);
         // Mine too.
         assert_eq!(a.session.active().unwrap().selection.a1(), "E5");
+    }
+
+    /// Undo takes back my edit and sends that like any edit; the others' edits stay.
+    #[test]
+    fn undo_takes_back_only_my_edit_and_sends_it() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        set(&mut a, "A1", "mine");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        set(&mut b, "B1", "theirs");
+        let t = sent(&mut b, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(2, &t, false));
+        a.pump_sync();
+        a.run("edit.undo", json!({})).unwrap();
+        a.pump_sync();
+        assert_eq!((shown(&a, "A1"), shown(&a, "B1")), (String::new(), "theirs".to_string()));
+        assert_eq!(sent(&mut a, "collab-changed").len(), 1);
     }
 
     /// What the engine tells about an edit of mine (here a merge that lost to an overlapping one
