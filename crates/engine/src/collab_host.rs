@@ -1,8 +1,17 @@
-//! What the host bridge needs of the ordered-stream client beyond [`crate::sync`]'s own calls: the
-//! batch on its way (to match a refusal against it), sending it again after a `stale` refusal, and
-//! the server's floor. Thin passes to [`craft_collab_ot::client::SyncClient`]; nothing when not syncing.
+//! What the host bridge needs beyond [`crate::sync`]'s own calls: the batch on its way (to match a
+//! refusal against it), sending it again after a `stale` refusal, the server's floor, the largest
+//! id a saved copy uses (`minFrom` of a lease), and carrying the unconfirmed edits over a reset
+//! (the host reopened the room's saved copy).
+
+use std::collections::HashSet;
+
+use serde_json::Value as Json;
+
+use gridcraft_core::{CellRef, RangeRef};
 
 use crate::DocState;
+use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, replay_lids};
+use crate::sync_obj::{self, ObjEdit};
 
 impl DocState {
     /// The seq of my batch on its way to the server, if one is.
@@ -29,5 +38,419 @@ impl DocState {
         if let Some(st) = self.sync.as_mut() {
             st.client.welcome_floor(floor);
         }
+    }
+
+    /// Holds places (a sheet index and a range, as the others' cursors give them) by the ids of
+    /// their sheet and edge lines, so that [`Self::sync_find_places`] finds them again after the
+    /// others' edits: a row put in above moves them down, as a caret moves in a text. `None` when
+    /// not syncing.
+    pub fn sync_hold_places(&mut self, places: &[(usize, RangeRef)]) -> Option<HeldPlaces> {
+        self.sync_collect();
+        let st = self.sync.as_mut()?;
+        let held = places
+            .iter()
+            .map(|&(i, r)| {
+                let s = self.wb.sheets.get(i)?.sync_id;
+                let mut at = |rows: bool, pos: u32| lids_for(&mut st.lids, s, rows).id_at(pos);
+                Some(HeldPlace { s, ids: [at(true, r.start.row), at(false, r.start.col), at(true, r.end.row), at(false, r.end.col)], range: r })
+            })
+            .collect();
+        Some(HeldPlaces(held))
+    }
+
+    /// Where the places held by [`Self::sync_hold_places`] are now, in order: `None` for one whose
+    /// sheet is gone. A range whose lines were all deleted shrinks to the line after them; a line
+    /// without an id (past the ones any edit reached) keeps its number.
+    pub fn sync_find_places(&mut self, held: HeldPlaces) -> Vec<Option<(usize, RangeRef)>> {
+        self.sync_collect();
+        let Some(st) = self.sync.as_mut() else { return vec![None; held.0.len()] };
+        held.0
+            .into_iter()
+            .map(|h| {
+                let h = h?;
+                let i = self.wb.sheets.iter().position(|x| x.sync_id == h.s)?;
+                let mut now = |rows: bool, id: Option<u64>, old: u32, end: bool| {
+                    let Some((pos, alive)) = id.and_then(|id| lids_for(&mut st.lids, h.s, rows).rank(id)) else { return old };
+                    // A dead line's rank is the next alive line: the end of a range steps back to the one before.
+                    if end && !alive { pos.saturating_sub(1) } else { pos }
+                };
+                let (r1, c1) = (now(true, h.ids[0], h.range.start.row, false), now(false, h.ids[1], h.range.start.col, false));
+                let (r2, c2) = (now(true, h.ids[2], h.range.end.row, true), now(false, h.ids[3], h.range.end.col, true));
+                let start = CellRef { row: r1, col: c1 };
+                let end = CellRef { row: r2.max(r1), col: c2.max(c1) };
+                Some((i, RangeRef { start, end }))
+            })
+            .collect()
+    }
+
+    /// Takes my unconfirmed edits out (and what they were made on) before the workbook is closed
+    /// for a reset; [`Self::sync_reapply`] lays them on the reopened saved copy. `None` when not syncing.
+    pub fn sync_take_unconfirmed(&mut self) -> Option<Unconfirmed> {
+        self.sync_collect();
+        let st = self.sync.as_ref()?;
+        Some(Unconfirmed { ops: st.client.pending(), clids: st.clids.clone() })
+    }
+
+    /// After a reset (the saved copy reopened and joined): lays the edits [`Self::sync_take_unconfirmed`]
+    /// took on it as my own unconfirmed edits, so the next take sends them. The lines they name are
+    /// found again by their ids, so a row the others put in meanwhile moves my cells down with it.
+    /// An edit already in the saved copy (confirmed before the reset) is not laid twice. Returns how
+    /// many edits could not be kept (their sheet or lines are gone).
+    pub fn sync_reapply(&mut self, u: Unconfirmed) -> Result<usize, String> {
+        self.sync_collect();
+        let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
+        let seen = st.client.rev();
+        let mut sheets: HashSet<SheetId> = self.wb.sheets.iter().map(|s| s.sync_id).collect();
+        // The lines as each edit saw them (the old saved state with my edits before it), and as
+        // they are here (the new one with the edits kept so far).
+        let (mut old, mut new) = (u.clids, st.clids.clone());
+        let (mut kept, mut lost) = (Vec::new(), 0);
+        for op in u.ops {
+            match rebase(&op, &mut old, &mut new, &mut sheets, seen) {
+                Some(ops) => {
+                    new = replay_lids(&new, &ops);
+                    kept.extend(ops);
+                }
+                None => lost += 1,
+            }
+            old = replay_lids(&old, std::slice::from_ref(&op));
+        }
+        if !kept.is_empty() {
+            let own: HashSet<u64> = kept
+                .iter()
+                .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
+                .collect();
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
+            apply_to_doc(self, &kept, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, seen);
+            // The local lists are the confirmed ones with my unconfirmed line edits on them (as
+            // `sync_apply` keeps them), and the next diff starts from here.
+            st.lids = replay_lids(&st.clids, &kept);
+            st.last = self.wb.clone();
+            st.client.local_edit(kept);
+        }
+        // TODO(ppm/sim-edit merge): self.sync_clear_history() here — undo steps made before the
+        // reset would take back edits of the old copy.
+        self.sync = Some(st);
+        Ok(lost)
+    }
+
+    /// The largest id from a lease that a saved copy uses (sheets, object keys, line edits and
+    /// their authors): a lease for it must start above (`minFrom`). Without `meta` (a fresh
+    /// workbook) the sheets are numbered `1..=sheets`.
+    pub fn sync_max_id(meta: Option<&str>, sheets: usize) -> u64 {
+        let Some(m) = meta.and_then(|m| serde_json::from_str::<Json>(m).ok()) else { return sheets as u64 };
+        let list = |k: &str| m.get(k).and_then(Json::as_array).cloned().unwrap_or_default();
+        let num = |v: Option<&Json>| v.and_then(Json::as_u64).unwrap_or(0);
+        let mut top = list("sheets").iter().map(|v| num(Some(v))).max().unwrap_or(0).max(sheets as u64);
+        // Object keys: the ones with the top bit are worked out from the sheet, not leased.
+        for e in list("keys").iter().chain(list("order").iter()) {
+            for k in e.get(2).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_u64) {
+                if k >> 63 == 0 {
+                    top = top.max(k);
+                }
+            }
+        }
+        // Lines: a leased insert's ids are `1 << 63 | id << 22 | i`; each run records who put it
+        // in and deleted it with their own count.
+        for e in list("lids") {
+            for r in e.get(2).and_then(|l| l.get("runs")).and_then(Json::as_array).into_iter().flatten() {
+                let id = num(r.get("id"));
+                if id >> 63 == 1 {
+                    top = top.max((id & !(1 << 63)) >> 22);
+                }
+                for st in [r.get("ins"), r.get("death")].into_iter().flatten() {
+                    top = top.max(num(st.get("by"))).max(num(st.get("n")));
+                }
+            }
+        }
+        top
+    }
+}
+
+/// Places held by their line ids (see [`DocState::sync_hold_places`]).
+pub struct HeldPlaces(Vec<Option<HeldPlace>>);
+
+struct HeldPlace {
+    s: SheetId,
+    /// The ids of the first row, first column, last row and last column.
+    ids: [Option<u64>; 4],
+    range: RangeRef,
+}
+
+/// My unconfirmed edits, taken out for a reset (see [`DocState::sync_take_unconfirmed`]).
+#[derive(Clone, Debug)]
+pub struct Unconfirmed {
+    ops: Vec<Op>,
+    /// The confirmed line ids they were made on.
+    clids: Lids,
+}
+
+impl Unconfirmed {
+    /// How many edits.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// One unconfirmed edit moved from the lines it saw (`old`) to the ones here (`new`): what to lay,
+/// possibly nothing (it is in the saved copy already), or `None` when it is lost. `sheets` are the
+/// sheets here, kept up to date with the sheet edits laid. `seen` is the saved copy's revision.
+fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>, seen: u64) -> Option<Vec<Op>> {
+    // Where the line at `pos` (as the edit saw it) is now.
+    let at = |old: &mut Lids, new: &mut Lids, s: SheetId, rows: bool, pos: u32| -> Option<u32> {
+        let id = lids_for(old, s, rows).id_at(pos)?;
+        match lids_for(new, s, rows).rank(id)? {
+            (p, true) => Some(p),
+            _ => None,
+        }
+    };
+    let live = |s: &SheetId| sheets.contains(s);
+    Some(match op {
+        Op::Cells { s, items } if live(s) => {
+            let moved: Vec<_> = items
+                .iter()
+                .filter_map(|(r, c, cell)| Some((at(old, new, *s, true, *r)?, at(old, new, *s, false, *c)?, cell.clone())))
+                .collect();
+            if moved.len() < items.len() {
+                return None;
+            }
+            vec![Op::Cells { s: *s, items: moved }]
+        }
+        Op::Row { s, i, line } if live(s) => vec![Op::Row { s: *s, i: at(old, new, *s, true, *i)?, line: line.clone() }],
+        Op::Col { s, i, line } if live(s) => vec![Op::Col { s: *s, i: at(old, new, *s, false, *i)?, line: line.clone() }],
+        Op::Lines { s, rows, count, insert: true, ids, .. } if live(s) => {
+            let l = lids_for(new, *s, *rows);
+            if ids.base == 0 {
+                return None;
+            }
+            if l.rank(ids.base).is_some() {
+                // In the saved copy already: the server had confirmed it.
+                return Some(Vec::new());
+            }
+            // Right behind the line the author saw before the new ones, else in front of the one after.
+            let pos = match (ids.after, ids.before) {
+                (0, 0) => 0,
+                (0, b) => l.rank(b)?.0,
+                (a, _) => match l.rank(a)? {
+                    (p, true) => p + 1,
+                    (p, false) => p,
+                },
+            };
+            let ids = LineRef { seen, ..ids.clone() };
+            vec![Op::Lines { s: *s, rows: *rows, at: pos, count: *count, insert: true, holes: Vec::new(), ids }]
+        }
+        Op::Lines { s, rows, insert: false, ids, .. } if live(s) => {
+            // The lines it deletes that stand here, as runs of positions (from the bottom up, so
+            // each delete leaves the places of the next one alone). Lines gone already stay gone.
+            let l = lids_for(new, *s, *rows);
+            let mut alive: Vec<(u32, u64)> = Vec::new();
+            for &(first, len) in &ids.del {
+                for id in (0..u64::from(len)).map(|k| first + k) {
+                    match l.rank(id) {
+                        Some((p, true)) => alive.push((p, id)),
+                        Some((_, false)) => {}
+                        None => return None,
+                    }
+                }
+            }
+            alive.sort_unstable();
+            let mut runs: Vec<(u32, Vec<(u64, u32)>, u32)> = Vec::new();
+            for (p, id) in alive {
+                match runs.last_mut() {
+                    Some((start, del, count)) if *start + *count == p => {
+                        match del.last_mut() {
+                            Some((f, n)) if *f + u64::from(*n) == id => *n += 1,
+                            _ => del.push((id, 1)),
+                        }
+                        *count += 1;
+                    }
+                    _ => runs.push((p, vec![(id, 1)], 1)),
+                }
+            }
+            runs.into_iter()
+                .rev()
+                .map(|(at, del, count)| Op::Lines {
+                    s: *s,
+                    rows: *rows,
+                    at,
+                    count,
+                    insert: false,
+                    holes: Vec::new(),
+                    ids: LineRef { del, seen, ..ids.clone() },
+                })
+                .collect()
+        }
+        Op::Prop { s, .. } | Op::Obj { s, .. } if live(s) => vec![op.clone()],
+        Op::SheetAdd { id, .. } => {
+            if !sheets.insert(*id) {
+                // In the saved copy already.
+                return Some(Vec::new());
+            }
+            vec![op.clone()]
+        }
+        Op::SheetDelete { id } => {
+            if !sheets.remove(id) {
+                return Some(Vec::new());
+            }
+            vec![op.clone()]
+        }
+        Op::SheetMove { id, .. } if live(id) => vec![op.clone()],
+        Op::Name { .. } | Op::Book { .. } | Op::CellStyle { .. } => vec![op.clone()],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_collab_ot::client::{Batch, Entry};
+    use gridcraft_core::CellRef;
+    use serde_json::json;
+
+    use crate::sync::Op;
+    use crate::{DocState, Session};
+
+    /// A server that only orders batches, and the pages that send them.
+    #[derive(Default)]
+    struct Server {
+        log: Vec<(usize, u64, Vec<Op>)>,
+    }
+
+    impl Server {
+        fn submit(&mut self, from: usize, out: Vec<Batch<Op>>) {
+            self.log.extend(out.into_iter().map(|b| (from, b.base, b.ops)));
+        }
+        /// The entries after `seen` as page `i` gets them.
+        fn entries(&self, i: usize, seen: usize) -> Vec<Entry<Op>> {
+            self.log[seen..]
+                .iter()
+                .enumerate()
+                .map(|(k, (from, base, ops))| Entry { rev: (seen + k + 1) as u64, base: *base, own: *from == i, ops: ops.clone() })
+                .collect()
+        }
+    }
+
+    fn page(wb: &gridcraft_model::Workbook, from: u64) -> Session {
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb.clone(), None, "t".into()));
+        s.active_mut().unwrap().sync_enable(&[1], (from, 1000), 0, 0).unwrap();
+        s
+    }
+
+    fn book() -> gridcraft_model::Workbook {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({ "range": "A1", "values": [["a1"], ["a2"], ["a3"], ["a4"]] })).unwrap();
+        (*s.doc().unwrap().wb).clone()
+    }
+
+    fn text(s: &Session, cell: &str) -> String {
+        let wb = &s.doc().unwrap().wb;
+        crate::display::cell_text(wb, &wb.sheets[0], CellRef::parse(cell).unwrap())
+    }
+
+    fn column(s: &Session) -> Vec<String> {
+        (1..=8).map(|r| text(s, &format!("A{r}"))).collect()
+    }
+
+    /// The saved copy of `s` opened again and joined, as the host does after a reset.
+    fn reopen(s: &Session, from: u64) -> Session {
+        let (wb, meta, rev) = s.doc().unwrap().sync_snapshot().unwrap();
+        let mut r = Session::new();
+        r.add_document(DocState::new(wb, None, "t".into()));
+        r.active_mut().unwrap().sync_join(&meta, (from, 1000), rev, 0).unwrap();
+        r
+    }
+
+    /// The edits the server never confirmed are laid on the reopened copy where their lines went:
+    /// rows the others put in move them down, a line edit is laid by its ids, and an edit on a row
+    /// the others deleted is lost (and counted). The room then comes out the same everywhere.
+    #[test]
+    fn unconfirmed_edits_are_laid_on_the_reopened_copy_by_their_line_ids() {
+        let wb = book();
+        let (mut a, mut b) = (page(&wb, 1000), page(&wb, 5000));
+        let mut server = Server::default();
+        // Mine, never confirmed: a cell on row 3, a row put in above row 2, a cell on row 4.
+        a.execute("cell.set", json!({ "cell": "B3", "input": "mine" })).unwrap();
+        a.execute("home.insertRows", json!({ "rows": "2:2" })).unwrap();
+        a.execute("cell.set", json!({ "cell": "B5", "input": "on a4" })).unwrap();
+        a.execute("cell.set", json!({ "cell": "B2", "input": "new row" })).unwrap();
+        // Theirs, confirmed: two rows on top, and row 4 (a4) gone.
+        b.execute("home.deleteRows", json!({ "rows": "4:4" })).unwrap();
+        b.execute("home.insertRows", json!({ "rows": "1:2" })).unwrap();
+        b.execute("cell.set", json!({ "cell": "A1", "input": "theirs" })).unwrap();
+        server.submit(1, b.active_mut().unwrap().sync_take_local());
+        let got = server.entries(1, 0);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        server.submit(1, b.active_mut().unwrap().sync_take_local());
+        let got = server.entries(1, 1);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        assert_eq!(b.doc().unwrap().sync_pending(), 0);
+        assert_eq!(column(&b), ["theirs", "", "a1", "a2", "a3", "", "", ""]);
+
+        let u = a.active_mut().unwrap().sync_take_unconfirmed().unwrap();
+        assert_eq!(u.len(), 4);
+        let mut a = reopen(&b, 2000);
+        let lost = a.active_mut().unwrap().sync_reapply(u).unwrap();
+        assert_eq!(lost, 1, "the cell on the deleted row");
+        assert_eq!(column(&a), ["theirs", "", "a1", "", "a2", "a3", "", ""], "my row went in above a2");
+        assert_eq!((text(&a, "B4"), text(&a, "B6")), ("new row".into(), "mine".into()));
+        assert!(a.doc().unwrap().is_dirty(), "the laid edits are unsaved");
+        assert_eq!(crate::sync::ID_MISMATCH_HERE.with(|c| c.get()), 0, "the ids and the positions agree");
+
+        // They go out and every page ends the same.
+        let seen = server.log.len();
+        server.submit(0, a.active_mut().unwrap().sync_take_local());
+        assert_eq!(server.log.len(), seen + 1, "one batch");
+        let got = server.entries(0, seen);
+        a.active_mut().unwrap().sync_apply(&got).unwrap();
+        let got = server.entries(1, seen);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        assert_eq!(a.doc().unwrap().sync_pending(), 0);
+        for s in [&a, &b] {
+            assert_eq!(column(s), ["theirs", "", "a1", "", "a2", "a3", "", ""]);
+            assert_eq!((text(s, "B4"), text(s, "B6")), ("new row".into(), "mine".into()));
+        }
+    }
+
+    /// An edit the server had confirmed just before the reset is in the saved copy: not laid twice.
+    #[test]
+    fn an_edit_in_the_saved_copy_is_not_laid_again() {
+        let wb = book();
+        let mut a = page(&wb, 1000);
+        let mut server = Server::default();
+        a.execute("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        a.execute("cell.set", json!({ "cell": "A1", "input": "top" })).unwrap();
+        server.submit(0, a.active_mut().unwrap().sync_take_local());
+        // Confirmed, but the page never heard: the copy the server saved has it.
+        let mut saved = page(&wb, 9000);
+        let got = server.entries(1, 0);
+        saved.active_mut().unwrap().sync_apply(&got).unwrap();
+        let u = a.active_mut().unwrap().sync_take_unconfirmed().unwrap();
+        let mut a = reopen(&saved, 2000);
+        assert_eq!(a.active_mut().unwrap().sync_reapply(u).unwrap(), 0);
+        assert_eq!(column(&a)[..3], ["top", "a1", "a2"], "one new row, not two");
+    }
+
+    /// `minFrom`: above every leased id the saved copy holds (sheets, keys, lines).
+    #[test]
+    fn the_largest_id_of_a_saved_copy() {
+        assert_eq!(DocState::sync_max_id(None, 3), 3, "a fresh workbook: sheets 1..=3");
+        let wb = book();
+        let mut a = page(&wb, 70_000);
+        let mut server = Server::default();
+        a.execute("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        a.execute("home.mergeCells", json!({ "range": "C1:D2" })).unwrap();
+        a.execute("home.insertSheet", json!({})).unwrap();
+        server.submit(0, a.active_mut().unwrap().sync_take_local());
+        let got = server.entries(0, 0);
+        a.active_mut().unwrap().sync_apply(&got).unwrap();
+        let (_, meta, _) = a.doc().unwrap().sync_snapshot().unwrap();
+        let top = DocState::sync_max_id(Some(&meta), 2);
+        assert!((70_000..71_000).contains(&top), "{top}");
+        assert!(top >= 70_002, "three ids handed out: {top}");
     }
 }

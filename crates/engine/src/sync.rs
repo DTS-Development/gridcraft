@@ -416,7 +416,7 @@ pub struct SyncState {
     /// The server's state as of the last entry applied: what a saved copy is made from.
     confirmed: Box<DocState>,
     /// The local workbook as of the last diff: the base of the next one.
-    last: Arc<Workbook>,
+    pub(crate) last: Arc<Workbook>,
     /// Structural ops the commands that just ran report (see [`DocState::sync_log_lines`]).
     struct_log: Vec<Op>,
     /// The ids this client may hand out (its leased ranges), for sheets, objects and line edits.
@@ -424,14 +424,14 @@ pub struct SyncState {
     /// Who I am in the line edits I make: the first id of my lease.
     by: u64,
     /// Keys of the objects of the local workbook and of the confirmed one.
-    keys: Keys,
-    ckeys: Keys,
+    pub(crate) keys: Keys,
+    pub(crate) ckeys: Keys,
     /// The line ids of the local workbook and of the confirmed one.
-    lids: Lids,
-    clids: Lids,
+    pub(crate) lids: Lids,
+    pub(crate) clids: Lids,
     /// The line ids the range objects stand on, local and confirmed.
-    anchors: Anchors,
-    canchors: Anchors,
+    pub(crate) anchors: Anchors,
+    pub(crate) canchors: Anchors,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
     /// Since the last idle moment, sheets were added, moved or renamed or names changed: the
@@ -1501,7 +1501,7 @@ pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
     l
 }
 
-fn apply_to_doc(
+pub(crate) fn apply_to_doc(
     d: &mut DocState,
     ops: &[Op],
     keys: &mut Keys,
