@@ -14,6 +14,11 @@
 //!
 //! Pictures above [`BLOB_INLINE_MAX`] travel on the blob channel: in the ops their `data` is
 //! `blob:<sha256>` and the change lists the hashes in `data.blobs`.
+//!
+//! Undo: the engine refuses `edit.undo`/`edit.redo` while syncing (`cmd::not_syncing`: snapshot undo
+//! would take back the others' edits). An undo of one's own edits goes in there once the engine can
+//! invert a local batch; nothing on this side changes for it, since an undo is then an edit like any
+//! other and leaves through [`SheetApp::pump_sync`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
