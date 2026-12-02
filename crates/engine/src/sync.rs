@@ -1969,11 +1969,11 @@ fn apply_to_doc(
                 if !ends.is_empty()
                     && (sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind))
                     && let (Some(an), Some(ll)) = (anchors.as_deref_mut(), lids.as_deref())
-                    && let ObjEdit::Put { item, .. } = edit
+                    && let ObjEdit::Put { item, props, .. } = edit
                     && let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s)
                 {
                     // The ranges of an object that came with ids are the ones the ids give here.
-                    sync_anchor::set_anchors(an, *s, *kind, *key, ends, Some(item));
+                    sync_anchor::set_anchors_of(an, *s, *kind, *key, ends, Some(item), props.as_deref());
                     // A merge is settled after the gate has judged it (below).
                     if !(*kind == ObjKind::Merge && matches!(edit, ObjEdit::Put { props: None, .. }) && gate.mode != sync_obj::GateMode::Off) {
                         settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, *kind);
@@ -2094,10 +2094,10 @@ fn note_local(an: &mut Anchors, ops: &[Op]) {
     for op in ops {
         if let Op::Obj { s, kind, key, edit } = op {
             sync_anchor::note_obj(an, *s, *kind, *key, edit);
-            if let ObjEdit::Put { item, ends, .. } = edit
+            if let ObjEdit::Put { item, ends, props, .. } = edit
                 && !ends.is_empty()
             {
-                sync_anchor::set_anchors(an, *s, *kind, *key, ends, Some(item));
+                sync_anchor::set_anchors_of(an, *s, *kind, *key, ends, Some(item), props.as_deref());
             }
         }
     }
