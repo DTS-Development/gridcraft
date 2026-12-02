@@ -2660,3 +2660,20 @@ fn undo_of_a_table_setting_leaves_the_one_they_changed() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// Working out how to take back a command does not use up ids: objects it would bring back get
+/// theirs only when it is taken back.
+#[test]
+fn recording_an_undo_step_uses_no_ids() {
+    let mut room = Room::new(2);
+    let left = room.clients[0].doc().sync_ids_left();
+    room.clients[0].s.execute("home.unmergeCells", json!({"range": "D3:E4"})).expect("unmerge");
+    assert_eq!(room.clients[0].doc().sync_ids_left(), left);
+    room.settle();
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(room.clients[i].doc().wb.sheets[0].merges.len(), 1, "client {i}");
+    }
+    assert_converged(&mut room, 0);
+}

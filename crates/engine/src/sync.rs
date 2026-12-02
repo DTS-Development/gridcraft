@@ -470,6 +470,10 @@ enum Inverse {
     Lines,
 }
 
+/// The keys of objects an undo step brings back, apart from the leased ones (which count up from
+/// low ids) and the initial ones (top bit set): they never reach the room.
+const UNDO_KEYS: u64 = 1 << 62;
+
 /// Told when an undo finds every change of its step changed again by others: nothing is taken back.
 pub const UNDO_NOTHING: &str = "되돌릴 편집을 다른 사람이 이미 바꿔 되돌리지 않았습니다";
 
@@ -2424,7 +2428,10 @@ impl DocState {
                 let mut renum = Vec::new();
                 let here = sheet_ids(&self.wb);
                 let mut keys: Keys = st.keys.iter().filter(|((sh, _), _)| here.contains(sh)).map(|(k, v)| (*k, v.clone())).collect();
-                let inv = diff_objects(&self.wb, &before, &mut keys, &mut st.next_id, &mut renum);
+                // Objects it brings back get keys of their own (no lease is used up; what is sent
+                // when it is taken back is collected then, under leased keys).
+                let mut scratch = Lease::new(UNDO_KEYS, 1 << 32);
+                let inv = diff_objects(&self.wb, &before, &mut keys, &mut scratch, &mut renum);
                 st.edits += 1;
                 // A sheet that was deleted cannot come back under its id yet: like a line edit.
                 let back = inv.iter().any(|o| matches!(o, Op::SheetAdd { .. }));
