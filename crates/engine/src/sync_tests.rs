@@ -2244,3 +2244,20 @@ fn a_sheet_name_two_people_give_at_once_steps_aside_from_the_confirmed_names() {
     }
     assert_converged(&mut room, 0);
 }
+
+#[test]
+fn deleting_every_row_twice_leaves_lines_to_stand_on() {
+    // A plain sheet gets new empty rows at the bottom for the deleted ones: so does the id list.
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1048576"})).expect("delete all");
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1048576"})).expect("delete all");
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+    room.clients[1].s.execute("home.mergeCells", json!({"range": "A6:B6"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+    room.clients[1].s.execute("home.mergeCells", json!({"range": "C8:D9"})).expect("merge");
+    assert_converged(&mut room, 0);
+    let (local, _) = room.clients[0].doc().sync_line_ids().expect("ids");
+    let rows = local.get(&(1, true)).expect("rows");
+    assert!(rows.id_at(gridcraft_core::MAX_ROWS - 1).is_some(), "the last row has an id");
+}

@@ -61,6 +61,8 @@ struct Run {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LineIds {
     runs: Vec<Run>,
+    /// The id of the next line put at the end for a deleted one (see [`LineIds::delete_ids`]).
+    tail: u64,
 }
 
 /// A place in the list: run, offset in it.
@@ -69,7 +71,11 @@ type Spot = (usize, u32);
 impl LineIds {
     /// Lines `first..` in their order, all alive.
     pub fn new(first: u64) -> Self {
-        LineIds { runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default() }] }
+        LineIds {
+            runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default() }],
+            // (The stand-in sheet's ids sit at the top of the range: they wrap.)
+            tail: first.wrapping_add(u64::from(AXIS_LEN)),
+        }
     }
 
     /// The alive lines in order, as runs of consecutive ids (what the positions rest on).
@@ -200,7 +206,10 @@ impl LineIds {
     }
 
     /// Marks the lines dead by the edit `by`. Ids that are not here are left alone, and so are
-    /// lines that are dead already (the first delete is the one they died of).
+    /// lines that are dead already (the first delete is the one they died of). As many new lines
+    /// as died go at the end, the way a sheet gets empty lines at the bottom, so the axis never
+    /// runs short. Their ids count on from the list's own: however the deletes are ordered, the
+    /// same lines die in all and the end is the same. (Ids are unique within a list.)
     pub fn delete_ids(&mut self, ids: &[(u64, u32)], by: Stamp) {
         // The runs of ids sorted and joined, so each run of the list is matched in one pass (an
         // id that is not here costs nothing, however long its run).
@@ -216,7 +225,8 @@ impl LineIds {
         if joined.is_empty() {
             return;
         }
-        let mut out: Vec<Run> = Vec::with_capacity(self.runs.len() + 2 * joined.len());
+        let mut out: Vec<Run> = Vec::with_capacity(self.runs.len() + 2 * joined.len() + 1);
+        let mut died = 0u32;
         for r in self.runs.drain(..) {
             let end = r.id.saturating_add(u64::from(r.len));
             let mut k = joined.partition_point(|x| x.1 <= r.id);
@@ -238,12 +248,17 @@ impl LineIds {
                     out.push(piece(at, a, false));
                 }
                 out.push(piece(a, b, true));
+                died += (b - a) as u32;
                 at = b;
                 k += 1;
             }
             if at < end {
                 out.push(piece(at, end, false));
             }
+        }
+        if died > 0 {
+            out.push(Run { id: self.tail, len: died, alive: true, ins: Stamp::default(), death: Stamp::default() });
+            self.tail = self.tail.wrapping_add(u64::from(died));
         }
         self.runs = out;
         self.compact();
