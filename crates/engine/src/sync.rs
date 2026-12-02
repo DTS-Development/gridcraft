@@ -2716,18 +2716,29 @@ fn hole_lines(at: u32, holes: &[(u32, u32)]) -> Vec<u32> {
     holes.iter().flat_map(|(off, len)| (at + off)..(at + off + len)).collect()
 }
 
+/// How many cells [`stash_holes`] keeps aside (timing in tests).
+#[cfg(test)]
+pub(crate) fn stash_len(wb: &Workbook, si: usize, rows: bool, at: u32, holes: &[(u32, u32)]) -> usize {
+    stash_holes(wb, si, rows, at, holes).cells.len()
+}
+
 fn stash_holes(wb: &Workbook, si: usize, rows: bool, at: u32, holes: &[(u32, u32)]) -> Stash {
     let mut stash = Stash { cells: Vec::new(), lines: Vec::new() };
     let Some(sh) = wb.sheets.get(si) else { return stash };
-    for (k, line) in hole_lines(at, holes).into_iter().enumerate() {
-        let k = k as u32;
-        for (c, cell) in sh.cells.iter() {
-            if (if rows { c.row } else { c.col }) == line {
-                stash.cells.push((k, if rows { c.col } else { c.row }, cell.clone()));
-            }
+    let lines = hole_lines(at, holes);
+    if rows {
+        // A row's cells are looked up by row.
+        for (k, &line) in lines.iter().enumerate() {
+            stash.cells.extend(sh.cells.row(line, 0, MAX_COLS - 1).map(|(col, cell)| (k as u32, col, cell.clone())));
         }
+    } else {
+        // The columns' cells in one pass over the sheet.
+        let at_k: HashMap<u32, u32> = lines.iter().enumerate().map(|(k, &l)| (l, k as u32)).collect();
+        stash.cells.extend(sh.cells.iter().filter_map(|(c, cell)| at_k.get(&c.col).map(|&k| (k, c.row, cell.clone()))));
+    }
+    for (k, line) in lines.into_iter().enumerate() {
         if let Some(l) = if rows { sh.rows.get(&line) } else { sh.cols.get(&line) } {
-            stash.lines.push((k, *l));
+            stash.lines.push((k as u32, *l));
         }
     }
     stash

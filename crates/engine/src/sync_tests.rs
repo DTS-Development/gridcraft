@@ -815,6 +815,11 @@ fn big_sheet_timing() {
     room.deliver(0, usize::MAX);
     let confirm = t.elapsed();
     eprintln!("100k rows, 1000 merges: local insert {local:?}, remote insert {remote:?}, confirm round {confirm:?}");
+    // The lines standing in a span two people deleted at once, kept aside (1000 rows, 2 columns).
+    let wb = room.clients[0].doc().wb.clone();
+    let from = t.elapsed();
+    let (r, c) = (crate::sync::stash_len(&wb, 0, true, 100, &[(0, 1000)]), crate::sync::stash_len(&wb, 0, false, 0, &[(0, 2)]));
+    eprintln!("stash of 1000 rows ({r} cells) and 2 columns ({c} cells): {:?}", t.elapsed() - from);
 }
 
 /// Every pair of concurrent line edits (one of each client, both orders of delivery, rows and
