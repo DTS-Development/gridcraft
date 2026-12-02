@@ -1565,3 +1565,23 @@ fn a_print_area_over_rows_one_side_put_in_and_the_other_deleted_is_the_same_ever
         assert_eq!(seen[0], seen[1], "order {order}");
     }
 }
+
+#[test]
+fn a_column_put_in_after_one_widened_at_the_same_time_is_as_wide_everywhere() {
+    for order in 0..2 {
+        let mut room = Room::new(2);
+        // The new column takes the format of the one before it, which the other one widens.
+        room.clients[0].s.execute("home.columnWidth", json!({"cols": "B:B", "width": 207})).expect("width");
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "C:D"})).expect("insert");
+        room.flush(order);
+        room.flush(1 - order);
+        room.settle();
+        let mut seen = Vec::new();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "order {order} client {i}: {:?}", d.sync_healed());
+            seen.push(d.wb.sheets[0].cols.clone());
+        }
+        assert_eq!(seen[0], seen[1], "order {order}");
+    }
+}

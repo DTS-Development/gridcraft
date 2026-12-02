@@ -885,16 +885,18 @@ fn float_sheet(op: &Op) -> Option<SheetId> {
     }
 }
 
-/// What an op can move on a sheet: bit 0 the floating objects, bit 1 the print area.
+/// What an op can move on a sheet: bit 0 the floating objects, bit 1 the print area, bit 2 the
+/// formats of the lines (a new line takes the format of the one before it).
 fn position_sheet(op: &Op) -> Option<(SheetId, u8)> {
     match op {
-        Op::Lines { s, .. } => Some((*s, 3)),
+        Op::Lines { s, .. } => Some((*s, 7)),
+        Op::Row { s, .. } | Op::Col { s, .. } => Some((*s, 5)),
         Op::Prop { s, p: SheetProp::PrintArea(_) } => Some((*s, 2)),
         _ => float_sheet(op).map(|s| (s, 1)),
     }
 }
 
-/// The floating objects sized by their cells and the print area, on the sheets that both my
+/// The floating objects sized by their cells, the print area and the formats of the lines, on the sheets that both my
 /// unconfirmed edits (`moved`, as they were before the entry and after) and the ops just confirmed
 /// (`incoming`) move them on, are the ones my edits give them on top of the confirmed ones: my
 /// edits replayed on a copy of the confirmed model, as each client works it out from the confirmed
@@ -903,7 +905,7 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     let sized = |an: &Anchors, s: SheetId| an.recs.iter().any(|(rk, r)| rk.0 == s && r.hidden.is_none() && r.float.is_some_and(|f| f.2));
     let area = |wb: &Workbook, s: SheetId| wb.sheets.iter().find(|x| x.sync_id == s).and_then(|x| x.print.print_area);
     let incoming: Vec<(SheetId, u8)> = incoming.iter().filter_map(position_sheet).collect();
-    let (mut floats, mut areas): (Vec<SheetId>, Vec<SheetId>) = (Vec::new(), Vec::new());
+    let (mut floats, mut areas, mut formats): (Vec<SheetId>, Vec<SheetId>, Vec<SheetId>) = (Vec::new(), Vec::new(), Vec::new());
     for (s, m) in moved {
         let both = incoming.iter().filter(|x| x.0 == s).fold(0, |a, x| a | x.1) & m;
         if both & 1 != 0 && (sized(&st.anchors, s) || sized(&st.canchors, s)) {
@@ -912,8 +914,11 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
         if both & 2 != 0 && (area(&d.wb, s).is_some() || area(&st.confirmed.wb, s).is_some()) {
             areas.push(s);
         }
+        if both & 4 != 0 {
+            formats.push(s);
+        }
     }
-    if floats.is_empty() && areas.is_empty() {
+    if floats.is_empty() && areas.is_empty() && formats.is_empty() {
         return false;
     }
     floats.sort_unstable();
@@ -942,7 +947,25 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
             changed = true;
         }
     }
+    // The lines' formats: an object sized by its cells is placed on them again.
     let mut touched = false;
+    for s in formats {
+        let (Some(si), Some(sc)) = (d.wb.sheets.iter().position(|x| x.sync_id == s), scratch.wb.sheets.iter().find(|x| x.sync_id == s)) else { continue };
+        let sh = &d.wb.sheets[si];
+        if sh.rows == sc.rows && sh.cols == sc.cols {
+            continue;
+        }
+        let (rows, cols) = (sc.rows.clone(), sc.cols.clone());
+        if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si) {
+            sh.rows = rows;
+            sh.cols = cols;
+            changed = true;
+            touched |= sized(&st.anchors, s);
+            if !floats.contains(&s) {
+                floats.push(s);
+            }
+        }
+    }
     for (rk, r) in an.recs.iter().filter(|(rk, r)| floats.contains(&rk.0) && sync_anchor::is_float_kind(rk.1) && r.float.is_some()) {
         if let Some(l) = st.anchors.recs.get_mut(rk)
             && (l.parts != r.parts || l.float != r.float)
