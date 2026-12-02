@@ -1585,3 +1585,54 @@ fn a_column_put_in_after_one_widened_at_the_same_time_is_as_wide_everywhere() {
         assert_eq!(seen[0], seen[1], "order {order}");
     }
 }
+
+#[test]
+fn a_formula_naming_a_sheet_nobody_has_yet_names_the_same_one_everywhere_once_two_get_that_name() {
+    for order in 0..2 {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("cell.set", json!({"cell": "B1", "input": "=Later!A1+1"})).expect("set");
+        room.settle();
+        // Both add a sheet and give it the name the formula names.
+        for i in 0..2 {
+            let c = &mut room.clients[i].s;
+            c.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+            let name = c.doc().expect("doc").wb.sheets[1].name.clone();
+            c.execute("sheet.rename", json!({"sheet": name, "name": "Later"})).expect("rename");
+        }
+        room.flush(order);
+        room.flush(1 - order);
+        room.settle();
+        let mut seen = Vec::new();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "order {order} client {i}: {:?}", d.sync_healed());
+            let b1 = d.wb.sheets[0].cells.get(CellRef::parse("B1").expect("ref")).and_then(|c| c.formula.as_ref().map(|f| f.text.to_string()));
+            seen.push(b1);
+        }
+        assert_eq!(seen[0], seen[1], "order {order}");
+    }
+}
+
+#[test]
+fn a_formula_naming_the_stand_in_sheet_is_worked_out_again_when_that_sheet_goes() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    // Each deletes one of the two sheets: none is left, so each shows a stand-in sheet.
+    let names: Vec<String> = room.clients[0].doc().wb.sheets.iter().map(|s| s.name.clone()).collect();
+    room.clients[0].s.execute("home.deleteSheet", json!({"sheet": names[0]})).expect("delete");
+    room.clients[1].s.execute("home.deleteSheet", json!({"sheet": names[1]})).expect("delete");
+    room.settle();
+    // One names the stand-in, points a formula at it and copies it: the copy's formula names the
+    // stand-in, which then goes (a real sheet exists).
+    let c = &mut room.clients[1].s;
+    let stand_in = c.doc().expect("doc").wb.sheets[0].name.clone();
+    c.execute("sheet.rename", json!({"sheet": stand_in, "name": "Base"})).expect("rename");
+    c.execute("cell.set", json!({"cell": "A1", "sheet": "Base", "input": "=Base!C4+1"})).expect("set");
+    c.execute("sheet.move", json!({"sheet": "Base", "to": 1, "copy": true})).expect("copy");
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert!(d.sync_healed().is_empty(), "client {i}: {:?}", d.sync_healed());
+    }
+}

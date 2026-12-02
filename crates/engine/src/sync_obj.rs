@@ -528,7 +528,8 @@ pub fn diff(
     use crate::sync::Op;
     let mut ops = Vec::new();
     for kind in ALL {
-        if kind.same(o, sh) {
+        // (A chart or sparkline may name a sheet that has just been given the name it uses.)
+        if kind.same(o, sh) && (old_ids == ids || !matches!(kind, ObjKind::Chart | ObjKind::Sparkline)) {
             continue;
         }
         // Compared as they travel: a renamed sheet is not a change of the formulas that name it.

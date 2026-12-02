@@ -503,12 +503,29 @@ fn diff_sheet(old: &Workbook, old_ids: &Ids, o: &Sheet, new: &Workbook, new_ids:
             ops.push(Op::Prop { s: id, p: b });
         }
     }
-    let items: Vec<_> = o
+    let mut items: Vec<_> = o
         .cells
         .diff_with(&sh.cells, &|a, b| cell_same(old, old_ids, a, new, new_ids, b))
         .into_iter()
         .map(|at| (at.row, at.col, sh.cells.get(at).map(|c| wire_cell(new, new_ids, c))))
         .collect();
+    // A sheet name a formula named while no sheet had it, now given to a sheet: the text is the
+    // same but the formula names that sheet now, which the others must learn (they may have given
+    // the name to another sheet, or to none).
+    let fresh: Vec<&String> = new_ids.iter().filter(|(n, v)| old_ids.get(*n) != Some(*v)).map(|x| x.0).collect();
+    if !fresh.is_empty() {
+        for (at, c) in sh.cells.iter() {
+            let Some(f) = &c.formula else { continue };
+            let lower = f.text.to_lowercase();
+            if !fresh.iter().any(|n| lower.contains(n.as_str())) || items.iter().any(|x| (x.0, x.1) == (at.row, at.col)) {
+                continue;
+            }
+            if o.cells.get(at).and_then(|x| x.formula.as_ref()).is_some_and(|g| g.text == f.text && to_wire_text(&g.text, old_ids) != to_wire_text(&f.text, new_ids)) {
+                items.push((at.row, at.col, Some(wire_cell(new, new_ids, c))));
+            }
+        }
+        items.sort_by_key(|x| (x.0, x.1));
+    }
     if !items.is_empty() {
         ops.push(Op::Cells { s: id, items });
     }
@@ -583,7 +600,8 @@ fn diff_impl(old: &Workbook, new: &Workbook, mut objects: Option<(&mut Keys, &mu
     let olds: HashMap<SheetId, &Arc<Sheet>> = old.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.sync_id, s)).collect();
     for sh in new.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK) {
         match olds.get(&sh.sync_id) {
-            Some(o) if Arc::ptr_eq(o, sh) => {}
+            // (A sheet given a name a formula of it named may name another sheet now.)
+            Some(o) if Arc::ptr_eq(o, sh) && old_ids_map == new_ids_map => {}
             Some(o) => {
                 diff_sheet(old, &old_ids_map, o, new, &new_ids_map, sh, &mut ops);
                 if let Some((keys, next, renum)) = objects.as_mut() {
@@ -1623,7 +1641,10 @@ impl DocState {
             }
         }
         if self.wb.sheets.len() > 1 && self.wb.sheets.iter().any(|s| s.sync_id == FALLBACK) {
-            drop_fallback(Arc::make_mut(&mut self.wb));
+            let wb = Arc::make_mut(&mut self.wb);
+            drop_fallback(wb);
+            // A formula naming the stand-in names no sheet now.
+            self.calc.recalc_all(wb);
         }
         if !Arc::ptr_eq(&st.last, &self.wb) {
             let mut renum = Vec::new();
