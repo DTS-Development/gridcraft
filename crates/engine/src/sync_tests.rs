@@ -116,7 +116,7 @@ impl Room {
         assert_eq!(turned_down.len(), want, "c{i}: {turned_down:?}");
         // No two sheets have one name, confirmed or not (formulas find sheets by name).
         let d = self.clients[i].doc();
-        for wb in [Some((*d.wb).clone()), d.sync_confirmed()].into_iter().flatten() {
+        for wb in [Some(d.wb.clone()), d.sync_confirmed_shape()].into_iter().flatten() {
             let mut names: Vec<String> = wb.sheets.iter().map(|x| x.name.to_lowercase()).collect();
             names.sort();
             assert!(names.windows(2).all(|w| w[0] != w[1]), "c{i}: two sheets of one name: {names:?}");
@@ -2260,4 +2260,22 @@ fn deleting_every_row_twice_leaves_lines_to_stand_on() {
     let (local, _) = room.clients[0].doc().sync_line_ids().expect("ids");
     let rows = local.get(&(1, true)).expect("rows");
     assert!(rows.id_at(gridcraft_core::MAX_ROWS - 1).is_some(), "the last row has an id");
+}
+
+#[test]
+fn a_row_put_in_by_someone_else_works_the_formulas_out_once_and_its_return_not_at_all() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[1, "=A1*2"], [2, "=SUM(A1:A2)"], [3, "=B2+A3"]]})).expect("fill");
+    let mut room = Room::with((*s.doc().expect("doc").wb).clone(), 2);
+    let recalcs = || crate::cmd::RECALCS.with(|c| c.get());
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+    room.flush(0);
+    let before = recalcs();
+    room.deliver(1, usize::MAX);
+    assert_eq!(recalcs() - before, 1, "the other one's copy is worked out once");
+    let before = recalcs();
+    room.deliver(0, usize::MAX);
+    assert_eq!(recalcs() - before, 0, "my own insert coming back changes no value");
+    assert_converged(&mut room, 0);
 }

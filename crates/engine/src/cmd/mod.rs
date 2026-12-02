@@ -332,7 +332,26 @@ pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) ->
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Full recalculations done on this thread (tests count what an edit costs).
+    pub(crate) static RECALCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Works every formula out again.
+pub(crate) fn recalc_all(calc: &mut gridcraft_calc::Calc, wb: &mut Workbook) {
+    #[cfg(test)]
+    RECALCS.with(|c| c.set(c.get() + 1));
+    calc.recalc_all(wb);
+}
+
 pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
+    commit_with(d, true, f)
+}
+
+/// [`commit`], working the values out only when `calc` (a model whose values nobody reads, the
+/// confirmed one of simultaneous editing, skips it).
+pub(crate) fn commit_with<R>(d: &mut DocState, calc: bool, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
     // `GRIDCRAFT_PROFILE` timing. Read the clock only when profiling, and never on wasm: there
     // `Instant::now` traps (`RuntimeError: unreachable`), which broke every edit in the web app.
     #[allow(clippy::disallowed_methods)]
@@ -353,9 +372,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", t0.elapsed(), changed.len());
     }
-    if structural {
-        d.calc.recalc_all(&mut wb);
-    } else if !changed.is_empty() {
+    if calc && structural {
+        recalc_all(&mut d.calc, &mut wb);
+    } else if calc && !changed.is_empty() {
         d.calc.cells_changed(&mut wb, &changed);
     }
     if let Some(t0) = t0 {

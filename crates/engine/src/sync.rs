@@ -432,6 +432,9 @@ pub struct SyncState {
     canchors: Anchors,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
+    /// Since the last idle moment, sheets were added, moved or renamed or names changed: the
+    /// values are worked out again at the next one.
+    names_moved: bool,
     /// What the person should be told (status bar): taken with [`DocState::sync_take_notices`].
     notices: Vec<String>,
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
@@ -1275,7 +1278,7 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
     let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
     apply_to_doc(&mut scratch, &ops, &mut keys, Some(&mut lids), Some(&mut an), &mut gate, false, 0);
     debug_assert!(lids_same(&lids, &st.lids), "the replayed id lists differ from the local ones");
-    let mut changed = false;
+    let (mut changed, mut values) = (false, false);
     for s in areas {
         let pa = area(&scratch.wb, s);
         if let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == s)
@@ -1308,6 +1311,7 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
         if got != d.wb.names {
             Arc::make_mut(&mut d.wb).names = got;
             changed = true;
+            values = true;
         }
     }
     if formulas {
@@ -1333,8 +1337,13 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
                     }
                 }
                 changed = true;
+                values = true;
             }
         }
+    }
+    if values {
+        // Other formulas and names than the commits had: their values are worked out again.
+        crate::cmd::recalc_all(&mut d.calc, Arc::make_mut(&mut d.wb));
     }
     // The lines' formats: an object sized by its cells is placed on them again.
     let mut touched = false;
@@ -1460,6 +1469,10 @@ fn apply_to_doc(
     let active_id = d.wb.sheets.get(d.wb.active_sheet).map(|s| s.sync_id);
     let mut t = Touched::default();
     let (mut structural, mut changed) = (false, false);
+    // `structural`: a change that moves what formulas point at (names, sheets added or moved,
+    // tables), the values are worked out again at the end. `moved`: line edits and renames,
+    // whose commit worked the values out already (`recalc` when it could not cover them all).
+    let (mut moved, mut recalc) = (false, false);
     let mut merged: Vec<(SheetId, u64)> = Vec::new();
     let mut run: Vec<&Op> = Vec::new();
     // Applies the register ops gathered so far; the objects sized by cells on a sheet whose line
@@ -1485,15 +1498,18 @@ fn apply_to_doc(
                 flush(d, &mut run, &mut t, anchors.as_deref_mut(), lids.as_deref(), keys);
                 let Some(si) = d.wb.sheets.iter().position(|x| x.sync_id == *s) else { continue };
                 let name = free_sheet_name(&d.wb, *s, name);
-                let r = crate::cmd::commit(d, |cx| {
+                let r = crate::cmd::commit_with(d, calc, |cx| {
                     // The formulas it rewrites may be on a protected sheet: the author was allowed the rename.
                     cx.protection_checked = true;
                     crate::cmd::sheet::rename_sheet_core(cx, si, &name)
                 });
                 if let Err(e) = r {
                     log::warn!("sync: a replayed rename failed: {e}");
+                    recalc = true;
                 }
-                structural = true;
+                // (The commit worked every value out.)
+                t.cells.clear();
+                moved = true;
                 changed = true;
             }
             Op::Prop { .. } => {
@@ -1592,7 +1608,7 @@ fn apply_to_doc(
                     };
                     left.push((*kind, kept));
                 }
-                let r = crate::cmd::commit(d, |cx| {
+                let r = crate::cmd::commit_with(d, calc, |cx| {
                     if *insert {
                         crate::cmd::sheet::insert_lines_core(cx, si, axis, *at, *count)?;
                     } else {
@@ -1608,7 +1624,12 @@ fn apply_to_doc(
                 });
                 if let Err(e) = r {
                     log::warn!("sync: a replayed line edit failed: {e}");
+                    recalc = true;
                 }
+                // The commit worked every value out; the tables (structured references) and
+                // pivots it moved are set again from the ids below, so their sheet is worked out again.
+                t.cells.clear();
+                recalc |= d.wb.sheets.get(si).is_some_and(|sh| !sh.tables.is_empty() || !sh.pivots.is_empty());
                 for (kind, mut kept) in left {
                     if held > 0 && kind.at_keyed() {
                         // The command drops the objects of the lines that stand; they are put back
@@ -1634,7 +1655,7 @@ fn apply_to_doc(
                     }
                     settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors);
                 }
-                structural = true;
+                moved = true;
                 changed = true;
             }
             Op::Obj { s, kind, key, edit } => {
@@ -1750,13 +1771,13 @@ fn apply_to_doc(
         wb.active_sheet = wb.active_sheet.min(wb.sheets.len().saturating_sub(1));
     }
     // The confirmed model keeps no values (the saved copy is worked out when it is made).
-    if structural {
-        if calc {
-            d.calc.recalc_all(wb);
-        }
-        d.sheet_selections.clear();
+    if calc && (structural || recalc) {
+        crate::cmd::recalc_all(&mut d.calc, wb);
     } else if calc {
         d.calc.cells_changed(wb, &t.cells);
+    }
+    if structural || moved {
+        d.sheet_selections.clear();
     }
     for (si, row) in t.rows {
         crate::cmd::auto_row_height(wb, si, row);
@@ -1866,7 +1887,10 @@ impl DocState {
         if clean {
             self.saved = self.wb.clone();
         }
+        // The confirmed model keeps no values: no calculation state (its commits skip it).
+        let calc = std::mem::replace(&mut self.calc, gridcraft_calc::Calc::new());
         let confirmed = Box::new(DocState { sync: None, ..self.clone() });
+        self.calc = calc;
         let mut keys = Keys::new();
         let mut anchors = Anchors::default();
         for sh in &self.wb.sheets {
@@ -1888,6 +1912,7 @@ impl DocState {
             canchors,
             keys,
             healed: Vec::new(),
+            names_moved: false,
             notices: Vec::new(),
             rejected: Vec::new(),
         }));
@@ -2192,7 +2217,7 @@ impl DocState {
             let wb = Arc::make_mut(&mut self.wb);
             keep_name_scopes(wb, drop_fallback);
             // A formula naming the stand-in names no sheet now.
-            self.calc.recalc_all(wb);
+            crate::cmd::recalc_all(&mut self.calc, wb);
         }
         if !Arc::ptr_eq(&st.last, &self.wb) {
             let mut renum = Vec::new();
@@ -2287,7 +2312,6 @@ impl DocState {
         let mut result = Ok(());
         let mut changed = false;
         let mut list_touched = false;
-        let mut structural = false;
         for entry in incoming {
             // My unconfirmed merges: the server may turn one down when it orders it.
             let mine: Vec<(SheetId, u64)> = st
@@ -2407,11 +2431,11 @@ impl DocState {
             let named = |o: &Op| matches!(o, Op::Prop { p: SheetProp::Name(_), .. } | Op::SheetAdd { .. });
             if (got.confirmed.iter().any(named) || pend.iter().any(named)) && replay_sheet_names(self, &st, &pend) {
                 changed = true;
-                structural = true;
+                st.names_moved = true;
             }
             list_touched |= got.local.iter().chain(&got.confirmed).any(Op::is_list);
-            structural |=
-                got.local.iter().chain(&got.confirmed).any(|o| o.is_list() || matches!(o, Op::Lines { .. } | Op::Prop { p: SheetProp::Name(_), .. }));
+            st.names_moved |=
+                got.local.iter().chain(&got.confirmed).any(|o| o.is_list() || matches!(o, Op::Name { .. } | Op::Prop { p: SheetProp::Name(_), .. }));
         }
         if list_touched {
             // Two people adding after the same sheet: the order is the confirmed one with my
@@ -2429,7 +2453,7 @@ impl DocState {
                     wb.active_sheet = i;
                 }
                 // Cell dependencies are kept by sheet position.
-                self.calc.recalc_all(wb);
+                crate::cmd::recalc_all(&mut self.calc, wb);
                 changed = true;
             }
         }
@@ -2448,7 +2472,8 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            if !ops.is_empty()
+            let mended = !ops.is_empty();
+            if mended
                 && apply_to_doc(
                     self,
                     &ops,
@@ -2570,13 +2595,16 @@ impl DocState {
                     }
                 }
             }
-            // Which sheet a name pointed at changed along the way, so a value worked out
-            // in between can be stale although the formula is the server's: all are worked out again.
-            if structural {
-                let before: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
-                self.calc.recalc_all(Arc::make_mut(&mut self.wb));
-                let after: Vec<Vec<Value>> = self.wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect();
-                if before != after {
+            // Which sheet a name pointed at changed along the way (sheets added, moved, renamed,
+            // names), so a value worked out in between can be stale although the formula is the
+            // server's: all are worked out again. So they are when the resync had to change
+            // something. Line edits alone worked every value out as they came (their commit).
+            if std::mem::take(&mut st.names_moved) || mended {
+                let values = |wb: &Workbook| -> Vec<Vec<Value>> { wb.sheets.iter().map(|s| s.cells.iter().map(|(_, c)| c.value.clone()).collect()).collect() };
+                // (Values that were stale count as a heal; looked at in tests only.)
+                let before = cfg!(test).then(|| values(&self.wb));
+                crate::cmd::recalc_all(&mut self.calc, Arc::make_mut(&mut self.wb));
+                if before.is_some_and(|b| b != values(&self.wb)) {
                     count_heal_kind("values".into());
                     note_heal(&mut st.healed, "values");
                 }
@@ -2593,6 +2621,12 @@ impl DocState {
         self.sync = Some(st);
         result?;
         Ok(self.sync_take_local())
+    }
+
+    /// The confirmed workbook as it is (no values): for checks that look at its shape.
+    #[cfg(test)]
+    pub(crate) fn sync_confirmed_shape(&self) -> Option<Arc<Workbook>> {
+        Some(self.sync.as_ref()?.confirmed.wb.clone())
     }
 
     /// The confirmed workbook with its values calculated: what a saved copy is made from.
