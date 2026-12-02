@@ -1131,12 +1131,22 @@ fn settle_kind(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors,
     settle_kind_wb(&mut d.wb, keys, lids, an, conf, si, kind)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Charts worked out again on this thread (tests count what an edit costs).
+    pub(crate) static CHART_SETTLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`settle_kind`] on the workbook alone.
 fn settle_kind_wb(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, si: usize, kind: ObjKind) -> bool {
     let Some(sh) = wb.sheets.get(si) else { return false };
     let s = sh.sync_id;
     if !an.any(s, kind) {
         return false;
+    }
+    #[cfg(test)]
+    if kind == ObjKind::Chart {
+        CHART_SETTLES.with(|c| c.set(c.get() + 1));
     }
     let items = kind.items(sh);
     let ks = sync_obj::keys_for(keys, s, kind, items.len()).clone();
@@ -1158,21 +1168,29 @@ fn settle_kind_wb(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut
     true
 }
 
-/// The charts whose series references stand on ids, worked out again on every sheet (an edit of
-/// one sheet's lines moves what the charts of the others name).
-fn settle_series(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>) {
+/// The charts whose series references stand on the lines of the sheets `edited`, worked out
+/// again on every sheet (an edit of one sheet's lines moves what the charts of the others name).
+fn settle_series(wb: &mut Arc<Workbook>, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, edited: &[SheetId]) {
     for si in 0..wb.sheets.len() {
         let s = wb.sheets[si].sync_id;
-        if an.has_series(s) {
+        if an.has_series_on(s, edited) {
             settle_kind_wb(wb, keys, lids, an, conf, si, ObjKind::Chart);
         }
     }
 }
 
-/// Every sheet's range and floating objects worked out again (the id lists changed under them).
-fn settle_all(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>) -> bool {
+/// The range and floating objects of the sheets `on` worked out again (the id lists changed
+/// under them), and the charts of the other sheets that name their lines.
+fn settle_sheets(d: &mut DocState, keys: &mut Keys, lids: &Lids, an: &mut Anchors, conf: Option<&Anchors>, on: &[SheetId]) -> bool {
     let mut changed = false;
     for si in 0..d.wb.sheets.len() {
+        let s = d.wb.sheets[si].sync_id;
+        if !on.contains(&s) {
+            if an.has_series_on(s, on) {
+                changed |= settle_kind(d, keys, lids, an, conf, si, ObjKind::Chart);
+            }
+            continue;
+        }
         for kind in sync_obj::ALL {
             if sync_anchor::is_range_kind(kind) || sync_anchor::is_float_kind(kind) {
                 changed |= settle_kind(d, keys, lids, an, conf, si, kind);
@@ -1189,11 +1207,23 @@ fn sheet_names(wb: &Workbook) -> HashMap<SheetId, String> {
 
 /// Whether two id lists put the lines the same way (a sheet that has no list yet has its initial one).
 fn lids_same(a: &Lids, b: &Lids) -> bool {
-    let initial = |k: &(SheetId, bool)| LineIds::new(sync_ids::initial_id(k.0, k.1, 0));
-    a.keys()
+    lids_differ(a, b).is_empty()
+}
+
+/// The sheets whose lines stand otherwise in `a` than in `b` (each once).
+fn lids_differ(a: &Lids, b: &Lids) -> Vec<SheetId> {
+    fn get<'a>(l: &'a Lids, k: &(SheetId, bool)) -> std::borrow::Cow<'a, LineIds> {
+        l.get(k).map_or_else(|| std::borrow::Cow::Owned(LineIds::new(sync_ids::initial_id(k.0, k.1, 0))), std::borrow::Cow::Borrowed)
+    }
+    let mut out: Vec<SheetId> = a
+        .keys()
         .chain(b.keys())
-        .filter(|k| k.0 != FALLBACK)
-        .all(|k| a.get(k).cloned().unwrap_or_else(|| initial(k)).same_lines(&b.get(k).cloned().unwrap_or_else(|| initial(k))))
+        .filter(|k| k.0 != FALLBACK && !get(a, k).same_lines(&get(b, k)))
+        .map(|k| k.0)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The sheet an op can move a floating object on or change a line size of (none for the others).
@@ -1653,7 +1683,7 @@ fn apply_to_doc(
                     for kind in sync_obj::ALL.into_iter().filter(|k| sync_anchor::is_range_kind(*k) || sync_anchor::is_float_kind(*k)) {
                         settle_kind(d, keys, ll, an, gate.confirmed_anchors, si, kind);
                     }
-                    settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors);
+                    settle_series(&mut d.wb, keys, ll, an, gate.confirmed_anchors, &[*s]);
                 }
                 moved = true;
                 changed = true;
@@ -2198,7 +2228,8 @@ impl DocState {
                     ops.extend(extra);
                 }
             }
-            settle_series(&mut self.wb, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors));
+            let edited: Vec<SheetId> = ops.iter().filter_map(|o| if let Op::Lines { s, .. } = o { Some(*s) } else { None }).collect();
+            settle_series(&mut self.wb, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &edited);
             for sh in self.wb.sheets.iter() {
                 sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
@@ -2401,21 +2432,33 @@ impl DocState {
             // The local id lists are the confirmed ones with my unconfirmed line edits put on them
             // (nothing else): the order of the dead lines is then the same on every client, and
             // the objects stand where the ids put them.
-            let replayed = replay_lids(&st.clids, &st.client.pending());
-            if !lids_same(&replayed, &st.lids) {
-                st.lids = replayed;
-                if settle_all(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors)) {
+            let pend = st.client.pending();
+            // (With no line edit of mine on its way the replayed lists are the confirmed ones.)
+            let replays = pend.iter().any(|o| matches!(o, Op::Lines { .. } | Op::SheetDelete { .. }));
+            let replayed = if replays { replay_lids(&st.clids, &pend) } else { st.clids.clone() };
+            let differ = lids_differ(&replayed, &st.lids);
+            st.lids = replayed;
+            if !differ.is_empty() {
+                if settle_sheets(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &differ) {
                     changed = true;
                     if !st.client.has_pending() {
                         RESOLVED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             } else {
-                st.lids = replayed;
                 // The confirmed model lists its objects in the order the server ordered them.
-                if got.confirmed.iter().any(|o| matches!(o, Op::Lines { .. }) || matches!(o, Op::Obj { kind, .. } if sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind)))
-                    && settle_all(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors))
-                {
+                let mut on: Vec<SheetId> = got
+                    .confirmed
+                    .iter()
+                    .filter_map(|o| match o {
+                        Op::Lines { s, .. } => Some(*s),
+                        Op::Obj { s, kind, .. } if sync_anchor::is_range_kind(*kind) || sync_anchor::is_float_kind(*kind) => Some(*s),
+                        _ => None,
+                    })
+                    .collect();
+                on.sort_unstable();
+                on.dedup();
+                if !on.is_empty() && settle_sheets(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &on) {
                     changed = true;
                 }
             }

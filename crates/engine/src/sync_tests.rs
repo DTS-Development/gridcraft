@@ -2279,3 +2279,23 @@ fn a_row_put_in_by_someone_else_works_the_formulas_out_once_and_its_return_not_a
     assert_eq!(recalcs() - before, 0, "my own insert coming back changes no value");
     assert_converged(&mut room, 0);
 }
+
+#[test]
+fn rows_put_in_on_one_sheet_leave_the_charts_of_another_alone() {
+    // base() has a chart over A1:B2 of the first sheet; the rows go into a second one.
+    let mut s = Session::new();
+    s.add_document(DocState::new(base(), None, "t".into()));
+    s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    let mut room = Room::with((*s.doc().expect("doc").wb).clone(), 2);
+    room.clients[0].s.execute("sheet.activate", json!({"sheet": 1})).ok();
+    let target = room.clients[0].doc().wb.active_sheet;
+    assert_eq!(target, 1, "the rows go into the second sheet");
+    let settles = || crate::sync::CHART_SETTLES.with(|c| c.get());
+    let before = settles();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+    room.flush(0);
+    room.deliver(1, usize::MAX);
+    room.deliver(0, usize::MAX);
+    assert_eq!(settles() - before, 0, "the chart names nothing on the second sheet");
+    assert_converged(&mut room, 0);
+}

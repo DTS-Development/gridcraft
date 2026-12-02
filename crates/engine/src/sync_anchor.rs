@@ -64,8 +64,9 @@ pub struct Anchors {
 
 impl Anchors {
     /// Whether a chart of the sheet has series references (they follow the lines of other sheets too).
-    pub fn has_series(&self, s: SheetId) -> bool {
-        self.recs.iter().any(|(rk, r)| rk.0 == s && rk.1 == ObjKind::Chart && !r.series.is_empty())
+    /// Whether a chart of sheet `s` has a series reference on the lines of one of the sheets `on`.
+    pub fn has_series_on(&self, s: SheetId, on: &[SheetId]) -> bool {
+        self.recs.iter().any(|(rk, r)| rk.0 == s && rk.1 == ObjKind::Chart && r.series.iter().any(|x| on.contains(&(x.meta >> 8))))
     }
 
     /// Whether any object of the sheet's kind has anchors.
@@ -154,8 +155,8 @@ pub fn copy_ranges(kind: ObjKind, dst: &mut Json, src: &Json) {
 }
 
 /// The id list of a sheet's rows or columns (the starting one when nothing was edited).
-fn lids_of(l: &Lids, s: SheetId, rows: bool) -> LineIds {
-    l.get(&(s, rows)).cloned().unwrap_or_else(|| LineIds::new(initial_id(s, rows, 0)))
+fn lids_of(l: &Lids, s: SheetId, rows: bool) -> std::borrow::Cow<'_, LineIds> {
+    l.get(&(s, rows)).map_or_else(|| std::borrow::Cow::Owned(LineIds::new(initial_id(s, rows, 0))), std::borrow::Cow::Borrowed)
 }
 
 /// Where the ranges of `p` stand on the id lists, `[row start, row end, col start, col end]`:
