@@ -11,6 +11,7 @@
 
 use serde_json::Value as Json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// True in builds made with the `ppm-host` feature (`ppm/build-web.sh`): every session is locked
@@ -42,7 +43,11 @@ impl Grade {
 /// The parent's overrides. Cloned handles share the state, so a service made once at start sees
 /// a policy that arrives with the next open message.
 #[derive(Clone, Debug, Default)]
-pub struct Policy(Arc<Mutex<HashMap<String, bool>>>);
+pub struct Policy(Arc<Mutex<HashMap<String, bool>>>, Arc<AtomicU64>);
+
+/// Hands out a number for every `Policy::set`, unique across policies, so a cache keyed by it never
+/// mistakes one policy's state for another's.
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
 impl Policy {
     /// Is a command of `grade` on? `true` turns an `Off` command on, `false` turns an `On`
@@ -59,6 +64,13 @@ impl Policy {
     /// Replaces the overrides. Ids that are no command are never asked for, so they do nothing.
     pub fn set(&self, overrides: &[(String, bool)]) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = overrides.iter().cloned().collect();
+        self.1.store(NEXT_VERSION.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+    }
+
+    /// Changes whenever the overrides are replaced (0 before the first `set`); lets a caller keep
+    /// answers computed from them until then.
+    pub fn version(&self) -> u64 {
+        self.1.load(Ordering::Acquire)
     }
 
     /// The overrides now in force (to put back when an open fails).

@@ -11,8 +11,8 @@ cd "$root/apps/$app"
 # ppm-host: host mode only (no local open/save/print; opened outside PPM it shows a notice).
 # 인자 없음: release(PR·배포용). --fast: 로컬 확인용(LTO 없음, wasm-opt 건너뜀, 크기 큼).
 case "${1:-}" in
-  "") trunk build --release --features ppm-host ;;
-  --fast) trunk build --cargo-profile web-fast --features ppm-host ;;
+  "") trunk build --release --locked --features ppm-host ;;
+  --fast) trunk build --cargo-profile web-fast --locked --features ppm-host ;;
   *) echo "usage: $0 [--fast]" >&2; exit 2 ;;
 esac
 # OFL-1.1 §2: the license travels with the embedded font.
