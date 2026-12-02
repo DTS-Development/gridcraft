@@ -334,6 +334,10 @@ pub fn set_anchors(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, ends: 
 /// (right when no line edit is on its way: the numbers and the lists agree).
 pub fn ensure_sheet(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crate::sync_obj::Keys, lids: &Lids) {
     let s = sh.sync_id;
+    // The stand-in sheet is never shared: its objects have no keys to keep.
+    if s == crate::sync::FALLBACK {
+        return;
+    }
     for kind in crate::sync_obj::ALL {
         if !is_range_kind(kind) && !is_float_kind(kind) {
             continue;

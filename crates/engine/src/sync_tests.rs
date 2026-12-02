@@ -764,6 +764,11 @@ fn random_structural_edits_converge() {
             }
         }
         assert_converged(&mut room, seed);
+        // Keys given out afresh would cover up objects that went astray.
+        let redone = crate::sync_obj::KEYS_REDONE.with(|c| c.replace(0));
+        if std::env::var_os("SYNC_STRICT").is_some() {
+            assert_eq!(redone, 0, "seed {seed}: object keys were given out afresh");
+        }
         if std::env::var_os("SYNC_STATS").is_some() && seed + 1 == seeds {
             eprintln!(
                 "STATS heals {} object-order-only {} resolved-again {}",

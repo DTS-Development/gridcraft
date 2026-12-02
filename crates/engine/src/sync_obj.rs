@@ -87,6 +87,8 @@ pub type Keys = HashMap<(SheetId, ObjKind), Vec<u64>>;
 #[cfg(test)]
 thread_local! {
     /// Object lists turned into JSON on this thread (tests count what an edit costs).
+    /// Key lists of a kind given out afresh because they had another length than its objects.
+    pub(crate) static KEYS_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ITEMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -385,6 +387,11 @@ pub fn adjust_texts_by(kind: ObjKind, item: &mut Json, host: SheetId, target: Sh
 pub fn keys_for(keys: &mut Keys, sheet: SheetId, kind: ObjKind, len: usize) -> &mut Vec<u64> {
     let ks = keys.entry((sheet, kind)).or_default();
     if ks.len() != len {
+        // Keys that no longer fit the objects: nothing should leave them so (counted in tests).
+        #[cfg(test)]
+        if !ks.is_empty() {
+            KEYS_REDONE.with(|c| c.set(c.get() + 1));
+        }
         *ks = (0..len).map(|i| initial_key(sheet, kind, i)).collect();
     }
     ks
