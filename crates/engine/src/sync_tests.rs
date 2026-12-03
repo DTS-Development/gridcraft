@@ -492,6 +492,26 @@ fn the_first_ordered_merge_wins_over_an_overlapping_one() {
     }
 }
 
+/// Merging an area that is already merged as it is leaves the list as it was (rejoin fuzz seed 2197): it used to
+/// take the merge out and put it at the end, a change of order only this side had (the same key sends no op), so
+/// the local copy never matched the confirmed one again.
+#[test]
+fn merging_an_area_merged_as_it_is_keeps_the_order_of_the_merges() {
+    for cmd in ["home.mergeCells", "home.mergeAcross"] {
+        let mut room = Room::new(2);
+        for a in ["A1:B2", "C3:D4"] {
+            room.clients[0].s.execute(cmd, json!({"range": a})).expect("merge");
+        }
+        room.settle();
+        let before = merge_list(&mut room, 0);
+        room.clients[0].s.execute(cmd, json!({"range": "A1:B2"})).expect("merge again");
+        room.settle();
+        assert_converged(&mut room, 2197);
+        assert_eq!(merge_list(&mut room, 0), before, "{cmd}");
+        assert_eq!(merge_list(&mut room, 1), before, "{cmd}");
+    }
+}
+
 #[test]
 fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
     let mut room = Room::new(2);

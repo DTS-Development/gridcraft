@@ -567,15 +567,31 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
         let mut areas: Vec<RangeRef> = ranges.clone();
         for r in &ranges {
             let sh = cx.sheet_mut(sheet)?;
+            // The merges this puts: one already there as it is stays where it is in the list, as in Excel nothing
+            // changes. Taken out and put at the end, only the order would change, which is no change the others are
+            // told (a merge is known by its area), so this side's list would differ from theirs for good.
+            let puts: Vec<RangeRef> = match how {
+                "unmerge" => Vec::new(),
+                "across" => (r.start.row..=r.end.row)
+                    .map(|row| RangeRef::new(CellRef::new(row, r.start.col), CellRef::new(row, r.end.col)))
+                    .filter(|m| !m.is_single())
+                    .collect(),
+                _ => Some(*r).filter(|m| !m.is_single()).into_iter().collect(),
+            };
             areas.extend(sh.merges.iter().filter(|m| m.intersects(r)));
-            sh.merges.retain(|m| !m.intersects(r));
+            sh.merges.retain(|m| !m.intersects(r) || puts.contains(m));
+            let put = |sh: &mut Sheet, m: RangeRef| {
+                if !sh.merges.contains(&m) {
+                    sh.merges.push(m);
+                }
+            };
             match how {
                 "unmerge" => {}
                 "across" => {
                     for row in r.start.row..=r.end.row {
                         let m = RangeRef::new(CellRef::new(row, r.start.col), CellRef::new(row, r.end.col));
                         if !m.is_single() {
-                            sh.merges.push(m);
+                            put(sh, m);
                             // As below: only the first value of each row survives.
                             let others: Vec<CellRef> = sh.cells.iter_range(m).map(|(c, _)| c).filter(|c| *c != m.start).collect();
                             for c in others {
@@ -591,7 +607,7 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                 }
                 _ => {
                     if !r.is_single() {
-                        sh.merges.push(*r);
+                        put(sh, *r);
                     }
                     // Only the upper-left value survives (Excel warns about this).
                     if r.count() <= 1_000_000 {
