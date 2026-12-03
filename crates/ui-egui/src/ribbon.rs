@@ -77,20 +77,28 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             {
                 app.run_or_alert("file.save", json!({}));
             }
-            let can_undo = app.session.active().is_some_and(|d| !d.undo.is_empty());
-            let can_redo = app.session.active().is_some_and(|d| !d.redo.is_empty());
+            let (can_undo, can_redo) = undo_redo_enabled(&app.session);
             if icon_button(ui, Icon::Undo, if can_undo { t.text_dim } else { t.text_disabled }, "Undo (⌘Z)", vec2(26.0, ch)).clicked() && can_undo {
                 app.run_or_alert("edit.undo", json!({}));
             }
             let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
             egui::Popup::menu(&undo_list).show(|ui| {
-                let labels: Vec<String> =
-                    app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default();
+                // While editing with others the steps are my own edits, which have no names (the
+                // workbook's own history is not what undo takes back): one plain step.
+                let syncing = app.session.active().is_some_and(|d| d.sync.is_some());
+                let labels: Vec<String> = if syncing {
+                    if can_undo { vec![app.ui.language.tr("Undo").to_string()] } else { Vec::new() }
+                } else {
+                    app.session
+                        .active()
+                        .map(|d| d.undo.iter().rev().take(20).map(|e| app.ui.language.tr("Undo {l}").replacen("{l}", app.ui.language.tr(&e.label), 1)).collect())
+                        .unwrap_or_default()
+                };
                 if labels.is_empty() {
                     ui.label(crate::i18n::t(ui, "Can't Undo"));
                 }
                 for (i, l) in labels.iter().enumerate() {
-                    if ui.button(app.ui.language.tr("Undo {l}").replacen("{l}", app.ui.language.tr(l), 1)).clicked() {
+                    if ui.button(l).clicked() {
                         app.run_or_alert("edit.undo", json!({"steps": i + 1}));
                     }
                 }
@@ -283,6 +291,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
 
 /// The File tab opens the Backstage view (New, Open, Info, Save As, Print, Export, Options…), like
 /// Excel's; the ribbon's tab and collapsed state are left as they were for when it closes.
+/// Whether Undo and Redo would do something: the engine's own test, so while editing with others
+/// it is my own edits (the workbook's history is not what they take back).
+pub(crate) fn undo_redo_enabled(s: &gridcraft_engine::Session) -> (bool, bool) {
+    (gridcraft_engine::cmd::can_undo(s).is_ok(), gridcraft_engine::cmd::can_redo(s).is_ok())
+}
+
 fn file_menu(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let label = egui::RichText::new(app.ui.language.tr("File")).font(theme::ui_font(13.5)).color(t.accent);

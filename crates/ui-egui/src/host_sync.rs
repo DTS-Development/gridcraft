@@ -1310,6 +1310,54 @@ mod tests {
         assert_eq!(sent(&mut a, "collab-changed").len(), 1);
     }
 
+    /// Passes A's next change to both pages as the host would (confirmed as `rev`).
+    fn exchange(a: &mut SheetApp, b: &mut SheetApp, rev: u64) {
+        a.pump_sync();
+        let m = sent(a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(rev, &m, true));
+        b.host_sync.inbox.push_back(apply(rev, &m, false));
+        a.pump_sync();
+        b.pump_sync();
+    }
+
+    /// Undo and redo of a row I put in take it out and put it back for the others too, and the
+    /// buttons follow my own edits (not the workbook's history, which undo does not take back).
+    #[test]
+    fn undoing_a_row_i_put_in_takes_it_out_for_the_others_too() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        set(&mut b, "A1", "theirs");
+        exchange(&mut b, &mut a, 1);
+        a.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        exchange(&mut a, &mut b, 2);
+        assert_eq!(shown(&b, "A2"), "theirs");
+        a.run("edit.undo", json!({})).unwrap();
+        exchange(&mut a, &mut b, 3);
+        assert_eq!((shown(&a, "A1"), shown(&b, "A1")), ("theirs".to_string(), "theirs".to_string()));
+        assert_eq!(crate::ribbon::undo_redo_enabled(&a.session), (false, true));
+        a.run("edit.redo", json!({})).unwrap();
+        exchange(&mut a, &mut b, 4);
+        assert_eq!((shown(&a, "A2"), shown(&b, "A2")), ("theirs".to_string(), "theirs".to_string()));
+        assert_eq!(crate::ribbon::undo_redo_enabled(&a.session), (true, false));
+    }
+
+    /// Undo of a cell someone else wrote after me leaves theirs, sends nothing and says why.
+    #[test]
+    fn undo_of_a_cell_someone_wrote_over_says_so() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        set(&mut a, "A1", "mine");
+        exchange(&mut a, &mut b, 1);
+        set(&mut b, "A1", "theirs");
+        exchange(&mut b, &mut a, 2);
+        a.toast = None;
+        a.run("edit.undo", json!({})).unwrap();
+        a.pump_sync();
+        assert_eq!(shown(&a, "A1"), "theirs");
+        assert!(sent(&mut a, "collab-changed").is_empty());
+        assert_eq!(a.toast.map(|t| t.0).as_deref(), Some(notice_text(gridcraft_engine::sync::UNDO_NOTHING)));
+    }
+
     /// What the engine tells about an edit of mine (here a merge that lost to an overlapping one
     /// ordered first; a change pushed off comes the same way) is shown.
     #[test]
