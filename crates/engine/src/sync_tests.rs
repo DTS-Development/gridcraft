@@ -2508,6 +2508,15 @@ fn a_meta_that_does_not_fit_the_file_is_turned_down() {
     assert!(!d.sync_active());
     let mut d = DocState::new(wb, None, "t".into());
     assert!(d.sync_join("{}", (2000, 1000), rev, 0).is_err());
+    // A meta of the first form (line ids as JSON runs, made while this was written) is turned down.
+    let mut old: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    old["v"] = json!(1);
+    old["lids"] = json!([[1, true, {"runs": [], "tail": 0}]]);
+    let e = d.sync_join(&old.to_string(), (2000, 1000), rev, 0).expect_err("first form");
+    assert!(e.contains("version 1"), "{e}");
+    old["v"] = json!(2);
+    assert!(d.sync_join(&old.to_string(), (2000, 1000), rev, 0).is_err());
+    assert!(!d.sync_active());
     assert!(d.sync_join(&meta, (2000, 1000), rev, 0).is_ok());
 }
 

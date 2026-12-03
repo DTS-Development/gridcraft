@@ -61,9 +61,9 @@ struct Run {
     also: Vec<Stamp>,
 }
 
-/// The ids of one axis of one sheet, in line order.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(from = "Saved")]
+/// The ids of one axis of one sheet, in line order. Saved packed ([`LineIds::pack`]).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct LineIds {
     runs: Vec<Run>,
     /// The id of the next line put at the end for a deleted one (see [`LineIds::delete_ids`]).
@@ -82,18 +82,60 @@ struct Index {
     by_id: Vec<(u64, usize)>,
 }
 
-/// A [`LineIds`] as saved (the lookups are made again).
-#[derive(serde::Deserialize)]
-struct Saved {
-    runs: Vec<Run>,
-    tail: u64,
+impl serde::Serialize for LineIds {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.pack())
+    }
 }
 
-impl From<Saved> for LineIds {
-    fn from(s: Saved) -> Self {
-        let mut l = LineIds { runs: s.runs, tail: s.tail, idx: Index::default() };
-        l.reindex();
-        l
+impl TryFrom<String> for LineIds {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        LineIds::unpack(&s)
+    }
+}
+
+/// The packed form's version (the first byte).
+const PACKED: u8 = 1;
+
+fn put_var(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+/// A difference that may go either way, small either way.
+fn put_diff(out: &mut Vec<u8>, a: u64, b: u64) {
+    let d = a.wrapping_sub(b) as i64;
+    put_var(out, ((d << 1) ^ (d >> 63)) as u64);
+}
+
+/// Reads the packed form back, refusing anything that is not one.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, String> {
+        let (&b, rest) = self.0.split_first().ok_or("line ids: cut short")?;
+        self.0 = rest;
+        Ok(b)
+    }
+    fn var(&mut self) -> Result<u64, String> {
+        let mut x = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            x |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(x);
+            }
+        }
+        Err("line ids: a number too long".into())
+    }
+    fn diff(&mut self, b: u64) -> Result<u64, String> {
+        let z = self.var()?;
+        let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
+        Ok(b.wrapping_add(d as u64))
     }
 }
 
@@ -117,6 +159,132 @@ impl LineIds {
         };
         l.reindex();
         l
+    }
+
+    /// The list as a short text (what the meta of a saved copy carries): a version byte, then
+    /// numbers of 7 bits a byte. Each run is a flag byte (alive, id right after the run before,
+    /// one line, stamps left out when they are the start's, deleted again), then what the flags do
+    /// not say; the authors are numbered once, and a stamp's `seen` is told from its `rev`.
+    /// About 20 bytes a run before the base64.
+    pub fn pack(&self) -> String {
+        let mut by: Vec<u64> = self.runs.iter().flat_map(|r| [r.ins.by, r.death.by].into_iter().chain(r.also.iter().map(|t| t.by))).collect();
+        by.sort_unstable();
+        by.dedup();
+        let mut out = vec![PACKED];
+        put_var(&mut out, self.tail);
+        put_var(&mut out, by.len() as u64);
+        let mut last = 0;
+        for &b in &by {
+            put_var(&mut out, b - last);
+            last = b;
+        }
+        put_var(&mut out, self.runs.len() as u64);
+        let stamp = |out: &mut Vec<u8>, t: &Stamp| {
+            put_var(out, by.binary_search(&t.by).unwrap_or(0) as u64);
+            put_var(out, t.n);
+            put_var(out, t.rev);
+            put_diff(out, t.rev, t.seen);
+        };
+        let mut next = 0u64;
+        for r in &self.runs {
+            let flags = u8::from(r.alive)
+                | u8::from(r.id == next) << 1
+                | u8::from(r.len == 1) << 2
+                | u8::from(r.ins == Stamp::default()) << 3
+                | u8::from(r.death == Stamp::default()) << 4
+                | u8::from(!r.also.is_empty()) << 5;
+            out.push(flags);
+            if r.id != next {
+                put_diff(&mut out, r.id, next);
+            }
+            if r.len != 1 {
+                put_var(&mut out, u64::from(r.len));
+            }
+            if r.ins != Stamp::default() {
+                stamp(&mut out, &r.ins);
+            }
+            if r.death != Stamp::default() {
+                stamp(&mut out, &r.death);
+            }
+            if !r.also.is_empty() {
+                put_var(&mut out, r.also.len() as u64);
+                for t in &r.also {
+                    stamp(&mut out, t);
+                }
+            }
+            next = r.id.wrapping_add(u64::from(r.len));
+        }
+        crate::io::base64_encode(&out)
+    }
+
+    /// The list [`Self::pack`] gave (an error for anything else, the form saved before included).
+    pub fn unpack(text: &str) -> Result<Self, String> {
+        let bytes = crate::io::base64_decode(text).ok_or("line ids: not base64")?;
+        let mut rd = Reader(&bytes);
+        if rd.byte()? != PACKED {
+            return Err("line ids: an unknown form".into());
+        }
+        let tail = rd.var()?;
+        let nby = rd.var()?;
+        // (Every number takes a byte at least: a count above what is left is no list.)
+        let room = |rd: &Reader, n: u64| if n > rd.0.len() as u64 { Err("line ids: cut short".to_string()) } else { Ok(n as usize) };
+        let mut by = Vec::with_capacity(room(&rd, nby)?);
+        let mut last = 0u64;
+        for _ in 0..nby {
+            last = last.checked_add(rd.var()?).ok_or("line ids: an author out of range")?;
+            by.push(last);
+        }
+        let nruns = rd.var()?;
+        let mut runs = Vec::with_capacity(room(&rd, nruns)?);
+        let stamp = |rd: &mut Reader| -> Result<Stamp, String> {
+            let b = *by.get(rd.var()? as usize).ok_or("line ids: an unknown author")?;
+            let n = rd.var()?;
+            let rev = rd.var()?;
+            let seen = rev.wrapping_sub(rd.diff(0)?);
+            Ok(Stamp { by: b, seen, n, rev })
+        };
+        let (mut next, mut total) = (0u64, 0u32);
+        for _ in 0..nruns {
+            let flags = rd.byte()?;
+            if flags >> 6 != 0 {
+                return Err("line ids: an unknown flag".into());
+            }
+            let id = if flags & 2 != 0 { next } else { rd.diff(next)? };
+            let len = if flags & 4 != 0 { 1 } else { u32::try_from(rd.var()?).map_err(|_| "line ids: a run too long")? };
+            total = total.checked_add(len).filter(|_| len > 0).ok_or("line ids: too many lines")?;
+            let ins = if flags & 8 != 0 { Stamp::default() } else { stamp(&mut rd)? };
+            let death = if flags & 16 != 0 { Stamp::default() } else { stamp(&mut rd)? };
+            let mut also = Vec::new();
+            if flags & 32 != 0 {
+                let k = rd.var()?;
+                for _ in 0..room(&rd, k)? {
+                    also.push(stamp(&mut rd)?);
+                }
+            }
+            runs.push(Run { id, len, alive: flags & 1 != 0, ins, death, also });
+            next = id.wrapping_add(u64::from(len));
+        }
+        if !rd.0.is_empty() {
+            return Err("line ids: more after the list".into());
+        }
+        let mut l = LineIds { runs, tail, idx: Index::default() };
+        l.reindex();
+        Ok(l)
+    }
+
+    /// The largest lease number the list uses: the ids of leased inserts (`1 << 63 | id << 22 |
+    /// i`), and the authors and their counts of the edits on it.
+    pub fn top_leased(&self) -> u64 {
+        let mut top = 0;
+        for r in &self.runs {
+            if r.id >> 63 == 1 {
+                top = top.max((r.id & !(1 << 63)) >> 22);
+            }
+            for st in [&r.ins, &r.death].into_iter().chain(&r.also) {
+                top = top.max(st.by).max(st.n);
+            }
+        }
+        top
     }
 
     /// Makes the lookups again from the runs.
@@ -779,20 +947,37 @@ mod tests {
         }
     }
 
-    /// A list saved before deletes of dead lines were noted (no `also`) reads back and saves the
-    /// same; one with a delete again names it.
+    /// A packed list (deletes again included) reads back as it was, lookups and all.
     #[test]
-    fn a_list_without_deletes_again_saves_as_before() {
+    fn a_list_packs_and_unpacks_to_itself() {
         let mut l = ids();
         l.delete_ids(&[(id(2), 2)], me(1, 1));
-        let old = serde_json::to_string(&l).expect("save");
-        assert!(!old.contains("also"), "{old}");
-        let back: LineIds = serde_json::from_str(&old).expect("load");
-        assert_eq!(serde_json::to_string(&back).expect("save"), old);
         l.delete_ids(&[(id(3), 1)], Stamp { by: 8, seen: 0, n: 1, rev: 2 });
-        let again = serde_json::to_string(&l).expect("save");
-        assert!(again.contains("also"), "{again}");
-        assert_eq!(serde_json::from_str::<LineIds>(&again).expect("load"), l);
+        let back = LineIds::unpack(&l.pack()).expect("load");
+        assert_eq!(back, l);
+        assert_eq!(back.idx.all, l.idx.all);
+        // Through the meta's JSON too, and a fresh list.
+        assert_eq!(serde_json::from_str::<LineIds>(&serde_json::to_string(&l).expect("save")).expect("load"), l);
+        assert_eq!(LineIds::unpack(&LineIds::new(9).pack()).expect("load"), LineIds::new(9));
+    }
+
+    /// The form saved before (runs as JSON) and broken text are turned down, not misread.
+    #[test]
+    fn a_list_in_another_form_is_turned_down() {
+        let mut l = ids();
+        l.delete_ids(&[(id(2), 2)], me(1, 1));
+        assert!(serde_json::from_str::<LineIds>(r#"{"runs":[],"tail":5}"#).is_err());
+        let p = l.pack();
+        let bytes = crate::io::base64_decode(&p).expect("base64");
+        for cut in 0..bytes.len() {
+            assert!(LineIds::unpack(&crate::io::base64_encode(&bytes[..cut])).is_err(), "cut at {cut}");
+        }
+        let mut more = bytes.clone();
+        more.push(0);
+        assert!(LineIds::unpack(&crate::io::base64_encode(&more)).is_err());
+        let mut other = bytes;
+        other[0] = 9;
+        assert!(LineIds::unpack(&crate::io::base64_encode(&other)).is_err());
     }
 
     /// The history the gc tests replay: who edited, having seen what, in server order.

@@ -683,6 +683,9 @@ struct Meta {
     order: Vec<(SheetId, ObjKind, Vec<u64>)>,
 }
 
+/// The meta's form: 2 has the line ids packed ([`LineIds::pack`]).
+const META_VERSION: u64 = 2;
+
 fn kind_rank(k: ObjKind) -> usize {
     sync_obj::ALL.iter().position(|x| *x == k).unwrap_or(usize::MAX)
 }
@@ -2535,7 +2538,7 @@ impl DocState {
             st.canchors.recs.iter().filter(|(rk, _)| live(rk.0)).map(|(rk, r)| (rk.0, rk.1, rk.2, r.clone())).collect();
         recs.sort_by_key(|x| (x.0, kind_rank(x.1), x.2));
         let meta = Meta {
-            v: 1,
+            v: META_VERSION as u32,
             sheets: wb.sheets.iter().map(|x| x.sync_id).collect(),
             lids,
             keys: by_kind(&st.ckeys),
@@ -2551,10 +2554,14 @@ impl DocState {
     /// Errors (and stays off) when the meta doesn't fit the workbook: guessing would make the
     /// edits of others land on other lines and objects.
     pub fn sync_join(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
-        let m: Meta = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
-        if m.v != 1 {
-            return Err(format!("sync meta: version {}", m.v));
+        // (Version 1, made while this was being written, has the line ids unpacked: it is turned
+        // down as any other version.)
+        let m: Json = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
+        let v = m.get("v").and_then(Json::as_u64).unwrap_or(0);
+        if v != META_VERSION {
+            return Err(format!("sync meta: version {v}"));
         }
+        let m: Meta = serde_json::from_value(m).map_err(|e| format!("sync meta: {e}"))?;
         if m.sheets.len() != self.wb.sheets.len() {
             return Err(format!("sync meta: {} sheets for {}", m.sheets.len(), self.wb.sheets.len()));
         }

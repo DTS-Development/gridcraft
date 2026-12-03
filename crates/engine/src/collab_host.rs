@@ -177,14 +177,8 @@ impl DocState {
         // Lines: a leased insert's ids are `1 << 63 | id << 22 | i`; each run records who put it
         // in and deleted it with their own count.
         for e in list("lids") {
-            for r in e.get(2).and_then(|l| l.get("runs")).and_then(Json::as_array).into_iter().flatten() {
-                let id = num(r.get("id"));
-                if id >> 63 == 1 {
-                    top = top.max((id & !(1 << 63)) >> 22);
-                }
-                for st in [r.get("ins"), r.get("death")].into_iter().flatten() {
-                    top = top.max(num(st.get("by"))).max(num(st.get("n")));
-                }
+            if let Some(l) = e.get(2).and_then(Json::as_str).and_then(|t| LineIds::unpack(t).ok()) {
+                top = top.max(l.top_leased());
             }
         }
         top
@@ -593,6 +587,13 @@ mod tests {
         let top = DocState::sync_max_id(Some(&meta), 2);
         assert!((70_000..71_000).contains(&top), "{top}");
         assert!(top >= 70_002, "three ids handed out: {top}");
+        // The line ids alone (packed in the meta) give the lease too.
+        let mut lines: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        for k in ["sheets", "keys", "order"] {
+            lines[k] = json!([]);
+        }
+        let top = DocState::sync_max_id(Some(&lines.to_string()), 0);
+        assert!((70_000..71_000).contains(&top), "from the line ids: {top}");
     }
 
     /// Seed 370 after a reset: someone deletes a table's columns while I (unconfirmed) delete its
