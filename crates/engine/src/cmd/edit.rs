@@ -598,11 +598,16 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
     let d = s.doc_mut()?;
     if d.sync.is_some() {
-        // Editing with others: my own edits only (see [`crate::DocState::sync_undo`]).
-        for _ in 0..steps {
-            if !d.sync_undo(false) {
-                break;
+        // Editing with others: my own edits only.
+        for k in 0..steps {
+            let Some(ops) = s.doc_mut()?.sync_undo_take(false) else { break };
+            if k > 0 {
+                // (Each step is a step of the other history: the last one is recorded by the command.)
+                let d = s.doc_mut()?;
+                d.sync_collect();
+                d.sync_record(None);
             }
+            super::sheet::sync_run_inverse(s, &ops)?;
         }
         return Ok(json!({"undone": ""}));
     }
@@ -626,11 +631,16 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
     let d = s.doc_mut()?;
     if d.sync.is_some() {
-        // Editing with others: my own edits only (see [`crate::DocState::sync_undo`]).
-        for _ in 0..steps {
-            if !d.sync_undo(true) {
-                break;
+        // Editing with others: my own edits only.
+        for k in 0..steps {
+            let Some(ops) = s.doc_mut()?.sync_undo_take(true) else { break };
+            if k > 0 {
+                // (Each step is a step of the other history: the last one is recorded by the command.)
+                let d = s.doc_mut()?;
+                d.sync_collect();
+                d.sync_record(None);
             }
+            super::sheet::sync_run_inverse(s, &ops)?;
         }
         return Ok(json!({"redone": ""}));
     }

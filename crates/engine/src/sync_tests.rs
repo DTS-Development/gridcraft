@@ -2709,6 +2709,67 @@ fn a_new_chart_collected_with_a_line_edit_reaches_the_others() {
     assert_converged(&mut room, 0);
 }
 
+/// One person, undo and redo among line edits and cell writes: with simultaneous editing on, they
+/// leave the workbook as they do with it off (a run of its own, so the seeds above keep their edits).
+#[test]
+fn one_person_undoes_the_same_with_sync_on_and_off() {
+    let seeds: u64 = std::env::var("PARITY_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
+    let mut wb = parity_base();
+    // (The room's sheet ids, so that the plain workbook reads the same.)
+    for (i, sh) in wb.sheets.iter_mut().enumerate() {
+        Arc::make_mut(sh).sync_id = i as u64 + 1;
+    }
+    let mut bad = Vec::new();
+    for seed in 0..seeds {
+        if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
+            continue;
+        }
+        let mut rng = Rng(seed * 6007 + 29);
+        let mut plain = Session::new();
+        plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let mut room = Room::with(wb.clone(), 1);
+        let mut steps = Vec::new();
+        for step in 0..14 {
+            let a = 1 + rng.below(9);
+            let b = a + rng.below(2);
+            let col = |x: u64| (b'A' + x as u8) as char;
+            let (c, p) = match rng.below(8) {
+                0 => ("home.insertRows", json!({"rows": format!("{a}:{b}")})),
+                1 => ("home.deleteRows", json!({"rows": format!("{a}:{b}")})),
+                2 => ("home.insertColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                3 => ("home.deleteColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                4 => ("cell.set", json!({"cell": format!("{}{a}", col(b)), "input": format!("{}", rng.below(50))})),
+                5 => ("edit.redo", json!({})),
+                _ => ("edit.undo", json!({})),
+            };
+            steps.push(format!("{c} {p}"));
+            let x = plain.execute(c, p.clone()).is_ok();
+            let y = room.clients[0].s.execute(c, p).is_ok();
+            if x != y {
+                bad.push(format!("seed {seed} step {step}: plain ok {x}, sync ok {y}: {steps:?}"));
+                break;
+            }
+            if rng.below(2) == 0 {
+                room.flush(0);
+                if rng.below(2) == 0 {
+                    room.deliver(0, usize::MAX);
+                }
+            }
+            let (want, got) = (normalized(&plain.doc().expect("doc").wb), normalized(&room.clients[0].doc().wb));
+            if want != got {
+                bad.push(format!("seed {seed} step {step} {steps:?}\n{}", show_diff(&want, &got)));
+                break;
+            }
+        }
+        room.settle();
+        let (want, got) = (normalized(&plain.doc().expect("doc").wb), normalized(&room.clients[0].doc().wb));
+        if want != got && bad.last().is_none_or(|l| !l.starts_with(&format!("seed {seed} "))) {
+            bad.push(format!("seed {seed} settled {steps:?}\n{}", show_diff(&want, &got)));
+        }
+    }
+    assert!(bad.is_empty(), "{} of {seeds} runs differ; first:\n{}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
+}
+
 /// A table made by one person while another puts in or deletes columns in its range (the delete
 /// may cover a column a third one put in): it has a column for each of its columns everywhere.
 #[test]
@@ -2839,6 +2900,346 @@ fn a_renamed_column_that_goes_takes_its_name_with_it() {
             room.clients[i].doc().wb.sheets[0].tables.iter().filter(|t| t.range.start.col >= 9).flat_map(|t| t.columns.iter().map(|c| c.name.clone())).collect();
         assert!(!names.iter().any(|n| n == "TRUE"), "client {i}: {names:?}");
         assert_eq!(names.len(), 3, "client {i}: {names:?}");
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// Taking back my delete of rows puts in new rows (new ids: the old ones are gone for everyone),
+/// and the cells and the formulas my delete broke come back on them.
+#[test]
+fn undoing_a_delete_of_rows_puts_the_cells_on_new_rows() {
+    let row_id = |room: &mut Room, i: usize, pos: u32| {
+        let ids = room.clients[i].doc().sync_line_ids().expect("ids").0;
+        ids.get(&(1, true)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(1, true, 0))).id_at(pos)
+    };
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[7], ["=J5*2"]]})).expect("set");
+    room.clients[0].s.execute("range.setValues", json!({"range": "L2", "values": [["=J6+1"]]})).expect("set");
+    room.settle();
+    let old = [row_id(&mut room, 0, 4), row_id(&mut room, 0, 5)];
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
+    room.settle();
+    set(&mut room, 1, "A1", 1.0);
+    room.settle();
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        let now = [row_id(&mut room, i, 4), row_id(&mut room, i, 5)];
+        assert!(now.iter().all(|id| id.is_some() && !old.contains(id)), "c{i}: rows {now:?} were {old:?}");
+        assert_eq!(value_at(&mut room, i, "J5"), "7", "c{i}");
+        assert_eq!(value_at(&mut room, i, "J6"), "14", "c{i}");
+        let f = room.clients[i].doc().wb.sheets[0].cells.get(CellRef::parse("L2").expect("cell")).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
+        assert_eq!(f.as_deref(), Some("J6+1"), "c{i}");
+    }
+    assert_eq!(row_id(&mut room, 0, 4), row_id(&mut room, 1, 4));
+    assert_converged(&mut room, 0);
+}
+
+/// One person gives a chart new data while another moves it: the move says nothing about the
+/// series, so the new data stays where the lines take it (a row put in after included).
+#[test]
+fn moving_a_chart_leaves_the_series_someone_else_gave_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[1].s.execute("chart.selectData", json!({"range": "D1:E2"})).expect("data");
+        room.clients[0].s.execute("chart.move", json!({"at": "H10"})).expect("move");
+        room.flush(first);
+        room.deliver(1 - first, usize::MAX);
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "A:A"})).expect("insert");
+        room.settle();
+        let series = |wb: &Workbook| wb.sheets[0].charts.iter().map(|c| c.series.iter().map(|x| x.values.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            assert_eq!(series(&d.wb), series(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
+        }
+        assert_eq!(series(&room.clients[0].doc().wb), series(&room.clients[1].doc().wb), "first {first}");
+    }
+}
+
+/// Taking back my delete of a sheet puts it in again under a new id (the old one is gone for
+/// everyone), with its cells, and the formulas my delete broke point at it again. An older step
+/// of mine on it still takes back its edit there, and a write of theirs elsewhere stays.
+#[test]
+fn undoing_a_delete_of_a_sheet_puts_it_back_under_a_new_id() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    let name = room.clients[0].doc().wb.sheets[1].name.clone();
+    let c = &mut room.clients[0].s;
+    c.execute("cell.set", json!({"cell": "B2", "sheet": name, "input": "7"})).expect("set");
+    c.execute("cell.set", json!({"cell": "B3", "sheet": name, "input": "8"})).expect("set");
+    room.clients[1].s.execute("cell.set", json!({"cell": "J1", "sheet": 0, "input": format!("={name}!B2+1")})).expect("formula");
+    room.settle();
+    let old = room.clients[0].doc().wb.sheets[1].sync_id;
+    room.clients[0].s.execute("home.deleteSheet", json!({"sheet": name})).expect("delete");
+    room.settle();
+    assert_eq!(room.clients[1].doc().wb.sheets.len(), 1);
+    set(&mut room, 1, "J2", 5.0);
+    undo(&mut room, 0);
+    room.settle();
+    let text = |room: &mut Room, i: usize, si: usize, cell: &str| {
+        let at = CellRef::parse(cell).expect("cell");
+        room.clients[i].doc().wb.sheets[si].cells.get(at).map_or("-".to_string(), |c| format!("{:?}", c.value))
+    };
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets.len(), 2, "client {i}");
+        assert_eq!(d.wb.sheets[1].name, name, "client {i}");
+        assert_ne!(d.wb.sheets[1].sync_id, old, "client {i}: a new id");
+        assert_eq!(text(&mut room, i, 1, "B2"), "Number(7.0)", "client {i}");
+        assert_eq!(value_at(&mut room, i, "J1"), "8", "client {i}: the formula reads the sheet again");
+        assert_eq!(value_at(&mut room, i, "J2"), "5", "client {i}: their write stays");
+    }
+    assert_converged(&mut room, 0);
+    // The step before the delete (B3) takes back its write on the sheet that came back.
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(text(&mut room, i, 1, "B3"), "-", "client {i}");
+        assert_eq!(text(&mut room, i, 1, "B2"), "Number(7.0)", "client {i}");
+    }
+    assert_converged(&mut room, 0);
+    // Redo twice deletes it again; one more undo brings it back under yet another id.
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.settle();
+    let second = room.clients[1].doc().wb.sheets.len();
+    assert_eq!(second, 1);
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(room.clients[i].doc().wb.sheets.len(), 2, "client {i}");
+        assert_eq!(text(&mut room, i, 1, "B3"), "Number(8.0)", "client {i}");
+        assert_eq!(value_at(&mut room, i, "J1"), "8", "client {i}");
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// Three people take back their deletes at once (none has seen the others' undo): the lines and
+/// sheets that come back get new ids from each one's own lease, so no two ids meet, none is an
+/// id the deletes took, and everyone ends up with the same lines, sheets and cells.
+#[test]
+fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
+    let mut room = Room::new(3);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[1], [2]]})).expect("set");
+    room.clients[1].s.execute("range.setValues", json!({"range": "J10:J11", "values": [[3], [4]]})).expect("set");
+    room.clients[2].s.execute("range.setValues", json!({"range": "C1:D1", "values": [[5, 6]]})).expect("set");
+    for i in 0..2 {
+        room.clients[i].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    }
+    room.settle();
+    for c in &mut room.clients {
+        Arc::make_mut(&mut c.doc().wb).active_sheet = 0;
+    }
+    let names: Vec<String> = room.clients[0].doc().wb.sheets[1..].iter().map(|s| s.name.clone()).collect();
+    room.clients[0].s.execute("cell.set", json!({"cell": "A1", "sheet": names[0], "input": "7"})).expect("set");
+    room.clients[1].s.execute("cell.set", json!({"cell": "A1", "sheet": names[1], "input": "8"})).expect("set");
+    room.settle();
+    let all_ids = |room: &mut Room, i: usize| {
+        // (Lines nobody touched are not listed; they stand on the sheet's first ids.)
+        let lids = room.clients[i].doc().sync_line_ids().expect("ids").0;
+        let sheets: Vec<u64> = room.clients[i].doc().wb.sheets.iter().map(|s| s.sync_id).collect();
+        let mut ids = sheets.clone();
+        for s in sheets {
+            for rows in [true, false] {
+                let l = lids.get(&(s, rows)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(s, rows, 0)));
+                ids.extend((0..40).filter_map(|p| l.id_at(p)));
+            }
+        }
+        ids
+    };
+    let line = |room: &mut Room, rows: bool, pos: u32| {
+        let s = room.clients[0].doc().wb.sheets[0].sync_id;
+        let lids = room.clients[0].doc().sync_line_ids().expect("ids").0;
+        lids.get(&(s, rows))
+            .cloned()
+            .unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(s, rows, 0)))
+            .id_at(pos)
+            .expect("line")
+    };
+    let mut gone: Vec<u64> =
+        [(true, 4), (true, 5), (true, 9), (true, 10), (false, 2), (false, 3)].into_iter().map(|(r, p)| line(&mut room, r, p)).collect();
+    let sheet_ids: Vec<u64> = room.clients[0].doc().wb.sheets[1..].iter().map(|s| s.sync_id).collect();
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
+    room.clients[1].s.execute("home.deleteRows", json!({"rows": "10:11"})).expect("delete");
+    room.clients[2].s.execute("home.deleteColumns", json!({"cols": "C:D"})).expect("delete");
+    room.settle();
+    for (i, name) in names.iter().enumerate() {
+        room.clients[i].s.execute("home.deleteSheet", json!({"sheet": name})).expect("delete");
+    }
+    room.settle();
+    gone.extend(&sheet_ids);
+    assert!(all_ids(&mut room, 0).iter().all(|id| !gone.contains(id)));
+    // Each takes back the sheet delete, then the line delete, before anyone hears of the others.
+    for i in 0..3 {
+        undo(&mut room, i);
+        if i < 2 {
+            undo(&mut room, i);
+        }
+    }
+    room.settle();
+    for i in 0..3 {
+        let ids = all_ids(&mut room, i);
+        let mut seen = std::collections::HashSet::new();
+        let twice: Vec<u64> = ids.iter().filter(|id| !seen.insert(**id)).copied().collect();
+        assert!(twice.is_empty(), "c{i}: ids given twice {twice:?}");
+        let back: Vec<u64> = ids.iter().filter(|id| gone.contains(id)).copied().collect();
+        assert!(back.is_empty(), "c{i}: ids the deletes took came back {back:?}");
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets.len(), 3, "c{i}");
+        assert!(d.wb.sheets.iter().all(|s| !sheet_ids.contains(&s.sync_id)), "c{i}");
+        for (cell, v) in [("J5", "1"), ("J6", "2"), ("J10", "3"), ("J11", "4"), ("C1", "5"), ("D1", "6")] {
+            assert_eq!(value_at(&mut room, i, cell), v, "c{i} {cell}");
+        }
+        for (k, v) in ["7", "8"].iter().enumerate() {
+            let d = room.clients[i].doc();
+            let sh = d.wb.sheets.iter().find(|s| s.name == names[k]).expect("sheet back");
+            let got = sh.cells.get(CellRef::parse("A1").expect("cell")).map(|c| format!("{:?}", c.value));
+            assert!(got.as_deref().is_some_and(|g| g.contains(v)), "c{i} {}: {got:?}", names[k]);
+        }
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// Client `i` reopens the saved copy (as client `from` has it) after a reset, its undo steps
+/// carried over (see [`DocState::sync_take_history`]); its unconfirmed edits are not laid again
+/// here (`lost`, `rejected` as the host tells).
+fn reset_client(room: &mut Room, i: usize, from: usize, lost: usize, rejected: bool) {
+    let h = room.clients[i].doc().sync_take_history().expect("history");
+    let (wb, meta, rev) = room.clients[from].doc().sync_snapshot().expect("snapshot");
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).expect("write");
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).expect("read");
+    let mut s = Session::new();
+    s.add_document(DocState::new(back, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    d.sync_join(&meta, (9000 + 1000 * i as u64, 1000), rev, 0).expect("join");
+    d.sync_restore_history(h, lost, rejected);
+    room.clients[i] = Client { s, seen: rev as usize };
+}
+
+/// A reset keeps my undo steps: they move with the rows others put in meanwhile, a cell someone
+/// else wrote meanwhile stays theirs, and a row I deleted comes back where it was.
+#[test]
+fn a_reset_keeps_my_undo_steps_over_what_others_did_meanwhile() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J1", 1.0);
+    set(&mut room, 0, "J5", 5.0);
+    set(&mut room, 0, "J8", 8.0);
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "8:8"})).expect("delete");
+    room.settle();
+    // Others go on while I am away (nothing of theirs reaches me).
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "1:2"})).expect("insert");
+    set(&mut room, 1, "J3", 9.0);
+    room.flush(1);
+    room.deliver(1, usize::MAX);
+    reset_client(&mut room, 0, 1, 0, false);
+    assert_eq!(value_at(&mut room, 0, "J7"), "5");
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J10"), "8", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J10"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J3"), "9", "c{i}");
+    }
+    assert_eq!(room.clients[0].doc().sync_take_notices(), vec![crate::sync::UNDO_NOTHING.to_string()]);
+    // Taken back steps are made again too.
+    let redo = |room: &mut Room| room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    redo(&mut room);
+    redo(&mut room);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "5", "c{i}");
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// The steps of my edits a reset could not keep go: the ones the server turned down, or all the
+/// unconfirmed ones when some were lost. The confirmed ones stay.
+#[test]
+fn a_reset_drops_the_steps_of_my_edits_it_did_not_keep() {
+    for (lost, rejected) in [(1, false), (0, true)] {
+        let mut room = Room::new(2);
+        set(&mut room, 0, "J1", 1.0);
+        room.settle();
+        set(&mut room, 0, "J2", 2.0);
+        // The batch with J2 goes out and is turned down (it never reaches the log).
+        drop(room.clients[0].doc().sync_take_local());
+        set(&mut room, 0, "J3", 3.0);
+        reset_client(&mut room, 0, 1, lost, rejected);
+        assert_eq!(value_at(&mut room, 0, "J1"), "1");
+        // J3's step stays only when the turned-down batch was all that went (it was not lost).
+        if rejected {
+            undo(&mut room, 0);
+            assert_eq!(room.clients[0].doc().sync_take_notices(), vec![crate::sync::UNDO_NOTHING.to_string()], "rejected");
+        }
+        undo(&mut room, 0);
+        room.settle();
+        for i in 0..2 {
+            assert_eq!(value_at(&mut room, i, "J1"), "-", "lost {lost} c{i}");
+        }
+        assert!(!room.clients[0].doc().sync_can_undo(false), "lost {lost} rejected {rejected}");
+        assert_converged(&mut room, 0);
+    }
+}
+
+/// A drag runs its command over and over: the steps it makes become one (as without others),
+/// taken back at once over what others did meanwhile; the undo list shows the names.
+#[test]
+fn steps_of_a_drag_become_one() {
+    let mut room = Room::new(2);
+    let list = |room: &mut Room| room.clients[0].s.execute("history.list", json!({})).expect("list");
+    set(&mut room, 0, "J1", 1.0);
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+    room.clients[0].doc().sync_coalesce_last();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "5:5"})).expect("insert");
+    room.clients[0].doc().sync_coalesce_last();
+    set(&mut room, 0, "J6", 6.0);
+    set(&mut room, 0, "J7", 7.0);
+    room.clients[0].doc().sync_coalesce_last();
+    // Others put rows in above and write meanwhile.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "1:1"})).expect("insert");
+    set(&mut room, 1, "K9", 9.0);
+    room.settle();
+    let before = list(&mut room);
+    assert_eq!(before["undo"].as_array().map(Vec::len), Some(3), "{before}");
+    assert_eq!(before["undo"][0], before["undo"][2], "{before}");
+    assert_ne!(before["undo"][0], before["undo"][1], "{before}");
+    assert_eq!(value_at(&mut room, 0, "K11"), "9");
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "-", "c{i}");
+        assert_eq!(value_at(&mut room, i, "J8"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        // The two rows of mine went; theirs and what they wrote stay.
+        assert_eq!(value_at(&mut room, i, "J2"), "1", "c{i}");
+        assert_eq!(value_at(&mut room, i, "K9"), "9", "c{i}");
+    }
+    let after = list(&mut room);
+    assert_eq!(after["undo"], json!([before["undo"][2]]), "{after}");
+    assert_eq!(after["redo"], json!([before["undo"][1], before["undo"][0]]), "{after}");
+    // Made again at once too.
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "K11"), "9", "c{i}");
     }
     assert_converged(&mut room, 0);
 }

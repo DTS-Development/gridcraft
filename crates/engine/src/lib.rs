@@ -412,7 +412,7 @@ impl Session {
         if let Some(d) = self.active_mut() {
             d.sync_collect();
             // (An edit made outside a command is not a step of the undo history.)
-            d.sync_record(false);
+            d.sync_record(None);
         }
         let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
@@ -460,7 +460,7 @@ impl Session {
             && let Some(d) = self.active_mut()
         {
             d.sync_collect();
-            d.sync_record(spec.undoable);
+            d.sync_record(spec.undoable.then(|| spec.label.trim_end_matches('…')));
         }
         result
     }
