@@ -219,6 +219,9 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             _ => vec![x.clone()],
         },
         Op::SheetDelete { id } => match x {
+            // A step-aside rename of my table whose sheet I deleted still says what my formulas
+            // elsewhere that named the table name now (it finds no table to rename).
+            Op::Obj { .. } if step_aside(x).is_some() => vec![x.clone()],
             Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } if s == id => {
                 vec![]
             }

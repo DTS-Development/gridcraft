@@ -480,6 +480,11 @@ pub fn set_far(an: &mut Anchors, rk: (SheetId, ObjKind, u64), item: &Json, lids:
 /// to do (the object is hidden: it is changed or removed here, not in the sheet).
 pub fn note_obj(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit) -> bool {
     let rk = (s, kind, key);
+    // The filter is one per sheet: a new one takes the place of a hidden one too, which so can
+    // never come back next to it.
+    if kind == ObjKind::Filter && matches!(edit, ObjEdit::Put { props: None, .. }) {
+        an.recs.retain(|k, r| !(k.0 == s && k.1 == ObjKind::Filter && k.2 != key && r.hidden.is_some()));
+    }
     let Some(rec) = an.recs.get_mut(&rk) else { return false };
     let hidden = rec.hidden.is_some();
     match edit {
