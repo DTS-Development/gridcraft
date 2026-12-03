@@ -2709,6 +2709,67 @@ fn a_new_chart_collected_with_a_line_edit_reaches_the_others() {
     assert_converged(&mut room, 0);
 }
 
+/// One person, undo and redo among line edits and cell writes: with simultaneous editing on, they
+/// leave the workbook as they do with it off (a run of its own, so the seeds above keep their edits).
+#[test]
+fn one_person_undoes_the_same_with_sync_on_and_off() {
+    let seeds: u64 = std::env::var("PARITY_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
+    let mut wb = parity_base();
+    // (The room's sheet ids, so that the plain workbook reads the same.)
+    for (i, sh) in wb.sheets.iter_mut().enumerate() {
+        Arc::make_mut(sh).sync_id = i as u64 + 1;
+    }
+    let mut bad = Vec::new();
+    for seed in 0..seeds {
+        if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
+            continue;
+        }
+        let mut rng = Rng(seed * 6007 + 29);
+        let mut plain = Session::new();
+        plain.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let mut room = Room::with(wb.clone(), 1);
+        let mut steps = Vec::new();
+        for step in 0..14 {
+            let a = 1 + rng.below(9);
+            let b = a + rng.below(2);
+            let col = |x: u64| (b'A' + x as u8) as char;
+            let (c, p) = match rng.below(8) {
+                0 => ("home.insertRows", json!({"rows": format!("{a}:{b}")})),
+                1 => ("home.deleteRows", json!({"rows": format!("{a}:{b}")})),
+                2 => ("home.insertColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                3 => ("home.deleteColumns", json!({"cols": format!("{}:{}", col(a - 1), col(b - 1))})),
+                4 => ("cell.set", json!({"cell": format!("{}{a}", col(b)), "input": format!("{}", rng.below(50))})),
+                5 => ("edit.redo", json!({})),
+                _ => ("edit.undo", json!({})),
+            };
+            steps.push(format!("{c} {p}"));
+            let x = plain.execute(c, p.clone()).is_ok();
+            let y = room.clients[0].s.execute(c, p).is_ok();
+            if x != y {
+                bad.push(format!("seed {seed} step {step}: plain ok {x}, sync ok {y}: {steps:?}"));
+                break;
+            }
+            if rng.below(2) == 0 {
+                room.flush(0);
+                if rng.below(2) == 0 {
+                    room.deliver(0, usize::MAX);
+                }
+            }
+            let (want, got) = (normalized(&plain.doc().expect("doc").wb), normalized(&room.clients[0].doc().wb));
+            if want != got {
+                bad.push(format!("seed {seed} step {step} {steps:?}\n{}", show_diff(&want, &got)));
+                break;
+            }
+        }
+        room.settle();
+        let (want, got) = (normalized(&plain.doc().expect("doc").wb), normalized(&room.clients[0].doc().wb));
+        if want != got && bad.last().is_none_or(|l| !l.starts_with(&format!("seed {seed} "))) {
+            bad.push(format!("seed {seed} settled {steps:?}\n{}", show_diff(&want, &got)));
+        }
+    }
+    assert!(bad.is_empty(), "{} of {seeds} runs differ; first:\n{}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
+}
+
 /// A table made by one person while another puts in or deletes columns in its range (the delete
 /// may cover a column a third one put in): it has a column for each of its columns everywhere.
 #[test]
@@ -2744,4 +2805,35 @@ fn a_new_table_keeps_a_column_for_each_when_its_columns_change_at_once() {
             }
         }
     }
+}
+
+/// Taking back my delete of rows puts in new rows (new ids: the old ones are gone for everyone),
+/// and the cells and the formulas my delete broke come back on them.
+#[test]
+fn undoing_a_delete_of_rows_puts_the_cells_on_new_rows() {
+    let row_id = |room: &mut Room, i: usize, pos: u32| {
+        let ids = room.clients[i].doc().sync_line_ids().expect("ids").0;
+        ids.get(&(1, true)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(1, true, 0))).id_at(pos)
+    };
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[7], ["=J5*2"]]})).expect("set");
+    room.clients[0].s.execute("range.setValues", json!({"range": "L2", "values": [["=J6+1"]]})).expect("set");
+    room.settle();
+    let old = [row_id(&mut room, 0, 4), row_id(&mut room, 0, 5)];
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
+    room.settle();
+    set(&mut room, 1, "A1", 1.0);
+    room.settle();
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        let now = [row_id(&mut room, i, 4), row_id(&mut room, i, 5)];
+        assert!(now.iter().all(|id| id.is_some() && !old.contains(id)), "c{i}: rows {now:?} were {old:?}");
+        assert_eq!(value_at(&mut room, i, "J5"), "7", "c{i}");
+        assert_eq!(value_at(&mut room, i, "J6"), "14", "c{i}");
+        let f = room.clients[i].doc().wb.sheets[0].cells.get(CellRef::parse("L2").expect("cell")).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
+        assert_eq!(f.as_deref(), Some("J6+1"), "c{i}");
+    }
+    assert_eq!(row_id(&mut room, 0, 4), row_id(&mut room, 1, 4));
+    assert_converged(&mut room, 0);
 }
