@@ -388,7 +388,9 @@ fn fresh_ends(op: &mut Op, old: &Lids, new: &Lids, limit: u64) {
         .unwrap_or(0);
     });
     let (rl, cl) = (list(new, *s, true), list(new, *s, false));
-    sizes.retain(|&(id, _)| (rl.rank(id).is_some() && !stale(&rl, id)) || (cl.rank(id).is_some() && !stale(&cl, id)));
+    // (A size names its line without the axis, and the rows' list may reach into the ids of the
+    // columns: one stale in either list goes, as the send check looks at both.)
+    sizes.retain(|&(id, _)| (rl.rank(id).is_some() || cl.rank(id).is_some()) && !stale(&rl, id) && !stale(&cl, id));
 }
 
 /// `op` transformed over the others' line edits (theirs ordered first, as the server did). `None`

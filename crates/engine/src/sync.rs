@@ -2693,6 +2693,31 @@ impl DocState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sync_too_old(&self) -> Vec<String> {
+        let Some(st) = self.sync.as_deref() else { return vec![] };
+        let limit = st.client.rev().saturating_sub(st.gc_window);
+        let old = |s: SheetId, rows: bool, id: u64| id > 1 && st.lids.get(&(s, rows)).and_then(|l| l.died_at(id)).is_some_and(|d| d <= limit);
+        let mut out = Vec::new();
+        for op in st.client.pending().iter().filter(|op| too_old(op, &st.lids, limit)) {
+            if let Op::Obj { s, kind, edit: ObjEdit::Put { ends, sizes, .. }, .. } = op {
+                put_ends_mut(*kind, *s, &mut ends.clone(), &mut |t, rows, id, e| {
+                    if old(t, rows, *id) {
+                        out.push(format!("end s{t} rows{rows} {id} is_end{e} died {:?}", st.lids.get(&(t, rows)).and_then(|l| l.died_at(*id))));
+                    }
+                });
+                for &(id, _) in sizes {
+                    if old(*s, true, id) || old(*s, false, id) {
+                        out.push(format!("size {id}"));
+                    }
+                }
+            } else {
+                out.push(format!("limit {limit} {op:?}"));
+            }
+        }
+        out
+    }
+
     /// Why my edits wait for a resync (see [`Self::sync_take_local`]): the host asks for one.
     pub fn sync_take_resync(&mut self) -> Option<String> {
         self.sync.as_mut()?.resync.take()

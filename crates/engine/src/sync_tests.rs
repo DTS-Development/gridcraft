@@ -127,7 +127,7 @@ impl Room {
         }
         self.submit(i, out);
         // The floor the server sends with what it gives out: everyone has had all up to it.
-        if gc_window().is_some() {
+        if gc_window().is_some() && GC_TEST.with(|c| c.get().1).is_none_or(|k| k == i) {
             let floor = self.floor();
             self.clients[i].doc().sync_set_floor(floor);
         }
@@ -955,17 +955,21 @@ fn big_sheet_timing() {
     // 100 edits at each twentieth of the session, and then the runs, the size of the meta a
     // saved copy carries and the time of working the merges out. `LONG_EDITS` sets the length
     // (2000 by default).
+    // `LONG_ROWS=n`: the edits fall in the first `n` rows, with a merge every 100 of them
+    // (by default 3000 rows and 1000 merges in the first 2000).
     let edits: u32 = std::env::var("LONG_EDITS").ok().and_then(|x| x.parse().ok()).unwrap_or(2000).max(2000);
+    let span: Option<u32> = std::env::var("LONG_ROWS").ok().and_then(|x| x.parse().ok());
+    let (rows, merges, gap) = span.map_or((3000, 1000, 2), |n| (n.max(20) - 10, n / 100, 100));
     let mut wb = Workbook::new();
     if let Some(sh) = wb.sheet_mut(0) {
-        sh.merges = (0..1000u32).map(|i| gridcraft_core::RangeRef::new(CellRef::new(2 * i, 0), CellRef::new(2 * i, 1))).collect();
+        sh.merges = (0..merges).map(|i| gridcraft_core::RangeRef::new(CellRef::new(gap * i, 0), CellRef::new(gap * i, 1))).collect();
     }
     let mut room = Room::with(wb, 2);
     let step = edits / 20;
     let (mut lap, mut laps) = (std::time::Duration::ZERO, Vec::new());
     for k in 0..edits {
         let from = t.elapsed();
-        let (cmd, row) = if k % 2 == 0 { ("home.insertRows", 7 + (k * 37) % 3000) } else { ("home.deleteRows", 5 + (k * 53) % 3000) };
+        let (cmd, row) = if k % 2 == 0 { ("home.insertRows", 7 + (k * 37) % rows) } else { ("home.deleteRows", 5 + (k * 53) % rows) };
         room.clients[(k % 2) as usize].s.execute(cmd, json!({"rows": format!("{row}:{row}")})).expect("edit");
         room.settle();
         if k % step < 100 {
@@ -3156,14 +3160,99 @@ fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
 
 /// `SYNC_GC=w`: the id lists drop lines dead more than `w` orders below the server's floor, which
 /// the test server sends (the fuzz runs with a small window, so that it happens often).
+/// (A test of its own sets it with [`GC_TEST`].)
 fn gc_window() -> Option<u64> {
-    std::env::var("SYNC_GC").ok().and_then(|x| x.parse().ok())
+    GC_TEST.with(|c| c.get().0).or_else(|| std::env::var("SYNC_GC").ok().and_then(|x| x.parse().ok()))
 }
 
 thread_local! {
     /// Resyncs the send check asked for, and leases handed to clients that joined again.
     static GC_RESYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NEXT_LEASE: std::cell::Cell<u64> = const { std::cell::Cell::new(100_000) };
+    /// The window a test sets, and the one client the floor goes to (`None`: all).
+    static GC_TEST: std::cell::Cell<(Option<u64>, Option<usize>)> = const { std::cell::Cell::new((None, None)) };
+}
+
+/// Random edits in rooms with a GC window of `w`, the floor going only to client `only` when it
+/// is given: the lists then are cleared at other times (or not at all) on each client, and the
+/// room still comes to one state. Returns the runs dropped and the resyncs asked for.
+fn gc_rounds(seeds: u64, w: u64, only: Option<usize>, late: bool) -> (usize, usize) {
+    GC_TEST.with(|c| c.set((Some(w), only)));
+    let start = (crate::sync::GC_DROPPED.with(std::cell::Cell::get), GC_RESYNCS.with(std::cell::Cell::get));
+    for seed in 1..=seeds {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let n = 2 + (seed % 2) as usize;
+        let mut room = Room::new(n);
+        for step in 0..200 {
+            // Half way, someone joins on the saved copy of the one furthest on.
+            if late && step == 100 {
+                let from = (0..room.clients.len()).max_by_key(|&j| room.clients[j].seen).unwrap_or(0);
+                room.clients.push(Room::with(base(), 1).clients.remove(0));
+                let k = room.clients.len() - 1;
+                rejoin_client(&mut room, k, from);
+            }
+            let i = rng.below(room.clients.len() as u64) as usize;
+            match rng.below(5) {
+                0..=2 => random_edit_structural(&mut rng, &mut room.clients[i]),
+                3 => room.flush(i),
+                _ => {
+                    let max = 1 + rng.below(3) as usize;
+                    room.deliver(i, max)
+                }
+            }
+        }
+        assert_converged(&mut room, seed);
+    }
+    GC_TEST.with(|c| c.set((None, None)));
+    (crate::sync::GC_DROPPED.with(std::cell::Cell::get) - start.0, GC_RESYNCS.with(std::cell::Cell::get) - start.1)
+}
+
+/// Every client clears its lists when the floor comes to it (each at its own time).
+#[test]
+fn gc_on_each_client_at_its_own_time_converges() {
+    let (dropped, resyncs) = gc_rounds(40, 5, None, false);
+    assert!(dropped > 0 && resyncs > 0, "dropped {dropped} resyncs {resyncs}");
+}
+
+/// Only one client ever clears its lists: the others keep every dead line, and resolve the same.
+#[test]
+fn gc_on_one_client_only_converges() {
+    let (dropped, _) = gc_rounds(40, 5, Some(0), false);
+    assert!(dropped > 0, "dropped {dropped}");
+}
+
+/// Someone joins half way on a saved copy whose lists were cleared, and edits with the rest.
+#[test]
+fn gc_late_joiner_converges() {
+    let (dropped, _) = gc_rounds(40, 5, None, true);
+    assert!(dropped > 0, "dropped {dropped}");
+}
+
+/// An edit held back while the others went far on (past the window) is not sent as it is: the
+/// client resyncs and lays it again, and it is there for everyone.
+#[test]
+fn gc_held_edit_resyncs_and_is_kept() {
+    GC_TEST.with(|c| c.set((Some(5), None)));
+    let mut room = Room::new(2);
+    // Client 1 puts a row in after row 3 and holds it.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "4:4"})).expect("insert");
+    room.clients[1].s.execute("cell.set", json!({"cell": "A4", "input": "held"})).expect("set");
+    // Client 0 takes rows 2..3 out and goes on for a while.
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "2:3"})).expect("delete");
+    room.flush(0);
+    for k in 0..20 {
+        room.clients[0].s.execute("cell.set", json!({"cell": format!("K{}", k + 1), "input": k.to_string()})).expect("set");
+        room.flush(0);
+        room.deliver(0, usize::MAX);
+    }
+    let before = GC_RESYNCS.with(std::cell::Cell::get);
+    room.deliver(1, usize::MAX);
+    assert!(GC_RESYNCS.with(std::cell::Cell::get) > before, "the held edit went out as it was");
+    room.settle();
+    assert_converged(&mut room, 0);
+    let held = Value::Text("held".into());
+    assert!(room.clients[0].doc().wb.sheets[0].cells.iter().any(|(_, c)| c.value == held), "the held edit is gone");
+    GC_TEST.with(|c| c.set((None, None)));
 }
 
 /// Client `i` resyncs as the host does: its undo steps and unconfirmed edits taken out, the saved
@@ -3197,8 +3286,9 @@ fn rejoin_client(room: &mut Room, i: usize, from: usize) {
     let lost = d.sync_reapply(u).expect("reapply");
     d.sync_restore_history(h, lost, false);
     // What was laid again goes out now, and passes the check.
+    let bad = d.sync_too_old();
     let out = d.sync_take_local();
-    assert!(d.sync_take_resync().is_none(), "c{i}: the edits laid again fail the send check");
+    assert!(d.sync_take_resync().is_none(), "c{i}: the edits laid again fail the send check: {bad:?}");
     room.clients[i] = Client { s, seen: rev as usize };
     room.submit(i, out);
 }
