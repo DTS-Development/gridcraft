@@ -2837,3 +2837,25 @@ fn undoing_a_delete_of_rows_puts_the_cells_on_new_rows() {
     assert_eq!(row_id(&mut room, 0, 4), row_id(&mut room, 1, 4));
     assert_converged(&mut room, 0);
 }
+
+/// One person gives a chart new data while another moves it: the move says nothing about the
+/// series, so the new data stays where the lines take it (a row put in after included).
+#[test]
+fn moving_a_chart_leaves_the_series_someone_else_gave_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[1].s.execute("chart.selectData", json!({"range": "D1:E2"})).expect("data");
+        room.clients[0].s.execute("chart.move", json!({"at": "H10"})).expect("move");
+        room.flush(first);
+        room.deliver(1 - first, usize::MAX);
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "A:A"})).expect("insert");
+        room.settle();
+        let series = |wb: &Workbook| wb.sheets[0].charts.iter().map(|c| c.series.iter().map(|x| x.values.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            assert_eq!(series(&d.wb), series(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
+        }
+        assert_eq!(series(&room.clients[0].doc().wb), series(&room.clients[1].doc().wb), "first {first}");
+    }
+}

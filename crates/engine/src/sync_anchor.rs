@@ -330,6 +330,42 @@ pub fn set_anchors(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, ends: 
     }
 }
 
+/// [`set_anchors`] for a write of the properties `props` (`None`: the whole object): a chart's
+/// series references move only with its series, its place only with its place (the ends carry
+/// both, as the author saw them).
+pub fn set_anchors_of(an: &mut Anchors, s: SheetId, kind: ObjKind, key: u64, ends: &[u64], item: Option<&Json>, props: Option<&[String]>) {
+    let rk = (s, kind, key);
+    let old = if kind == ObjKind::Chart && props.is_some() { an.recs.get(&rk).cloned() } else { None };
+    set_anchors(an, s, kind, key, ends, item);
+    let (Some(old), Some(p)) = (old, props) else { return };
+    let series = p.iter().any(|f| f == "series");
+    let place = p.iter().any(|f| f != "series" && is_range_field(f));
+    match an.recs.get_mut(&rk) {
+        Some(r) => {
+            if !series {
+                r.series = old.series;
+            }
+            if !place {
+                r.parts = old.parts;
+                r.float = old.float;
+            }
+        }
+        None => {
+            let mut keep = old;
+            if series {
+                keep.series = Vec::new();
+            }
+            if place {
+                keep.parts = Vec::new();
+                keep.float = None;
+            }
+            if !keep.parts.is_empty() || !keep.series.is_empty() {
+                an.recs.insert(rk, keep);
+            }
+        }
+    }
+}
+
 /// Gives every object of `sh` that has no anchors the ones its numbers stand for on `lids`
 /// (right when no line edit is on its way: the numbers and the lists agree).
 pub fn ensure_sheet(an: &mut Anchors, wb: &Workbook, sh: &Sheet, keys: &mut crate::sync_obj::Keys, lids: &Lids) {
