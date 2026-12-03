@@ -29,8 +29,10 @@ fn table_put_over((item, mine, ends): TablePut, (theirs_item, theirs, theirs_end
     let mut props: Vec<String> =
         mine.iter().filter(|p| *p != "range" && *p != "columns" && (x_later || !theirs.contains(p))).cloned().collect();
     // The range is written by a change that wrote it, or that wins a column list against one
-    // that changed the list (its span must go with its list); a header rename alone leaves it.
-    if !has(mine, "range") && !(cols && has(theirs, "columns")) {
+    // that changed the list and its span (its span must go with its list). A change of the
+    // names alone (`columns` without `range`) keeps the span, which the ids give: writing the
+    // range then would put the rows by their numbers where the ids put them elsewhere.
+    if !has(mine, "range") && !(cols && has(theirs, "columns") && has(theirs, "range")) {
         if cols {
             props.push("columns".into());
         }
