@@ -147,6 +147,19 @@ impl Room {
 
 /// Cell contents with the values of formula cells left out (each client derives them), styles
 /// resolved (as a short hash), and the rows and columns as they travel; one line per item.
+/// The stacking keys of the charts, pictures and shapes there are, per sheet.
+fn stacking_keys(wb: &Workbook) -> Vec<(u64, String, String)> {
+    let mut v = Vec::new();
+    for sh in wb.sheets.iter().filter(|s| s.sync_id != crate::sync::FALLBACK) {
+        for kind in crate::sync_obj::ALL.into_iter().filter(|k| k.stacked()) {
+            for it in kind.items(sh) {
+                v.push((sh.sync_id, format!("{kind:?} {}", it["id"]), it["z"].as_str().unwrap_or("-").to_string()));
+            }
+        }
+    }
+    v
+}
+
 fn normalized(wb: &Workbook) -> String {
     use std::hash::{Hash, Hasher};
     let h = |st: &gridcraft_model::Style| {
@@ -353,6 +366,12 @@ fn assert_converged(room: &mut Room, seed: u64) {
         }
         assert_same(&normalized(&confirmed), &first, &format!("seed {seed}: client {i} confirmed differs"));
         assert_same(&normalized(&d.wb), &first, &format!("seed {seed}: client {i} local differs from confirmed"));
+        // The stacking keys (a room's own: not in `normalized`, which also compares with a plain sheet).
+        let first_keys = stacking_keys(&room.clients[0].doc().sync_confirmed().expect("confirmed"));
+        let d = room.clients[i].doc();
+        let confirmed = d.sync_confirmed().expect("confirmed");
+        assert_eq!(stacking_keys(&confirmed), first_keys, "seed {seed}: client {i} confirmed stacking keys differ");
+        assert_eq!(stacking_keys(&d.wb), first_keys, "seed {seed}: client {i} local stacking keys differ from confirmed");
         let (vl, vc) = (values(&d.wb), values(&confirmed));
         if vl != vc {
             let only_l: Vec<_> = vl.iter().filter(|x| !vc.contains(x)).collect();
@@ -667,7 +686,43 @@ fn a_chart_moved_on_its_sheet_keeps_its_place_in_the_stack() {
 
 /// The charts of the active sheet by id, in stacking order (the last one on top).
 fn chart_ids(room: &mut Room, i: usize) -> Vec<u64> {
-    kind_list(room, i, crate::sync_obj::ObjKind::Chart).iter().filter_map(|c| c["id"].as_u64()).collect()
+    obj_ids(room, i, "chart")
+}
+
+fn stacked_kind(kind: &str) -> crate::sync_obj::ObjKind {
+    match kind {
+        "chart" => crate::sync_obj::ObjKind::Chart,
+        "image" => crate::sync_obj::ObjKind::Image,
+        _ => crate::sync_obj::ObjKind::Shape,
+    }
+}
+
+/// The charts, pictures or shapes of the active sheet by id, in stacking order.
+fn obj_ids(room: &mut Room, i: usize, kind: &str) -> Vec<u64> {
+    kind_list(room, i, stacked_kind(kind)).iter().filter_map(|c| c["id"].as_u64()).collect()
+}
+
+/// A 1×1 PNG.
+const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// A room whose sheet has three of `kind`, everyone having seen them.
+fn three_of(kind: &str) -> (Room, Vec<u64>) {
+    if kind == "chart" {
+        return three_charts();
+    }
+    let mut room = Room::new(2);
+    for at in ["H1", "H4", "H7"] {
+        let r = if kind == "image" {
+            room.clients[0].s.execute("insert.picture", json!({"base64": DOT_PNG, "at": at}))
+        } else {
+            room.clients[0].s.execute("insert.shape", json!({"kind": "rectangle", "at": at}))
+        };
+        r.expect("insert");
+    }
+    room.settle();
+    let ids = obj_ids(&mut room, 0, kind);
+    assert_eq!(ids.len(), 3, "{kind}");
+    (room, ids)
 }
 
 /// A room whose sheet has three charts, everyone having seen them.
@@ -690,26 +745,28 @@ fn three_charts_in(n: usize) -> (Room, Vec<u64>) {
 /// travels as the moved object's stacking key.
 #[test]
 fn a_chart_brought_forward_is_brought_forward_for_everyone() {
-    for (cmd, extreme, pick) in
-        [("arrange.bringForward", false, 0), ("arrange.bringForward", true, 0), ("arrange.sendBackward", false, 2), ("arrange.sendBackward", true, 2)]
-    {
-        let (mut room, ids) = three_charts();
-        let key = if cmd == "arrange.bringForward" { "toFront" } else { "toBack" };
-        room.clients[0].s.execute(cmd, json!({"kind": "chart", "id": ids[pick], key: extreme})).expect("arrange");
-        let want = chart_ids(&mut room, 0);
-        assert_ne!(want, ids, "{cmd} {extreme}");
-        let from = room.server.log.len();
-        room.flush(0);
-        // One write: the moved chart's key.
-        let sent: Vec<&Op> = room.server.log[from..].iter().flat_map(|e| &e.3).collect();
-        assert!(
-            matches!(sent.as_slice(), [Op::Obj { edit: crate::sync_obj::ObjEdit::Put { item, props: Some(p), .. }, .. }] if p == &vec!["z".to_string()] && item["id"].as_u64() == Some(ids[pick])),
-            "{cmd} {extreme}: {sent:?}"
-        );
-        room.settle();
-        assert_converged(&mut room, 0);
-        for i in 0..2 {
-            assert_eq!(chart_ids(&mut room, i), want, "{cmd} {extreme} c{i}");
+    for kind in ["chart", "image", "shape"] {
+        for (cmd, extreme, pick) in
+            [("arrange.bringForward", false, 0), ("arrange.bringForward", true, 0), ("arrange.sendBackward", false, 2), ("arrange.sendBackward", true, 2)]
+        {
+            let (mut room, ids) = three_of(kind);
+            let key = if cmd == "arrange.bringForward" { "toFront" } else { "toBack" };
+            room.clients[0].s.execute(cmd, json!({"kind": kind, "id": ids[pick], key: extreme})).expect("arrange");
+            let want = obj_ids(&mut room, 0, kind);
+            assert_ne!(want, ids, "{kind} {cmd} {extreme}");
+            let from = room.server.log.len();
+            room.flush(0);
+            // One write: the moved object's key.
+            let sent: Vec<&Op> = room.server.log[from..].iter().flat_map(|e| &e.3).collect();
+            assert!(
+                matches!(sent.as_slice(), [Op::Obj { edit: crate::sync_obj::ObjEdit::Put { item, props: Some(p), .. }, .. }] if p == &vec!["z".to_string()] && item["id"].as_u64() == Some(ids[pick])),
+                "{kind} {cmd} {extreme}: {sent:?}"
+            );
+            room.settle();
+            assert_converged(&mut room, 0);
+            for i in 0..2 {
+                assert_eq!(obj_ids(&mut room, i, kind), want, "{kind} {cmd} {extreme} c{i}");
+            }
         }
     }
 }
@@ -780,8 +837,12 @@ fn a_joiner_stacks_the_charts_as_the_room_does() {
     let (mut room, ids) = three_charts();
     room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0], "toFront": true})).expect("front");
     room.settle();
-    // Client 1 opens the room again from client 0's saved copy and meta.
-    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    // Client 1 opens the room again from client 0's saved copy and meta (the file has no keys:
+    // the meta brings them).
+    let (mut wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    for sh in &mut wb.sheets {
+        std::sync::Arc::make_mut(sh).obj_z.clear();
+    }
     let mut s = Session::new();
     s.add_document(DocState::new(wb, None, "t".into()));
     s.active_mut().expect("doc").sync_join(&meta, (900_000, 1000), rev, 0).expect("join");
@@ -789,11 +850,57 @@ fn a_joiner_stacks_the_charts_as_the_room_does() {
     room.settle();
     let z = |room: &mut Room, i: usize| room.clients[i].doc().wb.active().expect("sheet").obj_z.clone();
     assert_eq!(z(&mut room, 1), z(&mut room, 0));
+    let initial: Vec<String> = (0..3).map(crate::sync_frac::initial).collect();
+    assert_ne!(z(&mut room, 1).into_values().collect::<Vec<_>>(), initial, "the keys of the move, not ones made afresh");
     // Moved again after joining: the same for both.
     room.clients[1].s.execute("arrange.sendBackward", json!({"kind": "chart", "id": ids[1]})).expect("back");
     room.settle();
     assert_converged(&mut room, 0);
     assert_eq!(chart_ids(&mut room, 1), chart_ids(&mut room, 0));
+}
+
+/// A move not yet confirmed when the page resets is laid again on the reopened copy (keys from
+/// the meta, the file has none) and goes out as the same one write.
+#[test]
+fn a_bring_forward_laid_again_after_a_reset_goes_out_once() {
+    let (mut room, ids) = three_charts();
+    room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0], "toFront": true})).expect("front");
+    // Others go on meanwhile (nothing of theirs reaches client 0).
+    room.clients[1].s.execute("arrange.sendBackward", json!({"kind": "chart", "id": ids[2], "toBack": true})).expect("back");
+    room.flush(1);
+    room.deliver(1, usize::MAX);
+    let u = room.clients[0].doc().sync_take_unconfirmed().expect("unconfirmed");
+    let (wb, meta, rev) = room.clients[1].doc().sync_snapshot().expect("snapshot");
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).expect("write");
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).expect("read");
+    let mut s = Session::new();
+    s.add_document(DocState::new(back, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    d.sync_join(&meta, (9000, 1000), rev, 0).expect("join");
+    assert_eq!(d.sync_reapply(u).expect("reapply"), 0);
+    room.clients[0] = Client { s, seen: rev as usize };
+    let from = room.server.log.len();
+    room.flush(0);
+    let sent: Vec<&Op> = room.server.log[from..].iter().flat_map(|e| &e.3).collect();
+    assert!(
+        matches!(sent.as_slice(), [Op::Obj { edit: crate::sync_obj::ObjEdit::Put { item, props: Some(p), .. }, .. }] if p == &vec!["z".to_string()] && item["id"].as_u64() == Some(ids[0])),
+        "{sent:?}"
+    );
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(chart_ids(&mut room, i), vec![ids[2], ids[1], ids[0]], "c{i}");
+    }
+}
+
+/// Keys given when the room opens are no change to save.
+#[test]
+fn opening_a_room_leaves_a_saved_workbook_saved() {
+    let room = Room::new(2);
+    for c in &room.clients {
+        assert!(!c.s.doc().expect("doc").is_dirty());
+        assert!(!c.s.doc().expect("doc").wb.active().expect("sheet").obj_z.is_empty(), "the chart has a key");
+    }
 }
 
 #[test]

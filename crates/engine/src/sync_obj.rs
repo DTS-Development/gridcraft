@@ -804,7 +804,8 @@ pub fn diff(
         }
         if let Some(zs) = zs {
             // The list here keeps its order (the keys follow it): the others sort by them.
-            if news.iter().zip(&zs).any(|(n, z)| n.get("z").and_then(Json::as_str) != Some(z.as_str())) {
+            // (Also when keys of objects gone are left: a delete does not drop them.)
+            if news.iter().zip(&zs).any(|(n, z)| n.get("z").and_then(Json::as_str) != Some(z.as_str())) || kind.z_of(sh).count() != news.len() {
                 renum.push(Renum::Z(sid, kind, zs));
             }
             keys.insert((sid, kind), final_keys);
