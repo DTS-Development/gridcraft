@@ -782,9 +782,23 @@ fn random_structural_edits_with_undo_converge() {
     structural_fuzz(true);
 }
 
+/// Seeds past the default run that once broke tables, kept so they stay fixed (the undo ones
+/// take a path no hand-built case reached: an undo that lays two columns back, its table change
+/// writing both the list and the span).
+#[test]
+fn structural_seeds_that_broke_tables_converge() {
+    structural_fuzz_seeds(false, &[5803]);
+    structural_fuzz_seeds(true, &[4048, 5667, 7645, 7911, 7975, 8096]);
+}
+
 fn structural_fuzz(undo: bool) {
     let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(60);
-    for seed in 1..=seeds {
+    structural_fuzz_seeds(undo, &(1..=seeds).collect::<Vec<_>>());
+}
+
+fn structural_fuzz_seeds(undo: bool, list: &[u64]) {
+    let seeds = list.last().copied().unwrap_or(0);
+    for &seed in list {
         if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
             continue;
         }
