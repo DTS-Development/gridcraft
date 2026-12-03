@@ -701,6 +701,8 @@ thread_local! {
     pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Line edits a model could not take in (left out, or their command failed).
     pub(crate) static LINES_DROPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs the id lists dropped in [`DocState::sync_gc`].
+    pub(crate) static GC_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Totals for the tests to report: resync heals and id list alignments.
@@ -1802,7 +1804,11 @@ impl DocState {
             let mut on = ends.remove(k).unwrap_or_default();
             on.sort_unstable();
             on.dedup();
+            #[cfg(test)]
+            let before = l.run_count();
             let now = l.gc(f, &pinned, &on);
+            #[cfg(test)]
+            GC_DROPPED.with(|c| c.set(c.get() + before.saturating_sub(l.run_count())));
             moved.extend(on.into_iter().zip(now).filter(|(a, b)| a.0 != *b).map(|((id, e), to)| ((k.0, k.1, id, e), to)));
         }
         if !moved.is_empty() {
@@ -1893,9 +1899,13 @@ pub(crate) fn line_edits(old: &mut Lids, new: &mut Lids) -> Vec<Op> {
         }
         let (ra, rb) = (a.alive_runs(), b.alive_runs());
         let lines = |at: u32, count: u32, insert: bool| Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids: LineRef::default() };
+        // A list may name more lines than a sheet has (an insert does not drop the ids it pushed
+        // off, a delete adds ids at the end): the ones past the sheet's end are left out.
+        let max = if rows { MAX_ROWS } else { MAX_COLS };
+        let on_sheet = |(at, n): (u32, u32)| (at < max).then(|| (at, n.min(max - at)));
         let gone = spans_outside(&ra, &rb);
-        out.extend(gone.into_iter().rev().map(|(at, n)| lines(at, n, false)));
-        out.extend(spans_outside(&rb, &ra).into_iter().map(|(at, n)| lines(at, n, true)));
+        out.extend(gone.into_iter().rev().filter_map(on_sheet).map(|(at, n)| lines(at, n, false)));
+        out.extend(spans_outside(&rb, &ra).into_iter().filter_map(on_sheet).map(|(at, n)| lines(at, n, true)));
     }
     out
 }

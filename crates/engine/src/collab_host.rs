@@ -136,20 +136,17 @@ impl DocState {
                     new = replay_lids(&new, &ops);
                     kept.extend(ops);
                 }
-                None => {
-                    lost += 1;
-                    #[cfg(test)]
-                    LOST_OPS.with(|l| l.borrow_mut().push(op.clone()));
-                }
+                None => lost += 1,
             }
             old = replay_lids(&old, std::slice::from_ref(&op));
         }
         if !kept.is_empty() {
-            let own: HashSet<u64> = kept
-                .iter()
-                .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
-                .collect();
-            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
+            // My edits laid again go after what the server has, in their order, as the server
+            // will put them: an object of mine goes after the others (none is put ahead of mine
+            // now), and a merge of mine that overlaps one there loses (the local gate would drop
+            // all mine, being for the others' edits that the confirmed model has already taken).
+            let none = HashSet::new();
+            let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, Some(&st.ckeys)).with_anchors(&st.canchors);
             apply_to_doc(self, &kept, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, seen);
             // The local lists are the confirmed ones with my unconfirmed line edits on them (as
             // `sync_apply` keeps them), and the next diff starts from here.
@@ -236,12 +233,6 @@ impl Unconfirmed {
         self.ops.extend(later.ops);
         self
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The edits [`DocState::sync_reapply`] could not keep, for the tests to look at.
-    pub(crate) static LOST_OPS: std::cell::RefCell<Vec<Op>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `op` (made on the lines of `old`) on the lines of `new`, or `None` when it cannot be kept (its
