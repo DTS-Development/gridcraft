@@ -824,6 +824,8 @@ fn structural_fuzz(undo: bool) {
             continue;
         }
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        // (Each seed hands out the same leases, run alone or after the others.)
+        NEXT_LEASE.with(|c| c.set(100_000 * seed));
         let n = 2 + (seed % 3) as usize;
         let mut room = Room::new(n);
         // `SYNC_REJOIN=k`: about one step in `k` a client resyncs with its edits laid again.
@@ -3255,6 +3257,50 @@ fn gc_held_edit_resyncs_and_is_kept() {
     GC_TEST.with(|c| c.set((None, None)));
 }
 
+/// A window that was away a long time (the server stopped counting it, so the floor and the
+/// others' lists went on without it) comes back with one batch out and more held: it resyncs on
+/// the cleared copy and every one of its edits is there for everyone.
+#[test]
+fn gc_long_away_window_keeps_its_edits() {
+    GC_TEST.with(|c| c.set((Some(5), Some(0))));
+    let dropped = crate::sync::GC_DROPPED.with(std::cell::Cell::get);
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "2:3"})).expect("delete");
+    room.flush(0);
+    // Client 1 sends one batch (no answer comes: it is away) and holds two more edits.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "4:4"})).expect("insert");
+    room.clients[1].s.execute("cell.set", json!({"cell": "A4", "input": "out"})).expect("set");
+    room.flush(1);
+    room.clients[1].s.execute("home.insertColumns", json!({"columns": "C:C"})).expect("insert");
+    room.clients[1].s.execute("cell.set", json!({"cell": "C1", "input": "held"})).expect("set");
+    room.clients[1].s.execute("cell.set", json!({"cell": "F12", "input": "late"})).expect("set");
+    // Client 0 goes far on, putting lines in and taking them out; the floor follows it alone.
+    for k in 0..30 {
+        let r = 20 + k % 5;
+        room.clients[0].s.execute("home.insertRows", json!({"rows": format!("{r}:{}", r + 1)})).expect("insert");
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": format!("{r}:{}", r + 1)})).expect("delete");
+        room.clients[0].s.execute("cell.set", json!({"cell": format!("K{}", k + 1), "input": k.to_string()})).expect("set");
+        room.flush(0);
+        room.deliver(0, usize::MAX);
+        let seen = room.clients[0].seen as u64;
+        room.clients[0].doc().sync_set_floor(seen);
+    }
+    assert!(crate::sync::GC_DROPPED.with(std::cell::Cell::get) > dropped, "client 0 cleared nothing");
+    let before = GC_RESYNCS.with(std::cell::Cell::get);
+    room.deliver(1, usize::MAX);
+    room.flush(1);
+    assert!(GC_RESYNCS.with(std::cell::Cell::get) > before, "the held edits went out as they were");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let cells = &room.clients[i].doc().wb.sheets[0].cells;
+        for v in ["out", "held", "late"] {
+            assert!(cells.iter().any(|(_, c)| c.value == Value::Text(v.into())), "c{i}: {v} is gone");
+        }
+    }
+    GC_TEST.with(|c| c.set((None, None)));
+}
+
 /// Client `i` resyncs as the host does: its undo steps and unconfirmed edits taken out, the saved
 /// copy (as client `from` has it) joined with a new lease, the edits laid again on it.
 fn rejoin_client(room: &mut Room, i: usize, from: usize) {
@@ -3481,3 +3527,4 @@ fn a_header_renamed_while_the_table_grows_keeps_its_name() {
         assert_converged(&mut room, 0);
     }
 }
+
