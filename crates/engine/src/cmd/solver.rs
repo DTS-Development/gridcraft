@@ -381,9 +381,9 @@ fn ref_text(sheet_name: &str, cells: &str) -> String {
 /// The model as hidden names scoped to its sheet (replacing any saved before).
 fn save_model(wb: &mut Workbook, m: &Model) {
     let Some(sheet_name) = wb.sheet(m.sheet).map(|s| s.name.clone()) else { return };
-    wb.names.retain(|n| !(n.scope == Some(m.sheet) && n.name.to_ascii_lowercase().starts_with("solver_")));
+    let mut fresh: Vec<DefinedName> = Vec::new();
     let mut put = |name: String, formula: String| {
-        wb.names.push(DefinedName { name, scope: Some(m.sheet), formula, comment: String::new(), hidden: true });
+        fresh.push(DefinedName { name, scope: Some(m.sheet), formula, comment: String::new(), hidden: true });
     };
     put("solver_opt".into(), ref_text(&sheet_name, &m.objective.a1()));
     let (typ, val) = match m.goal {
@@ -426,6 +426,13 @@ fn save_model(wb: &mut Workbook, m: &Model) {
         put("solver_rbv".into(), if m.evo.require_bounds { "1" } else { "2" }.into());
     }
     put("solver_ver".into(), "3".into());
+    // The names saved before that are still used change where they are (as the others change
+    // them); the rest go, the new ones at the end.
+    let solver = |n: &DefinedName| n.scope == Some(m.sheet) && n.name.to_ascii_lowercase().starts_with("solver_");
+    wb.names.retain(|n| !solver(n) || fresh.iter().any(|f| f.name.eq_ignore_ascii_case(&n.name)));
+    for n in fresh {
+        super::formulas::put_name(&mut wb.names, n);
+    }
 }
 
 /// The saved model of a sheet as `data.solver` params, if any.

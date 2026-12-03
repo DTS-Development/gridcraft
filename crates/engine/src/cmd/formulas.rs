@@ -306,17 +306,27 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
         None => None,
     };
     edit(s, |cx| {
-        if let Some((old_name, old_scope)) = &old {
+        if let Some((old_name, old_scope)) = &old
+            && !(old_name.eq_ignore_ascii_case(&name) && *old_scope == scope)
+        {
             cx.wb.names.retain(|n| !(n.name.eq_ignore_ascii_case(old_name) && n.scope == *old_scope));
             if !old_name.eq_ignore_ascii_case(&name) {
                 rename_name_in_formulas(&mut cx.wb, old_name, *old_scope, &name);
             }
         }
-        cx.wb.names.retain(|n| !(n.name.eq_ignore_ascii_case(&name) && n.scope == scope));
-        cx.wb.names.push(DefinedName { name: name.clone(), scope, formula: refers.clone(), comment: comment.clone(), hidden: false });
+        put_name(&mut cx.wb.names, DefinedName { name: name.clone(), scope, formula: refers.clone(), comment: comment.clone(), hidden: false });
         cx.structural = true;
         Ok(json!({"name": name, "refersTo": format!("={refers}")}))
     })
+}
+
+/// Defines `n`: a name there already in its scope is changed where it is (as the others change it
+/// when the edit reaches them); a new one goes at the end.
+pub(super) fn put_name(names: &mut Vec<DefinedName>, n: DefinedName) {
+    match names.iter().position(|x| x.name.eq_ignore_ascii_case(&n.name) && x.scope == n.scope) {
+        Some(i) => names[i] = n,
+        None => names.push(n),
+    }
 }
 
 /// Formulas that use a renamed name follow it: cell formulas and other names' definitions, on
@@ -454,8 +464,7 @@ fn create_from_selection(s: &mut Session, p: &Json) -> Result<Json> {
     let n = made.len();
     edit(s, |cx| {
         for (name, f) in made {
-            cx.wb.names.retain(|x| !(x.name.eq_ignore_ascii_case(&name) && x.scope.is_none()));
-            cx.wb.names.push(DefinedName { name, scope: None, formula: f, comment: String::new(), hidden: false });
+            put_name(&mut cx.wb.names, DefinedName { name, scope: None, formula: f, comment: String::new(), hidden: false });
         }
         cx.structural = true;
         Ok(json!({"created": n, "skipped": skipped}))

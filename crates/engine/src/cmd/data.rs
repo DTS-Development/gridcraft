@@ -973,6 +973,16 @@ fn validation(s: &mut Session, p: &Json) -> Result<Json> {
     };
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
+        // The same rule set again on the same cells stays where it is (others see no change).
+        if let Some(i) = sh.validations.iter().position(|v| *v == dv) {
+            let mut after = sh.validations.split_off(i + 1);
+            let kept = sh.validations.pop();
+            remove_validation_cells(&mut sh.validations, &ranges);
+            remove_validation_cells(&mut after, &ranges);
+            sh.validations.extend(kept);
+            sh.validations.append(&mut after);
+            return Ok(Json::Null);
+        }
         remove_validation_cells(&mut sh.validations, &ranges);
         sh.validations.push(dv.clone());
         Ok(Json::Null)

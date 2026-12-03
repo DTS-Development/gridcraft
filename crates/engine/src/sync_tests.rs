@@ -512,6 +512,181 @@ fn merging_an_area_merged_as_it_is_keeps_the_order_of_the_merges() {
     }
 }
 
+/// The objects of one kind on the active sheet, as they travel, in their list order.
+fn kind_list(room: &mut Room, i: usize, kind: crate::sync_obj::ObjKind) -> Vec<serde_json::Value> {
+    kind.items(room.clients[i].doc().wb.active().expect("sheet"))
+}
+
+/// The names of the workbook in their list order, here and in what the server confirmed.
+fn name_order(room: &mut Room, i: usize) -> (Vec<String>, Vec<String>) {
+    let d = room.clients[i].doc();
+    let local = d.wb.names.iter().map(|n| n.name.clone()).collect();
+    let confirmed = d.sync_confirmed().expect("confirmed").names.iter().map(|n| n.name.clone()).collect();
+    (local, confirmed)
+}
+
+#[test]
+fn a_validation_set_again_as_it_is_keeps_the_order_of_the_validations() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    let dv = |r: &str| json!({"range": r, "type": "whole", "operator": "between", "formula1": "1", "formula2": "9"});
+    for r in ["H1:H2", "J1:J2"] {
+        room.clients[0].s.execute("data.validation", dv(r)).expect("validation");
+    }
+    room.settle();
+    let before = kind_list(&mut room, 0, ObjKind::Validation);
+    room.clients[0].s.execute("data.validation", dv("H1:H2")).expect("validation again");
+    room.settle();
+    assert_converged(&mut room, 2745);
+    for i in 0..2 {
+        assert_eq!(kind_list(&mut room, i, ObjKind::Validation), before, "c{i}");
+    }
+}
+
+#[test]
+fn an_edit_range_changed_to_what_it_is_keeps_its_place() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    for (t, r) in [("e0", "A1:A2"), ("e1", "B1:B2"), ("e2", "C1:C2")] {
+        room.clients[0].s.execute("review.allowEditRanges", json!({"action": "add", "title": t, "range": r})).expect("add");
+    }
+    room.settle();
+    let before = kind_list(&mut room, 0, ObjKind::EditRange);
+    room.clients[0].s.execute("review.allowEditRanges", json!({"action": "modify", "title": "e1", "range": "B1:B2"})).expect("modify");
+    room.settle();
+    assert_converged(&mut room, 2745);
+    for i in 0..2 {
+        assert_eq!(kind_list(&mut room, i, ObjKind::EditRange), before, "c{i}");
+    }
+}
+
+#[test]
+fn a_name_defined_again_keeps_its_place_for_everyone() {
+    let mut room = Room::new(2);
+    for (n, f) in [("Zed", "=1"), ("Abc", "=2"), ("Mid", "=3")] {
+        room.clients[0].s.execute("formulas.defineName", json!({"name": n, "refersTo": f})).expect("define");
+    }
+    room.settle();
+    // Changed in place, as it is shown and saved.
+    room.clients[0].s.execute("formulas.defineName", json!({"name": "Zed", "refersTo": "=4"})).expect("define again");
+    room.clients[0].s.execute("formulas.defineName", json!({"name": "Abc", "refersTo": "=2", "oldName": "Abc"})).expect("edit as it is");
+    room.settle();
+    assert_converged(&mut room, 0);
+    let want: Vec<String> = ["Zed", "Abc", "Mid"].map(String::from).to_vec();
+    for i in 0..2 {
+        assert_eq!(name_order(&mut room, i), (want.clone(), want.clone()), "c{i}");
+    }
+}
+
+#[test]
+fn names_added_together_are_in_the_same_order_for_everyone() {
+    let mut room = Room::new(2);
+    for (c, v) in [("H1", "Zed"), ("H2", "Abc"), ("I1", "1"), ("I2", "2")] {
+        room.clients[0].s.execute("cell.set", json!({"cell": c, "input": v})).expect("set");
+    }
+    room.settle();
+    // One command makes both: the others get them in the order they were made, not by key.
+    room.clients[0].s.execute("formulas.createFromSelection", json!({"range": "H1:I2", "left": true, "top": false})).expect("create");
+    room.settle();
+    assert_converged(&mut room, 0);
+    let (local, confirmed) = name_order(&mut room, 0);
+    assert_eq!(local, ["Zed", "Abc"]);
+    assert_eq!(local, confirmed);
+    assert_eq!(name_order(&mut room, 1), (local.clone(), local));
+}
+
+#[test]
+fn a_conditional_format_moved_up_is_moved_for_everyone() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    for v in ["1", "2", "3"] {
+        let rule = json!({"type": "cellIs", "operator": "greaterThan", "value": v, "preset": "lightRedFill"});
+        room.clients[0].s.execute("home.conditionalFormat", json!({"range": "H1:H3", "rule": rule})).expect("cf");
+    }
+    room.settle();
+    room.clients[0].s.execute("home.manageRules", json!({"moveUp": 2})).expect("move up");
+    let want = kind_list(&mut room, 0, ObjKind::CondFormat);
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(kind_list(&mut room, i, ObjKind::CondFormat), want, "c{i}");
+    }
+}
+
+#[test]
+fn a_block_pasted_onto_itself_keeps_the_order_of_the_merges() {
+    let mut room = Room::new(2);
+    for a in ["H1:I2", "H5:I6"] {
+        room.clients[0].s.execute("home.mergeCells", json!({"range": a})).expect("merge");
+    }
+    room.settle();
+    let before = merge_list(&mut room, 0);
+    room.clients[0].s.execute("edit.copy", json!({"range": "H1:I2"})).expect("copy");
+    room.clients[0].s.execute("edit.paste", json!({"at": "H1"})).expect("paste");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(merge_list(&mut room, i), before, "c{i}");
+    }
+}
+
+#[test]
+fn a_sparkline_put_again_on_its_cell_keeps_its_place() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    for at in ["K2", "K3"] {
+        room.clients[0].s.execute("insert.sparkline", json!({"range": "A1:C1", "location": at})).expect("sparkline");
+    }
+    room.settle();
+    let before = kind_list(&mut room, 0, ObjKind::Sparkline);
+    room.clients[0].s.execute("insert.sparkline", json!({"range": "A1:C1", "location": "K2"})).expect("again");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(kind_list(&mut room, i, ObjKind::Sparkline), before, "c{i}");
+    }
+}
+
+#[test]
+fn a_chart_moved_on_its_sheet_keeps_its_place_in_the_stack() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    for r in ["H1:I2", "H4:I5"] {
+        room.clients[0].s.execute("insert.chart", json!({"range": r})).expect("chart");
+    }
+    room.settle();
+    let ids = |room: &mut Room, i| kind_list(room, i, ObjKind::Chart).iter().map(|c| c["id"].as_u64()).collect::<Vec<_>>();
+    let before = ids(&mut room, 0);
+    room.clients[0].s.execute("chart.move", json!({"chart": before[0], "at": "K10"})).expect("move");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(ids(&mut room, i), before, "c{i}");
+    }
+}
+
+/// Bring Forward and Send Backward change only the order of the charts, images or shapes, and
+/// no op carries an order: the others keep the old one. (Open: needs an order op; see
+/// collab-notes-1125/sim-impl-grid.md "12-03 목록 순서".)
+#[test]
+#[ignore = "arrange order does not travel yet"]
+fn a_chart_brought_forward_is_brought_forward_for_everyone() {
+    use crate::sync_obj::ObjKind;
+    let mut room = Room::new(2);
+    for r in ["H1:I2", "H4:I5"] {
+        room.clients[0].s.execute("insert.chart", json!({"range": r})).expect("chart");
+    }
+    room.settle();
+    let first = kind_list(&mut room, 0, ObjKind::Chart)[0]["id"].as_u64().expect("id");
+    room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": first})).expect("forward");
+    let want = kind_list(&mut room, 0, ObjKind::Chart);
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(kind_list(&mut room, i, ObjKind::Chart), want, "c{i}");
+    }
+}
+
 #[test]
 fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
     let mut room = Room::new(2);
@@ -694,13 +869,17 @@ fn random_edit_structural(rng: &mut Rng, c: &mut Client) {
             d.sync_collect();
             if let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(sheet as usize) {
                 {
-                    sh.edit_ranges.retain(|e| e.title != format!("e{}", tag % 3));
-                    sh.edit_ranges.push(gridcraft_model::EditRange {
+                    let r = gridcraft_model::EditRange {
                         title: format!("e{}", tag % 3),
                         ranges: vec![gridcraft_core::RangeRef::new(a, b)],
                         password: None,
                         security_descriptor: None,
-                    });
+                    };
+                    // As `review.allowEditRanges` does: a range there already is changed where it is.
+                    match sh.edit_ranges.iter().position(|e| e.title == r.title) {
+                        Some(i) => sh.edit_ranges[i] = r,
+                        None => sh.edit_ranges.push(r),
+                    }
                 }
             }
         }

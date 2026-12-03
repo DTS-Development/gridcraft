@@ -1179,8 +1179,11 @@ fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                 if let (Some(a), Some(b)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
                     let nm = RangeRef::new(a, b);
                     let sh = cx.sheet_mut(dest_sheet)?;
-                    sh.merges.retain(|x| !x.intersects(&nm));
-                    sh.merges.push(nm);
+                    // A merge there already as it is stays where it is (as `home.mergeCells` keeps it).
+                    if !sh.merges.contains(&nm) {
+                        sh.merges.retain(|x| !x.intersects(&nm));
+                        sh.merges.push(nm);
+                    }
                 }
             }
         }

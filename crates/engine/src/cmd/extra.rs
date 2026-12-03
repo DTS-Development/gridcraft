@@ -503,11 +503,18 @@ fn move_chart(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let at = cell_param_on(s, p, "at", target.unwrap_or(si))?;
     edit(s, |cx| {
+        let dest = target.unwrap_or(si);
+        // On its own sheet it moves where it is in the stacking order (as the others move it).
+        if dest == si {
+            if let (Some(a), Some(chart)) = (at, cx.sheet_mut(si)?.charts.get_mut(ci)) {
+                chart.anchor.cell = a;
+            }
+            return Ok(Json::Null);
+        }
         let mut chart = cx.sheet_mut(si)?.charts.remove(ci);
         if let Some(a) = at {
             chart.anchor.cell = a;
         }
-        let dest = target.unwrap_or(si);
         cx.sheet_mut(dest)?.charts.push(chart);
         Ok(Json::Null)
     })
@@ -710,8 +717,7 @@ fn stash_map(wb: &Workbook, key: &str) -> Json {
 fn stash_set(wb: &mut Workbook, key: &str, v: &Json) {
     let text = v.to_string();
     let formula = format!("\"{}\"", text.replace('"', "\"\""));
-    wb.names.retain(|n| n.name != key);
-    wb.names.push(DefinedName { name: key.into(), scope: None, formula, comment: String::new(), hidden: true });
+    super::formulas::put_name(&mut wb.names, DefinedName { name: key.into(), scope: None, formula, comment: String::new(), hidden: true });
 }
 
 /// The Watch Window list isn't an edit (Excel doesn't undo it): undo and redo keep the current
@@ -723,8 +729,13 @@ pub(crate) fn keep_watch_list(from: &Workbook, to: &mut std::sync::Arc<Workbook>
         return;
     }
     let wb = std::sync::Arc::make_mut(to);
-    wb.names.retain(|n| n.name != WATCH_NAME);
-    wb.names.extend(keep);
+    match (wb.names.iter().position(|n| n.name == WATCH_NAME), keep) {
+        (Some(i), Some(n)) => wb.names[i] = n,
+        (Some(i), None) => {
+            wb.names.remove(i);
+        }
+        (None, keep) => wb.names.extend(keep),
+    }
 }
 
 fn custom_views(s: &mut Session, p: &Json) -> Result<Json> {
