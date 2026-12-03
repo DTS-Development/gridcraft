@@ -3333,6 +3333,62 @@ fn a_header_renamed_while_the_table_grows_keeps_its_name() {
     }
 }
 
+/// The filter's rows all deleted (it is hidden) and a new filter put in its place (an undo of the
+/// delete, or a new one) while someone else puts a row among the deleted ones: the new filter
+/// stays the sheet's one, on every client and in either order (seeds 3013 and 4711 of the undo
+/// fuzz).
+#[test]
+fn a_hidden_filter_does_not_come_back_over_a_new_one() {
+    for undo in [true, false] {
+        for first in [0, 1] {
+            let mut room = Room::new(2);
+            room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:4"})).expect("delete");
+            if undo {
+                room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+            } else {
+                room.clients[0].s.execute("data.filter", json!({"range": "K6:K8"})).expect("filter");
+            }
+            room.clients[1].s.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+            room.flush(first);
+            room.flush(1 - first);
+            room.settle();
+            for i in 0..2 {
+                let d = room.clients[i].doc();
+                for wb in [Some(d.wb.clone()), d.sync_confirmed_shape()].into_iter().flatten() {
+                    let col = wb.sheets[0].autofilter.as_ref().map(|f| f.range.start.col);
+                    assert_eq!(col, Some(if undo { 9 } else { 10 }), "undo {undo} first {first} client {i}");
+                }
+            }
+            assert_converged(&mut room, 0);
+        }
+    }
+}
+
+/// A table of mine that steps aside (someone else gave the name first) on a sheet I deleted
+/// meanwhile: my formula that named it names it by the new name here too, as the server has it
+/// (seed 3352 of the undo fuzz), and not the other person's table of the old name.
+#[test]
+fn a_formula_naming_my_table_on_a_deleted_sheet_follows_its_step_aside() {
+    let mut room = Room::new(2);
+    room.clients[1].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    room.clients[0].s.execute("insert.table", json!({"range": "L10:M12", "sheet": 0, "header": true})).expect("table");
+    room.clients[1].s.execute("insert.table", json!({"range": "A1:B3", "sheet": 1, "header": true})).expect("table");
+    let mine = room.clients[1].doc().wb.sheets[1].tables[0].name.clone();
+    assert_eq!(mine, room.clients[0].doc().wb.sheets[0].tables.last().expect("table").name, "one name");
+    room.clients[1].s.execute("cell.set", json!({"cell": "A20", "sheet": 0, "input": format!("=COUNTA({mine}[#All])")})).expect("formula");
+    room.clients[1].s.execute("home.deleteSheet", json!({"sheet": 1})).expect("delete");
+    room.flush(0);
+    room.flush(1);
+    room.settle();
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        let text = d.wb.sheets[0].cell(gridcraft_core::CellRef::new(19, 0)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone());
+        assert_eq!(text, Some(format!("COUNTA({mine}_2[#All])")), "client {i}");
+    }
+    assert_converged(&mut room, 0);
+}
+
 /// Someone deletes a table's header row and renames a header, while someone else puts rows in
 /// right under the header and renames a header too: where the table starts is the one the ids
 /// give, not the number the later rename carries, in either order (seed 5803 of the fuzz).
