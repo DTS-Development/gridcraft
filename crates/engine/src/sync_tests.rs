@@ -791,22 +791,70 @@ fn structural_seeds_that_broke_tables_converge() {
     structural_fuzz_seeds(true, &[4048, 5667, 7645, 7911, 7975, 8096]);
 }
 
-/// Seed 6824 of the undo fuzz, a known limit of 0.15.0 (sim-impl-grid.md "12-03 엔진 undo", 6824):
-/// a column put in just past a table end whose line had died, by one who had not seen it die, is
-/// inside the table by the ids but outside by the positions. The name the confirmed model gives it
-/// is made up by the transform (len + 1 from the table it moved over), and the local model, which
-/// never went through that transform, has none; a name made up anywhere depends on the names the
-/// edits around it add and take (tried: sim-impl-grid.md). Columns with ids of their own (0.16.0)
-/// would let the changes meet by column.
+/// Seed 6824 of the undo fuzz (sim-impl-grid.md "12-03 엔진 undo", 6824): a column put in just
+/// past a table end whose line had died, by one who had not seen it die, is inside the table by the
+/// ids but outside by the positions. The confirmed model names it in the transform; the local model,
+/// which never went through that transform, has no name for it. A known limit of the ops in 0.15.0
+/// (columns with ids of their own are for 0.16.0): the idle resync sets the table to the server's,
+/// so all agree after it, a formula on the column too, and the person's undo and selection hold.
 #[test]
-#[ignore = "known limit: table column names made up where edits meet (seed 6824)"]
-fn structural_seed_6824_names_a_column_taken_in_by_the_ids() {
-    structural_fuzz_seeds(true, &[6824]);
+fn structural_seed_6824_agrees_after_the_idle_resync() {
+    let mut room = structural_room(true, 6824);
+    room.settle();
+    let healed = room.clients[0].doc().sync_healed();
+    assert!(!healed.is_empty() && healed.iter().all(|h| h.starts_with("Table of sheet")), "only the table is mended: {healed:?}");
+    tables_fit(&mut room);
+    let sel = room.clients[0].doc().selection.clone();
+    room.clients[1].s.execute("cell.set", json!({"cell": "H22", "input": "=COUNTA(T0[Column3])"})).expect("formula");
+    room.settle();
+    let at = |room: &mut Room, i: usize| room.clients[i].doc().wb.sheets[0].cell(gridcraft_core::CellRef::new(21, 7)).map(|c| c.value.clone());
+    for i in 1..room.clients.len() {
+        assert_eq!(at(&mut room, 0), at(&mut room, i), "client {i}: a formula on the column");
+    }
+    assert_eq!(room.clients[0].doc().selection, sel, "the selection stays");
+    // The person's undo goes on as before.
+    room.clients[0].s.execute("cell.set", json!({"cell": "A30", "input": "7"})).expect("write");
+    room.settle();
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+    room.settle();
+    assert!(room.clients[1].doc().wb.sheets[0].cell(gridcraft_core::CellRef::new(29, 0)).is_none_or(|c| c.value == gridcraft_core::Value::Empty), "undone");
+    room.clients[0].s.execute("edit.undo", json!({})).ok();
+    tables_fit(&mut room);
+    let n = room.clients[0].doc().sync_healed().len();
+    room.settle();
+    for i in 0..room.clients.len() {
+        let d = room.clients[i].doc();
+        assert_eq!(d.sync_pending(), 0);
+    }
+    assert_eq!(room.clients[0].doc().sync_healed().len(), n, "no more mending after");
 }
 
 fn structural_fuzz(undo: bool) {
     let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(60);
     structural_fuzz_seeds(undo, &(1..=seeds).collect::<Vec<_>>());
+}
+
+/// The room after the random edits of a structural fuzz seed (not settled).
+fn structural_room(undo: bool, seed: u64) -> Room {
+    let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let n = 2 + (seed % 3) as usize;
+    let mut room = Room::new(n);
+    for _ in 0..150 {
+        let i = rng.below(n as u64) as usize;
+        match rng.below(5) {
+            0..=2 if undo && rng.below(6) == 0 => {
+                let c = if rng.below(3) == 0 { "edit.redo" } else { "edit.undo" };
+                drop(room.clients[i].s.execute(c, json!({})));
+            }
+            0..=2 => random_edit_structural(&mut rng, &mut room.clients[i]),
+            3 => room.flush(i),
+            _ => {
+                let max = 1 + rng.below(3) as usize;
+                room.deliver(i, max)
+            }
+        }
+    }
+    room
 }
 
 fn structural_fuzz_seeds(undo: bool, list: &[u64]) {
@@ -815,24 +863,7 @@ fn structural_fuzz_seeds(undo: bool, list: &[u64]) {
         if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
             continue;
         }
-        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
-        let n = 2 + (seed % 3) as usize;
-        let mut room = Room::new(n);
-        for _ in 0..150 {
-            let i = rng.below(n as u64) as usize;
-            match rng.below(5) {
-                0..=2 if undo && rng.below(6) == 0 => {
-                    let c = if rng.below(3) == 0 { "edit.redo" } else { "edit.undo" };
-                    drop(room.clients[i].s.execute(c, json!({})));
-                }
-                0..=2 => random_edit_structural(&mut rng, &mut room.clients[i]),
-                3 => room.flush(i),
-                _ => {
-                    let max = 1 + rng.below(3) as usize;
-                    room.deliver(i, max)
-                }
-            }
-        }
+        let mut room = structural_room(undo, seed);
         assert_converged(&mut room, seed);
         // Keys given out afresh would cover up objects that went astray.
         let redone = crate::sync_obj::KEYS_REDONE.with(|c| c.replace(0));

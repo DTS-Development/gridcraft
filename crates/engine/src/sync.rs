@@ -3153,7 +3153,7 @@ impl DocState {
             // transformed over each other in a different order (the ranges of a formula after a
             // delete and an insert that crossed) can differ in their effect; the ordered result wins.
             let ops = diff(&self.wb, &st.confirmed.wb);
-            let mended = !ops.is_empty();
+            let mut mended = !ops.is_empty();
             if mended
                 && apply_to_doc(
                     self,
@@ -3196,6 +3196,7 @@ impl DocState {
                             st.keys.remove(&(csh.sync_id, kind));
                         }
                     } else {
+                        let mut align = false;
                         {
                             let (l, r) = (kind.items(&self.wb.sheets[si]), kind.items(csh));
                             // Pair by object key when both lists carry them (else by position), so a
@@ -3271,7 +3272,16 @@ impl DocState {
                                         why.join(" | ")
                                     ),
                                 );
+                                align = kind == ObjKind::Table && local_keys.is_some() && local_keys.as_ref() == st.ckeys.get(&(csh.sync_id, kind));
                             }
+                        }
+                        // A table's definition (its range and column names) the ops left otherwise
+                        // here (seed 6824: a column name made up where edits met, see
+                        // sim-impl-grid.md) is set to the server's, so formulas on its columns
+                        // agree: the same tables under the same keys, only their fields differ.
+                        if align && let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                            kind.set_items(sh, kind.items(csh));
+                            mended = true;
                         }
                     }
                 }
