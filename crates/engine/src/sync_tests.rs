@@ -3243,3 +3243,50 @@ fn steps_of_a_drag_become_one() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// My delete of a table's row taken back (a change of the table's rows only) while someone puts
+/// a column in the table: it has the rows of mine and the columns of theirs, in either order (the
+/// shape of seed 2213; the exact case is held by a test in `sync_xform`).
+#[test]
+fn rows_of_a_table_taken_back_while_a_column_goes_in_keep_the_new_column() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:M4", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+        room.settle();
+        room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "M:M"})).expect("insert");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let t = room.clients[i].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 11).map(|t| t.range.a1());
+            assert_eq!(t.as_deref(), Some("L1:N4"), "first {first} client {i}");
+        }
+        assert_converged(&mut room, 0);
+    }
+}
+
+/// A header renamed while someone else makes the table longer: the name stays, in either order.
+#[test]
+fn a_header_renamed_while_the_table_grows_keeps_its_name() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "P1:Q3", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("cell.set", json!({"cell": "P1", "input": "Name"})).expect("rename");
+        let name = room.clients[1].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 15).map(|t| t.name.clone()).expect("name");
+        room.clients[1].s.execute("table.resize", json!({"table": name, "range": "P1:Q5"})).expect("resize");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let t = room.clients[i].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 15).map(|t| (t.range.a1(), t.columns[0].name.clone()));
+            assert_eq!(t, Some(("P1:Q5".to_string(), "Name".to_string())), "first {first} client {i}");
+        }
+        assert_converged(&mut room, 0);
+    }
+}

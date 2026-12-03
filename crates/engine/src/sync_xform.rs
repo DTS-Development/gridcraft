@@ -14,6 +14,62 @@ use crate::sync::{LineRef, Op, SheetId, SheetProp, WireFormula, host_name, map_s
 use crate::sync_anchor;
 use crate::sync_obj::{self, ObjEdit, ObjKind};
 
+type TablePut<'a> = (&'a serde_json::Value, &'a Vec<String>, &'a Vec<u64>);
+
+/// Two changes of one table's properties at once (`x` after `by`). Its column span and its column
+/// list go together (a list as long as the span), so they are one register, written by a change
+/// that names `columns`; its rows are another, written by one that names `range`. Of each the
+/// change ordered later wins, as of the other properties; a change that wins one of the two and
+/// writes the range writes it with the rows and the span of the winners. `None`: nothing of `x`
+/// is left.
+fn table_put_over((item, mine, ends): TablePut, (theirs_item, theirs, theirs_ends): TablePut, x_later: bool) -> Option<(serde_json::Value, Vec<String>, Vec<u64>)> {
+    let has = |p: &[String], f: &str| p.iter().any(|x| x == f);
+    let wins = |f: &str| has(mine, f) && (x_later || !has(theirs, f));
+    let (rows, cols) = (wins("range"), wins("columns"));
+    let mut props: Vec<String> =
+        mine.iter().filter(|p| *p != "range" && *p != "columns" && (x_later || !theirs.contains(p))).cloned().collect();
+    // The range is written by a change that wrote it, or that wins a column list against one
+    // that changed the list (its span must go with its list); a header rename alone leaves it.
+    if !has(mine, "range") && !(cols && has(theirs, "columns")) {
+        if cols {
+            props.push("columns".into());
+        }
+        return if props.is_empty() { None } else { Some((item.clone(), props, Vec::new())) };
+    }
+    if !rows && !cols {
+        return if props.is_empty() { None } else { Some((item.clone(), props, Vec::new())) };
+    }
+    // Where the rows and the span come from: mine where I win them or no one else wrote them.
+    let rows_mine = rows || !has(theirs, "range");
+    let cols_mine = cols || !has(theirs, "columns");
+    let mut item = item.clone();
+    let (r_src, c_src) = (if rows_mine { &item } else { theirs_item }, if cols_mine { &item } else { theirs_item });
+    let range = |src: &serde_json::Value, end: &str, f: &str| src.get("range").and_then(|r| r.get(end)).and_then(|e| e.get(f)).cloned();
+    let merged = [("start", "row", r_src), ("end", "row", r_src), ("start", "col", c_src), ("end", "col", c_src)]
+        .map(|(end, f, src)| range(src, end, f));
+    if let Some(r) = item.get_mut("range") {
+        for ((end, f), v) in [("start", "row"), ("end", "row"), ("start", "col"), ("end", "col")].into_iter().zip(merged) {
+            if let (Some(e), Some(v)) = (r.get_mut(end), v) {
+                e[f] = v;
+            }
+        }
+    }
+    // The ids of the ends the same way (none when either side has none: the positions place it).
+    let ends = match (rows_mine && cols_mine, ends.len(), theirs_ends.len()) {
+        (true, _, _) => ends.clone(),
+        (false, 4, 4) => {
+            let (r, c) = (if rows_mine { ends } else { theirs_ends }, if cols_mine { ends } else { theirs_ends });
+            vec![r[0], r[1], c[2], c[3]]
+        }
+        _ => Vec::new(),
+    };
+    if cols {
+        props.push("columns".into());
+    }
+    props.push("range".into());
+    Some((item, props, ends))
+}
+
 /// `a.transform(b, a_first)`: `a` as it applies after `b` (see [`Transform`]). Stateless: formulas
 /// travel with sheet ids in place of names ([`crate::sync`]), so no sheet list is needed here.
 impl Transform for Op {
@@ -37,6 +93,17 @@ impl Transform for Op {
 
 /// `x` after `by`. `x_later`: `x` is ordered after `by` (decides a tie of two inserts at one index).
 fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
+    if let (
+        Op::Obj { s, kind: ObjKind::Table, key, edit: ObjEdit::Put { item, props: Some(mine), ends, .. } },
+        Op::Obj { s: s2, kind: ObjKind::Table, key: key2, edit: ObjEdit::Put { item: theirs_item, props: Some(theirs), ends: theirs_ends, .. } },
+    ) = (x, by)
+        && (s, key) == (s2, key2)
+    {
+        return table_put_over((item, mine, ends), (theirs_item, theirs, theirs_ends), x_later)
+            .map(|(item, props, ends)| Op::Obj { s: *s, kind: ObjKind::Table, key: *key, edit: ObjEdit::Put { item, props: Some(props), ends, sizes: Vec::new() } })
+            .into_iter()
+            .collect();
+    }
     // Two writes of one register: the one ordered last wins, the other is not applied at all.
     if !x_later {
         match (x, by) {
@@ -695,6 +762,63 @@ fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::lines_over_lines;
+
+    /// Two changes of one table at once that write its rows, its columns or both: in either order
+    /// of the server, both clients end with the same table, and its column list fits its span
+    /// (seed 2213: rows taken back by an undo while a column went in).
+    #[test]
+    fn two_changes_of_a_table_agree_and_keep_its_columns_fitting() {
+        use crate::sync::Op;
+        use crate::sync_obj::{ObjEdit, ObjKind};
+        use serde_json::{Value, json};
+        let put = |rows: [u32; 2], cols: [u32; 2], names: &[&str], props: &[&str], tag: u64| Op::Obj {
+            s: 1,
+            kind: ObjKind::Table,
+            key: 9,
+            edit: ObjEdit::Put {
+                item: json!({"range": {"start": {"row": rows[0], "col": cols[0]}, "end": {"row": rows[1], "col": cols[1]}}, "columns": names, "style": tag}),
+                props: Some(props.iter().map(|p| p.to_string()).collect()),
+                ends: vec![tag, tag + 1, tag + 2, tag + 3],
+                sizes: Vec::new(),
+            },
+        };
+        // The table and what each change wrote, field by field.
+        let apply = |t: &mut Value, op: &[Op]| {
+            for o in op {
+                if let Op::Obj { edit: ObjEdit::Put { item, props: Some(p), .. }, .. } = o {
+                    for f in p {
+                        t[f.as_str()] = item[f.as_str()].clone();
+                    }
+                }
+            }
+        };
+        let fits = |t: &Value| {
+            let w = t["range"]["end"]["col"].as_u64().unwrap() - t["range"]["start"]["col"].as_u64().unwrap() + 1;
+            t["columns"].as_array().unwrap().len() as u64 == w
+        };
+        let start = json!({"range": {"start": {"row": 0, "col": 3}, "end": {"row": 2, "col": 3}}, "columns": ["b"], "style": 0});
+        // Rows changed (undo of a row delete), a column put in, a header renamed, the table moved
+        // down, a style changed.
+        let edits = [
+            put([0, 3], [3, 3], &["b"], &["range"], 10),
+            put([0, 2], [2, 3], &["a", "b"], &["columns", "range"], 20),
+            put([0, 2], [3, 3], &["B"], &["columns"], 30),
+            put([1, 4], [3, 3], &["b"], &["range", "style"], 40),
+            put([0, 2], [3, 3], &["b"], &["style"], 50),
+        ];
+        for a in &edits {
+            for b in &edits {
+                // `a` ordered first, `b` after it.
+                let (mut one, mut two) = (start.clone(), start.clone());
+                apply(&mut one, std::slice::from_ref(a));
+                apply(&mut one, &super::over(b, a, true));
+                apply(&mut two, std::slice::from_ref(b));
+                apply(&mut two, &super::over(a, b, false));
+                assert_eq!(one, two, "{a:?} then {b:?}");
+                assert!(fits(&one), "{a:?} then {b:?}: {one}");
+            }
+        }
+    }
 
     fn e(at: u32, n: u32, ins: bool) -> super::LineEdit {
         (at, n, ins, vec![])
