@@ -392,6 +392,99 @@ impl LineIds {
         }
     }
 
+    /// The walk [`Self::resolve`] makes from the dead run `at` (`is_end`: towards the start), as
+    /// it would be with the runs `gone` dropped: the run it comes to that stays (none: the end of
+    /// the list), and the gone runs whose death it takes on.
+    fn walk(&self, at: usize, is_end: bool, gone: &[bool]) -> (Option<usize>, Vec<usize>) {
+        let mut t = (self.runs[at].death, self.runs[at].also.as_slice());
+        let mut followed = Vec::new();
+        let order: Box<dyn Iterator<Item = usize>> = if is_end { Box::new((0..at).rev()) } else { Box::new(at + 1..self.runs.len()) };
+        for i in order {
+            let q = &self.runs[i];
+            if q.ins.saw(&t.0) || t.1.iter().any(|x| q.ins.saw(x)) || (!q.alive && q.death.before(&t.0)) {
+                continue;
+            }
+            if q.alive || !gone[i] {
+                return (Some(i), followed);
+            }
+            t = (q.death, q.also.as_slice());
+            followed.push(i);
+        }
+        (None, followed)
+    }
+
+    /// Drops the dead runs whose delete was ordered at or before `floor` (every edit still to come
+    /// was made by someone who had seen them go), and forgets who put in the lines put in at or
+    /// before it (no edit to come can be one they had not seen), so neighbours join. The runs
+    /// `pinned` names (by first id and length) stay, with what their walks (see [`Self::resolve`])
+    /// need. `anchors` are range ends `(id, is_end)`: the ids they stand on now, in order, moved
+    /// off the dropped runs to the run their walk comes to, so they resolve as before now and
+    /// after any edit to come. One whose walk comes to no run keeps its id and its walk.
+    pub fn gc(&mut self, floor: u64, pinned: &dyn Fn(u64, u32) -> bool, anchors: &[(u64, bool)]) -> Vec<u64> {
+        let n = self.runs.len();
+        let old = |r: &Run| !r.alive && r.death.rev <= floor;
+        let mut gone: Vec<bool> = self.runs.iter().map(|r| old(r) && !pinned(r.id, r.len)).collect();
+        // Runs whose stamp a kept walk needs: it passes them because of who put them in.
+        let mut keep_ins = vec![false; n];
+        // A run that stays dead of an old delete walks as before: what it follows stays too.
+        let mut todo: Vec<usize> = (0..n).filter(|&i| old(&self.runs[i]) && !gone[i]).collect();
+        let keep_walk = |at: usize, is_end: bool, gone: &mut Vec<bool>, keep_ins: &mut Vec<bool>, todo: &mut Vec<usize>| {
+            let (to, followed) = self.walk(at, is_end, gone);
+            let path = match (is_end, to) {
+                (true, Some(i)) => i + 1..at,
+                (true, None) => 0..at,
+                (false, Some(i)) => at + 1..i,
+                (false, None) => at + 1..n,
+            };
+            keep_ins[path].iter_mut().for_each(|k| *k = true);
+            for k in followed {
+                gone[k] = false;
+                todo.push(k);
+            }
+        };
+        while let Some(at) = todo.pop() {
+            keep_walk(at, true, &mut gone, &mut keep_ins, &mut todo);
+            keep_walk(at, false, &mut gone, &mut keep_ins, &mut todo);
+        }
+        let mut out = Vec::with_capacity(anchors.len());
+        for &(id, is_end) in anchors {
+            let Some((at, _)) = self.spot_of(id).filter(|s| gone[s.0]) else {
+                out.push(id);
+                continue;
+            };
+            match self.walk(at, is_end, &gone) {
+                (Some(i), _) => {
+                    let r = &self.runs[i];
+                    out.push(if is_end { r.id + u64::from(r.len) - 1 } else { r.id });
+                }
+                (None, _) => {
+                    // Nothing before (after) it: it stays where it is, walking as before.
+                    gone[at] = false;
+                    let mut todo = vec![at];
+                    while let Some(k) = todo.pop() {
+                        keep_walk(k, true, &mut gone, &mut keep_ins, &mut todo);
+                        keep_walk(k, false, &mut gone, &mut keep_ins, &mut todo);
+                    }
+                    out.push(id);
+                }
+            }
+        }
+        let runs = std::mem::take(&mut self.runs);
+        self.runs = runs
+            .into_iter()
+            .zip(gone.into_iter().zip(keep_ins))
+            .filter(|(_, (g, _))| !g)
+            .map(|(mut r, (_, k))| {
+                if !k && r.ins.rev <= floor {
+                    r.ins = Stamp::default();
+                }
+                r
+            })
+            .collect();
+        self.compact();
+        out
+    }
+
     /// Puts `count` new alive lines (ids from `base`) in at alive position `pos`, which the
     /// ordering of the edits has settled. `after` is the line the author saw just before them.
     /// Dead lines can stand between the alive neighbours (the gap): the new lines go right behind
@@ -671,5 +764,117 @@ mod tests {
         let again = serde_json::to_string(&l).expect("save");
         assert!(again.contains("also"), "{again}");
         assert_eq!(serde_json::from_str::<LineIds>(&again).expect("load"), l);
+    }
+
+    /// The history the gc tests replay: who edited, having seen what, in server order.
+    struct Hist {
+        rng: u64,
+        /// The list as it was after each server order (index = rev).
+        at: Vec<LineIds>,
+        n: [u64; 4],
+        next: u64,
+    }
+    impl Hist {
+        fn new(seed: u64) -> Self {
+            Hist { rng: seed, at: vec![ids()], n: [0; 4], next: 1_000_000 }
+        }
+        fn below(&mut self, k: u64) -> u64 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng % k
+        }
+        /// One more edit by someone who had seen `seen` or later (and at most 6 behind), done to
+        /// each of `lists` (the same lines alive in all).
+        fn edit(&mut self, lists: &mut [&mut LineIds], seen_from: u64) {
+            let rev = self.at.len() as u64;
+            let low = seen_from.max(rev.saturating_sub(7));
+            let seen = low + self.below(rev - low);
+            let by = 1 + self.below(3);
+            self.n[by as usize] += 1;
+            let st = Stamp { by, seen, n: self.n[by as usize], rev };
+            let (p, ins, count) = (self.below(20) as u32, self.below(5) < 3, 1 + self.below(3) as u32);
+            let view = &self.at[seen as usize];
+            if ins {
+                let after = if p > 0 { view.id_at(p - 1) } else { None };
+                // Where the ordering puts it: behind `after`, wherever that is now.
+                let pos = after.map_or(0, |a| lists[0].resolve(a, true).expect("known") + 1) as u32;
+                let base = self.next;
+                self.next += 10;
+                for l in lists.iter_mut() {
+                    l.insert(after, pos, base, count, st);
+                }
+            } else {
+                let del = view.ids_at(p, count);
+                for l in lists.iter_mut() {
+                    l.delete_ids(&del, st);
+                }
+            }
+            self.at.push(lists[0].clone());
+        }
+    }
+
+    /// Every id the history ever had (alive or dead), for anchors.
+    fn all_ids(h: &Hist) -> Vec<u64> {
+        let mut v: Vec<u64> = h.at.iter().flat_map(|l| l.runs.iter().flat_map(|r| r.id..r.id + u64::from(r.len.min(25)))).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn gc_resolves_as_before_for_edits_that_saw_the_floor() {
+        let mut shrank = 0;
+        for seed in 1..=300u64 {
+            let mut h = Hist::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut a = ids();
+            for _ in 0..40 {
+                h.edit(&mut [&mut a], 0);
+            }
+            let ends: Vec<(u64, bool)> = all_ids(&h).into_iter().flat_map(|id| [(id, true), (id, false)]).collect();
+            let mut b = a.clone();
+            let mut moved = ends.clone();
+            for round in 0..3 {
+                let floor = h.at.len() as u64 - 1 - h.below(8);
+                let pin = h.below(1 << 20);
+                let now = b.gc(floor, &|id, _| id % 7 == pin % 7, &moved.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>());
+                for (m, id) in moved.iter_mut().zip(now) {
+                    m.0 = id;
+                }
+                for _ in 0..15 {
+                    h.edit(&mut [&mut a, &mut b], floor);
+                    assert_eq!(a.alive_runs(), b.alive_runs(), "seed {seed} round {round}");
+                    for (e, m) in ends.iter().zip(&moved) {
+                        assert_eq!(a.resolve(e.0, e.1), b.resolve(m.0, m.1), "seed {seed} round {round} end {e:?} -> {m:?}");
+                    }
+                }
+            }
+            assert!(b.run_count() <= a.run_count(), "seed {seed}");
+            shrank += usize::from(b.run_count() < a.run_count());
+        }
+        assert!(shrank > 200, "{shrank}");
+    }
+
+    #[test]
+    fn gc_is_not_safe_for_an_edit_that_had_not_seen_the_floor() {
+        // Row 3 dies at rev 1; an end on it stands on row 2.
+        let mut a = ids();
+        a.delete_ids(&[(id(3), 1)], me(1, 1));
+        let mut b = a.clone();
+        let moved = b.gc(1, &|_, _| false, &[(id(3), true)]);
+        assert_eq!(moved, vec![id(2)]);
+        assert_eq!(b.run_count(), a.run_count() - 1);
+        // A line put in behind row 2 by someone who had seen row 3 die: both ends stay on row 2.
+        let saw = Stamp { by: 8, seen: 1, n: 1, rev: 2 };
+        let (mut a1, mut b1) = (a.clone(), b.clone());
+        a1.insert(Some(id(2)), 3, 100, 1, saw);
+        b1.insert(Some(id(2)), 3, 100, 1, saw);
+        assert_eq!(a1.resolve(id(3), true), b1.resolve(id(2), true));
+        // The same by someone who had not: the end that kept row 3 goes onto the new line.
+        let blind = Stamp { seen: 0, ..saw };
+        a.insert(Some(id(2)), 3, 100, 1, blind);
+        b.insert(Some(id(2)), 3, 100, 1, blind);
+        assert_eq!(a.resolve(id(3), true), Some(3));
+        assert_eq!(b.resolve(id(2), true), Some(2));
     }
 }
