@@ -692,6 +692,37 @@ pub fn step(an: &mut Anchors, s: SheetId, kind: ObjKind, cur: Vec<(u64, Json)>, 
     out
 }
 
+/// Columns of a sheet were deleted (`pre` is its column id list before): a hidden table loses the
+/// columns that died between its ends, as a table that was shown does, so the one that comes back
+/// has the names the others have. Only the ids that were alive and are dead now count (a delete of
+/// lines dead already takes nothing), and only while the names are one per alive column.
+pub fn delete_from_hidden(an: &mut Anchors, s: SheetId, pre: &LineIds, lids: &Lids) {
+    let now = lids_of(lids, s, false);
+    let keys: Vec<u64> = an.recs.iter().filter(|(rk, r)| rk.0 == s && rk.1 == ObjKind::Table && r.hidden.is_some()).map(|(rk, _)| rk.2).collect();
+    for k in keys {
+        let Some(rec) = an.recs.get_mut(&(s, ObjKind::Table, k)) else { continue };
+        let (Some(part), Some(item)) = (rec.parts.first(), rec.hidden.as_mut()) else { continue };
+        let (Some(from), Some(to)) = (pre.resolve(part[1][0], false), pre.resolve(part[1][1], true)) else { continue };
+        let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else { continue };
+        let names = item.get("columns").and_then(Json::as_array).map_or(0, Vec::len);
+        if to < from || names != (to - from + 1) as usize {
+            continue;
+        }
+        let gone: Vec<u32> = (from..=to).filter(|c| pre.id_at(*c).and_then(|id| now.rank(id)).is_some_and(|r| !r.1)).collect();
+        if gone.is_empty() || gone.len() == names {
+            continue;
+        }
+        item["range"]["start"]["col"] = Json::from(from);
+        item["range"]["end"]["col"] = Json::from(to);
+        // The later runs first, so the earlier positions still hold.
+        for c in gone.into_iter().rev() {
+            if let Some(n) = crate::sync_obj::shift_item(ObjKind::Table, item, false, c, 1, false) {
+                *item = n;
+            }
+        }
+    }
+}
+
 /// Lines were put in on one axis of a sheet (`pre` is its id list before, `now` after, `base` the
 /// first new id): a table that is hidden gets the columns a table that was shown would, when the
 /// new lines stand between its ends (the dead lines counted) and the ends take them in, so the
