@@ -3195,3 +3195,51 @@ fn a_reset_drops_the_steps_of_my_edits_it_did_not_keep() {
         assert_converged(&mut room, 0);
     }
 }
+
+/// A drag runs its command over and over: the steps it makes become one (as without others),
+/// taken back at once over what others did meanwhile; the undo list shows the names.
+#[test]
+fn steps_of_a_drag_become_one() {
+    let mut room = Room::new(2);
+    let list = |room: &mut Room| room.clients[0].s.execute("history.list", json!({})).expect("list");
+    set(&mut room, 0, "J1", 1.0);
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "3:3"})).expect("insert");
+    room.clients[0].doc().sync_coalesce_last();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "5:5"})).expect("insert");
+    room.clients[0].doc().sync_coalesce_last();
+    set(&mut room, 0, "J6", 6.0);
+    set(&mut room, 0, "J7", 7.0);
+    room.clients[0].doc().sync_coalesce_last();
+    // Others put rows in above and write meanwhile.
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "1:1"})).expect("insert");
+    set(&mut room, 1, "K9", 9.0);
+    room.settle();
+    let before = list(&mut room);
+    assert_eq!(before["undo"].as_array().map(Vec::len), Some(3), "{before}");
+    assert_eq!(before["undo"][0], before["undo"][2], "{before}");
+    assert_ne!(before["undo"][0], before["undo"][1], "{before}");
+    assert_eq!(value_at(&mut room, 0, "K11"), "9");
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "-", "c{i}");
+        assert_eq!(value_at(&mut room, i, "J8"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        // The two rows of mine went; theirs and what they wrote stay.
+        assert_eq!(value_at(&mut room, i, "J2"), "1", "c{i}");
+        assert_eq!(value_at(&mut room, i, "K9"), "9", "c{i}");
+    }
+    let after = list(&mut room);
+    assert_eq!(after["undo"], json!([before["undo"][2]]), "{after}");
+    assert_eq!(after["redo"], json!([before["undo"][1], before["undo"][0]]), "{after}");
+    // Made again at once too.
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "K11"), "9", "c{i}");
+    }
+    assert_converged(&mut room, 0);
+}

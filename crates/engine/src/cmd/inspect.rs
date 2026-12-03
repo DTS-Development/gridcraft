@@ -148,6 +148,10 @@ fn sel_stats(s: &mut Session, _: &Json) -> Result<Json> {
 
 fn history(s: &mut Session, _: &Json) -> Result<Json> {
     let d = s.doc()?;
+    // Editing with others: my own steps (see `DocState::sync_undo_take`).
+    if let Some((undo, redo)) = d.sync_history_labels() {
+        return Ok(json!({"undo": undo, "redo": redo}));
+    }
     Ok(
         json!({"undo": d.undo.iter().rev().map(|e| e.label.clone()).collect::<Vec<_>>(), "redo": d.redo.iter().rev().map(|e| e.label.clone()).collect::<Vec<_>>()}),
     )
