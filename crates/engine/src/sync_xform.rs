@@ -29,8 +29,10 @@ fn table_put_over((item, mine, ends): TablePut, (theirs_item, theirs, theirs_end
     let mut props: Vec<String> =
         mine.iter().filter(|p| *p != "range" && *p != "columns" && (x_later || !theirs.contains(p))).cloned().collect();
     // The range is written by a change that wrote it, or that wins a column list against one
-    // that changed the list (its span must go with its list); a header rename alone leaves it.
-    if !has(mine, "range") && !(cols && has(theirs, "columns")) {
+    // that changed the list and its span (its span must go with its list). A change of the
+    // names alone (`columns` without `range`) keeps the span, which the ids give: writing the
+    // range then would put the rows by their numbers where the ids put them elsewhere.
+    if !has(mine, "range") && !(cols && has(theirs, "columns") && has(theirs, "range")) {
         if cols {
             props.push("columns".into());
         }
@@ -371,6 +373,23 @@ fn adjust_formula(f: &WireFormula, host: SheetId, target: SheetId, edit: &Edit) 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The rows of a table put whose ends are ids follow a row edit as numbers too: the ids place it,
+/// but a change of the table by someone else that wins its columns (see [`table_put_over`])
+/// leaves it with no ids, and then the numbers place it. Rows that all go leave it as it is.
+fn follow_rows(item: &mut serde_json::Value, at: u32, count: u32, insert: bool, holes: &[(u32, u32)]) {
+    let Some(r) = item.get("range").and_then(|r| serde_json::from_value::<gridcraft_core::RangeRef>(r.clone()).ok()) else { return };
+    let map = crate::cmd::sheet::map_range;
+    let held: u32 = holes.iter().map(|h| h.1).sum();
+    let moved = match (holes.is_empty(), insert) {
+        (true, true) => map(r, &Edit::Insert { axis: Axis::Rows, at, count }),
+        (true, false) => map(r, &Edit::Delete { axis: Axis::Rows, at, count }),
+        (false, _) => map(r, &Edit::Delete { axis: Axis::Rows, at, count }).and_then(|r| map(r, &Edit::Insert { axis: Axis::Rows, at, count: held })),
+    };
+    if let Some(m) = moved.and_then(|m| serde_json::to_value(m).ok()) {
+        item["range"] = m;
+    }
+}
+
 fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool, holes: &[(u32, u32)], by_ids: &LineRef, x_later: bool) -> Vec<Op> {
     // A delete of lines that were all gone already moves nothing (it only notes in the ids that
     // its author saw them go).
@@ -455,6 +474,9 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                 && let Some(moved) = sync_obj::shift_item_keep(*kind, &item, rows, at, count, holes)
             {
                 item = moved;
+            }
+            if *xs == s && *kind == ObjKind::Table && rows {
+                follow_rows(&mut item, at, count, false, holes);
             }
             return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone(), sizes: sizes.clone() } }];
         }
@@ -548,6 +570,9 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
                     && let Some(moved) = sync_obj::shift_item(*kind, &item, rows, at, count, insert)
                 {
                     item = moved;
+                }
+                if *xs == s && *kind == ObjKind::Table && rows {
+                    follow_rows(&mut item, at, count, insert, &[]);
                 }
                 return vec![Op::Obj { s: *xs, kind: *kind, key: *key, edit: ObjEdit::Put { item, props: props.clone(), ends: ends.clone(), sizes: sizes.clone() } }];
             }

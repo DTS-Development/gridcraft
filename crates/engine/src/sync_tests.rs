@@ -3374,3 +3374,51 @@ fn a_formula_naming_my_table_on_a_deleted_sheet_follows_its_step_aside() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// Someone deletes a table's header row and renames a header, while someone else puts rows in
+/// right under the header and renames a header too: where the table starts is the one the ids
+/// give, not the number the later rename carries, in either order (seed 5803 of the fuzz).
+#[test]
+fn headers_renamed_at_once_leave_the_rows_where_the_ids_put_them() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:M4", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1"})).expect("delete");
+        room.clients[0].s.execute("cell.set", json!({"cell": "M1", "input": "Mine"})).expect("rename");
+        room.clients[1].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+        room.clients[1].s.execute("cell.set", json!({"cell": "L1", "input": "Theirs"})).expect("rename");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        assert_converged(&mut room, 0);
+    }
+}
+
+/// My delete of a table's last row taken back while someone deletes its header row and names a
+/// column: the table has the row that is back and not the one below it that came back with it,
+/// in either order (seed 7975 of the undo fuzz: the rows of my change of the table were numbers
+/// that had not followed the header's delete once the other's change of the columns took its ids).
+#[test]
+fn a_table_row_taken_back_while_its_header_goes_is_in_the_table() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:M3", "header": true})).expect("table");
+        room.settle();
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "3:4"})).expect("delete");
+        room.settle();
+        room.clients[1].s.execute("edit.undo", json!({})).expect("undo");
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1"})).expect("header");
+        room.clients[0].s.execute("cell.set", json!({"cell": "L1", "input": "Name"})).expect("rename");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let t = room.clients[i].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 11).map(|t| t.range.a1());
+            assert_eq!(t.as_deref(), Some("L1:M2"), "first {first} client {i}");
+        }
+        assert_converged(&mut room, 0);
+    }
+}
