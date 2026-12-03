@@ -3315,20 +3315,20 @@ fn rejoin_client(room: &mut Room, i: usize, from: usize) {
     d.sync_join(&meta, (lease, 1000), rev, 0).expect("join");
     if let Some(w) = gc_window() {
         d.sync_set_gc_window(w);
-        // The server gives the transform material from its floor on again (as a join does).
-        // (From far enough back that each entry's base is in it, as the server's closure does.)
-        let mut floor = room.floor().min(rev);
-        while let Some(b) = room.server.log[floor as usize..].iter().map(|e| e.2).min().filter(|&b| b < floor) {
-            floor = b;
-        }
-        d.sync_welcome_floor(floor);
-        let replay: Vec<Entry<Op>> = room.server.log[floor as usize..rev as usize]
-            .iter()
-            .enumerate()
-            .map(|(k, (from, _, base, ops))| Entry { rev: floor + k as u64 + 1, base: *base, own: *from == i, ops: ops.clone() })
-            .collect();
-        assert!(d.sync_apply(&replay).expect("replay").is_empty());
     }
+    // The server gives the transform material from its floor on again (as a join does, with GC or without).
+    // (From far enough back that each entry's base is in it, as the server's closure does.)
+    let mut floor = room.floor().min(rev);
+    while let Some(b) = room.server.log[floor as usize..].iter().map(|e| e.2).min().filter(|&b| b < floor) {
+        floor = b;
+    }
+    d.sync_welcome_floor(floor);
+    let replay: Vec<Entry<Op>> = room.server.log[floor as usize..rev as usize]
+        .iter()
+        .enumerate()
+        .map(|(k, (from, _, base, ops))| Entry { rev: floor + k as u64 + 1, base: *base, own: *from == i, ops: ops.clone() })
+        .collect();
+    assert!(d.sync_apply(&replay).expect("replay").is_empty());
     let lost = d.sync_reapply(u).expect("reapply");
     d.sync_restore_history(h, lost, false);
     // What was laid again goes out now, and passes the check.
