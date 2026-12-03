@@ -564,10 +564,8 @@ fn arrange(s: &mut Session, p: &Json, forward: bool) -> Result<Json> {
     let kind = str_param(p, "kind").unwrap_or("shape").to_string();
     let extreme = bool_param(p, "toFront").or(bool_param(p, "toBack")).unwrap_or(false);
     let si = s.doc()?.wb.active_sheet;
-    fn reorder<T>(v: &mut Vec<T>, i: usize, forward: bool, extreme: bool) {
-        if i >= v.len() {
-            return;
-        }
+    /// Moves the object at `i`; where it went.
+    fn reorder<T>(v: &mut Vec<T>, i: usize, forward: bool, extreme: bool) -> usize {
         let item = v.remove(i);
         let j = match (forward, extreme) {
             (true, true) => v.len(),
@@ -576,25 +574,22 @@ fn arrange(s: &mut Session, p: &Json, forward: bool) -> Result<Json> {
             (false, false) => i.saturating_sub(1),
         };
         v.insert(j, item);
+        j
     }
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
-        match kind.as_str() {
+        let moved = match kind.as_str() {
             "chart" => {
-                if let Some(i) = sh.charts.iter().position(|c| c.id == id) {
-                    reorder(&mut sh.charts, i, forward, extreme);
-                }
+                sh.charts.iter().position(|c| c.id == id).map(|i| (crate::sync_obj::ObjKind::Chart, reorder(&mut sh.charts, i, forward, extreme)))
             }
             "image" => {
-                if let Some(i) = sh.images.iter().position(|c| c.id == id) {
-                    reorder(&mut sh.images, i, forward, extreme);
-                }
+                sh.images.iter().position(|c| c.id == id).map(|i| (crate::sync_obj::ObjKind::Image, reorder(&mut sh.images, i, forward, extreme)))
             }
-            _ => {
-                if let Some(i) = sh.shapes.iter().position(|c| c.id == id) {
-                    reorder(&mut sh.shapes, i, forward, extreme);
-                }
-            }
+            _ => sh.shapes.iter().position(|c| c.id == id).map(|i| (crate::sync_obj::ObjKind::Shape, reorder(&mut sh.shapes, i, forward, extreme))),
+        };
+        // In a room only the moved object's stacking key changes.
+        if let Some((k, j)) = moved {
+            crate::sync_obj::z_moved(sh, k, j);
         }
         Ok(Json::Null)
     })

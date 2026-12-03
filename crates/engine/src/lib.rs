@@ -25,6 +25,7 @@ pub mod selection;
 pub mod sync;
 mod sync_anchor;
 pub mod sync_check;
+mod sync_frac;
 mod sync_ids;
 mod sync_obj;
 mod sync_xform;

@@ -681,6 +681,8 @@ struct Meta {
     ids: Vec<(SheetId, ObjKind, Vec<u64>)>,
     recs: Vec<(SheetId, ObjKind, u64, sync_anchor::Rec)>,
     order: Vec<(SheetId, ObjKind, Vec<u64>)>,
+    /// The stacking keys of the charts, pictures and shapes, in list order (the file has none).
+    zs: Vec<(SheetId, ObjKind, Vec<String>)>,
 }
 
 /// The meta's form: 2 has the line ids packed ([`LineIds::pack`]).
@@ -2456,6 +2458,10 @@ impl DocState {
             if sh.sync_id != *id {
                 Arc::make_mut(sh).sync_id = *id;
             }
+            // Charts, pictures and shapes stack by keys from here on (a joiner has them from the meta).
+            if !sync_obj::z_fits(sh) {
+                sync_obj::ensure_z(Arc::make_mut(sh));
+            }
         }
         // History taken before the ids existed would bring the old (id-less) sheets back.
         self.undo.clear();
@@ -2534,12 +2540,19 @@ impl DocState {
             v.sort_by_key(|x| (x.0, kind_rank(x.1)));
             v
         };
-        let mut ids = Vec::new();
+        let (mut ids, mut zs) = (Vec::new(), Vec::new());
         for sh in wb.sheets.iter().filter(|x| live(x.sync_id)) {
             for kind in sync_obj::ALL.into_iter().filter(|k| k.has_id()) {
                 let items = kind.items(sh);
                 if !items.is_empty() {
                     ids.push((sh.sync_id, kind, items.iter().map(|i| i.get("id").and_then(Json::as_u64).unwrap_or(0)).collect()));
+                    if kind.stacked() {
+                        zs.push((
+                            sh.sync_id,
+                            kind,
+                            items.iter().map(|i| i.get("z").and_then(Json::as_str).unwrap_or_default().to_string()).collect(),
+                        ));
+                    }
                 }
             }
         }
@@ -2554,6 +2567,7 @@ impl DocState {
             ids,
             recs,
             order: by_kind(&st.canchors.order),
+            zs,
         };
         Some(((**wb).clone(), serde_json::to_string(&meta).ok()?, st.client.rev()))
     }
@@ -2587,6 +2601,31 @@ impl DocState {
             }
             if let Some(sh) = wb.sheet_mut(si) {
                 kind.set_items(sh, items);
+            }
+        }
+        // Every stacked list has its keys from the meta: keys made here from the order would
+        // differ from the room's.
+        let mut zs_seen = HashSet::new();
+        for (s, kind, zs) in &m.zs {
+            let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: stacking keys on no sheet")?;
+            let mut items = kind.items(&wb.sheets[si]);
+            if !kind.stacked() || items.len() != zs.len() || !zs.iter().all(|z| crate::sync_frac::is_key(z)) {
+                return Err(format!("sync meta: {} {kind:?} stacking keys for {}", zs.len(), items.len()));
+            }
+            if !zs_seen.insert((*s, *kind)) {
+                return Err(format!("sync meta: {kind:?} stacking keys twice"));
+            }
+            for (it, z) in items.iter_mut().zip(zs) {
+                it["z"] = Json::from(z.as_str());
+            }
+            if let Some(sh) = wb.sheet_mut(si) {
+                kind.set_items(sh, items);
+            }
+        }
+        for (sh, s) in wb.sheets.iter().zip(&m.sheets).filter(|(_, s)| **s != FALLBACK) {
+            let missing = sync_obj::ALL.into_iter().any(|k| k.stacked() && k.count(sh) > 0 && !zs_seen.contains(&(*s, k)));
+            if missing || !sync_obj::z_fits(sh) {
+                return Err(format!("sync meta: stacking keys missing or out of order on sheet {s}"));
             }
         }
         if clean {

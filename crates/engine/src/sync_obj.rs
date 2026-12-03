@@ -104,9 +104,9 @@ impl ObjKind {
             ObjKind::CondFormat => a.cond_formats == b.cond_formats,
             ObjKind::Validation => a.validations == b.validations,
             ObjKind::Table => a.tables == b.tables,
-            ObjKind::Chart => a.charts == b.charts,
-            ObjKind::Image => a.images == b.images,
-            ObjKind::Shape => a.shapes == b.shapes,
+            ObjKind::Chart => a.charts == b.charts && self.z_of(a).eq(self.z_of(b)),
+            ObjKind::Image => a.images == b.images && self.z_of(a).eq(self.z_of(b)),
+            ObjKind::Shape => a.shapes == b.shapes && self.z_of(a).eq(self.z_of(b)),
             ObjKind::Sparkline => a.sparklines == b.sparklines,
             ObjKind::Slicer => a.slicers == b.slicers,
             ObjKind::Filter => a.autofilter == b.autofilter,
@@ -145,7 +145,7 @@ impl ObjKind {
         fn json<T: Serialize>(l: &[T]) -> Vec<Json> {
             l.iter().filter_map(|x| serde_json::to_value(x).ok()).collect()
         }
-        match self {
+        let mut items = match self {
             ObjKind::Merge => json(&sh.merges),
             ObjKind::CondFormat => json(&sh.cond_formats),
             ObjKind::Validation => json(&sh.validations),
@@ -161,12 +161,29 @@ impl ObjKind {
             ObjKind::EditRange => json(&sh.edit_ranges),
             ObjKind::Picture => at_items(&sh.cell_pictures),
             ObjKind::Pivot => json(&sh.pivots),
+        };
+        if self.stacked() && !sh.obj_z.is_empty() {
+            for it in &mut items {
+                if let Some(z) = it.get("id").and_then(Json::as_u64).and_then(|id| sh.obj_z.get(&self.z_name(id))) {
+                    it["z"] = Json::from(z.as_str());
+                }
+            }
         }
+        items
     }
 
     pub fn set_items(self, sh: &mut Sheet, items: Vec<Json>) {
         fn parse<T: serde::de::DeserializeOwned>(items: Vec<Json>) -> Vec<T> {
             items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
+        }
+        if self.stacked() {
+            let prefix = self.z_prefix();
+            sh.obj_z.retain(|k, _| !k.starts_with(prefix));
+            for it in &items {
+                if let (Some(id), Some(z)) = (it.get("id").and_then(Json::as_u64), it.get("z").and_then(Json::as_str)) {
+                    sh.obj_z.insert(self.z_name(id), z.to_string());
+                }
+            }
         }
         match self {
             ObjKind::Merge => sh.merges = parse(items),
@@ -185,6 +202,30 @@ impl ObjKind {
             ObjKind::Picture => sh.cell_pictures = at_map(items),
             ObjKind::Pivot => sh.pivots = parse(items),
         }
+    }
+
+    /// Objects of these kinds stand in a stacking order that travels as a key per object (`z`,
+    /// kept in [`Sheet::obj_z`]): every client lists them by (key, id).
+    pub fn stacked(self) -> bool {
+        matches!(self, ObjKind::Chart | ObjKind::Image | ObjKind::Shape)
+    }
+
+    /// The names of this kind's keys in [`Sheet::obj_z`] start so; the object's id follows.
+    fn z_prefix(self) -> &'static str {
+        match self {
+            ObjKind::Chart => "chart:",
+            ObjKind::Image => "image:",
+            _ => "shape:",
+        }
+    }
+
+    fn z_name(self, id: u64) -> String {
+        format!("{}{id}", self.z_prefix())
+    }
+
+    /// The keys of this kind on the sheet.
+    fn z_of(self, sh: &Sheet) -> impl Iterator<Item = (&String, &String)> {
+        sh.obj_z.iter().filter(move |(k, _)| k.starts_with(self.z_prefix()))
     }
 
     /// Objects of these kinds are one per cell: a second one at the cell is the same object.
@@ -543,6 +584,13 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
             fit_far(sh, kind, &mut items[p]);
         }
     }
+    if kind.stacked() {
+        // Listed by key, then id (two put in the same gap at once).
+        let mut both: Vec<(Json, u64)> = items.into_iter().zip(ks.iter().copied()).collect();
+        both.sort_by(|(a, _), (b, _)| z_order(a).cmp(&z_order(b)));
+        items = both.iter().map(|(x, _)| x.clone()).collect();
+        *ks = both.iter().map(|(_, k)| *k).collect();
+    }
     if kind.at_keyed() {
         // These lists are kept in cell order by the model; the keys follow.
         let cell = |x: &Json| (x["at"]["row"].as_u64().unwrap_or(0), x["at"]["col"].as_u64().unwrap_or(0));
@@ -557,6 +605,63 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
     true
 }
 
+/// Where a stacked object stands: by its key, then its id.
+fn z_order(x: &Json) -> (&str, u64) {
+    (x.get("z").and_then(Json::as_str).unwrap_or(""), x.get("id").and_then(Json::as_u64).unwrap_or(0))
+}
+
+/// After the object at `j` of a stacked list moved there (Bring Forward and the like): in a room
+/// it gets a key between its new neighbours', so the move travels as that object's key only.
+pub fn z_moved(sh: &mut Sheet, kind: ObjKind, j: usize) {
+    let mut items = kind.items(sh);
+    if !kind.stacked() || j >= items.len() || !kind_z_fits_but(&items, j) {
+        return;
+    }
+    let z = |i: usize| items.get(i).and_then(|x| x.get("z")).and_then(Json::as_str).map(String::from);
+    let (a, b) = (j.checked_sub(1).and_then(z), z(j + 1));
+    if let (Some(a), Some(b)) = (&a, &b)
+        && a >= b
+    {
+        // Between two with the same key: the diff gives keys around them.
+        return;
+    }
+    let Some(k) = crate::sync_frac::spread(a.as_deref(), b.as_deref(), 1).pop() else { return };
+    items[j]["z"] = Json::from(k);
+    kind.set_items(sh, items);
+}
+
+/// Whether the others than `j` have keys in order (a list in a room).
+fn kind_z_fits_but(items: &[Json], j: usize) -> bool {
+    let rest: Vec<Json> = items.iter().enumerate().filter(|(i, _)| *i != j).map(|(_, x)| x.clone()).collect();
+    !rest.is_empty() && kind_z_fits(&rest)
+}
+
+/// Whether every stacked object of the sheet has a key, in list order.
+pub fn z_fits(sh: &Sheet) -> bool {
+    ALL.into_iter().filter(|k| k.stacked() && k.count(sh) > 0).all(|k| kind_z_fits(&k.items(sh)))
+}
+
+fn kind_z_fits(items: &[Json]) -> bool {
+    // (Two with the same key, put in the same gap at once, stand in the order of their ids.)
+    items.iter().all(|i| i.get("z").and_then(Json::as_str).is_some_and(crate::sync_frac::is_key))
+        && items.windows(2).all(|w| z_order(&w[0]) < z_order(&w[1]))
+}
+
+/// Gives the stacked objects of a sheet that has none (or keys out of order) keys from their
+/// order: the same on every client that has the same list.
+pub fn ensure_z(sh: &mut Sheet) {
+    for kind in ALL.into_iter().filter(|k| k.stacked()) {
+        let mut items = kind.items(sh);
+        if kind_z_fits(&items) {
+            continue;
+        }
+        for (i, it) in items.iter_mut().enumerate() {
+            it["z"] = Json::from(crate::sync_frac::initial(i));
+        }
+        kind.set_items(sh, items);
+    }
+}
+
 /// The ops that turn `o`'s objects into `sh`'s, and the keys of `sh`'s objects. `keys` holds
 /// `o`'s on the way in.
 /// What a diff changes in the objects' own list: an `id` rewritten to the one its key gives
@@ -566,6 +671,8 @@ pub enum Renum {
     Id(SheetId, ObjKind, u64, u64),
     /// The list in this order: the objects kept, then the new ones (where the others put them).
     Order(SheetId, ObjKind, Vec<usize>),
+    /// The stacking keys of the list, in its order.
+    Z(SheetId, ObjKind, Vec<String>),
 }
 
 /// The `id` a new object gets: the same on every client (the key is the room's), clear of the
@@ -646,6 +753,13 @@ pub fn diff(
                 ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Put { item, props: Some(changed), ends: Vec::new(), sizes: Vec::new() } });
             }
         }
+        // The stacking order: kept objects out of order (moved) and new ones get keys between
+        // their neighbours, each a change of that object's `z` only.
+        let zs: Option<Vec<String>> = kind.stacked().then(|| {
+            let cur: Vec<Option<String>> = news.iter().map(|n| n.get("z").and_then(Json::as_str).map(String::from)).collect();
+            let free: Vec<bool> = new_keys.iter().map(Option::is_none).collect();
+            crate::sync_frac::fit(&cur, &free)
+        });
         for (i, u) in used.iter().enumerate() {
             if !u {
                 ops.push(Op::Obj { s: sid, kind, key: okeys[i], edit: ObjEdit::Del });
@@ -666,12 +780,36 @@ pub fn diff(
                         item["id"] = Json::from(new);
                         renum.push(Renum::Id(sid, kind, old, new));
                     }
+                    if let Some(zs) = &zs {
+                        item["z"] = Json::from(zs[j].as_str());
+                    }
                     add_far(sh, kind, &mut item);
                     ops.push(Op::Obj { s: sid, kind, key: k, edit: ObjEdit::Put { item, props: None, ends: Vec::new(), sizes: Vec::new() } });
                     k
                 }
             };
+            if let (Some(zs), Some(_)) = (&zs, new_keys[j])
+                && n.get("z").and_then(Json::as_str) != Some(zs[j].as_str())
+            {
+                let mut item = n.clone();
+                item["z"] = Json::from(zs[j].as_str());
+                ops.push(Op::Obj {
+                    s: sid,
+                    kind,
+                    key,
+                    edit: ObjEdit::Put { item, props: Some(vec!["z".into()]), ends: Vec::new(), sizes: Vec::new() },
+                });
+            }
             final_keys.push(key);
+        }
+        if let Some(zs) = zs {
+            // The list here keeps its order (the keys follow it): the others sort by them.
+            // (Also when keys of objects gone are left: a delete does not drop them.)
+            if news.iter().zip(&zs).any(|(n, z)| n.get("z").and_then(Json::as_str) != Some(z.as_str())) || kind.z_of(sh).count() != news.len() {
+                renum.push(Renum::Z(sid, kind, zs));
+            }
+            keys.insert((sid, kind), final_keys);
+            continue;
         }
         // Others add what is new at the end of their list: so does the list here.
         let order: Vec<usize> =
@@ -689,7 +827,7 @@ pub fn diff(
 pub fn renumber(wb: &mut Workbook, renum: &[Renum]) {
     for fix in renum {
         let (sid, kind) = match fix {
-            Renum::Id(s, k, ..) | Renum::Order(s, k, _) => (s, k),
+            Renum::Id(s, k, ..) | Renum::Order(s, k, _) | Renum::Z(s, k, _) => (s, k),
         };
         let Some(si) = wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
         let mut items = kind.items(&wb.sheets[si]);
@@ -703,6 +841,14 @@ pub fn renumber(wb: &mut Workbook, renum: &[Renum]) {
                     continue;
                 }
                 items = order.iter().filter_map(|j| items.get(*j).cloned()).collect();
+            }
+            Renum::Z(_, _, zs) => {
+                if zs.len() != items.len() {
+                    continue;
+                }
+                for (it, z) in items.iter_mut().zip(zs) {
+                    it["z"] = Json::from(z.as_str());
+                }
             }
         }
         if let Some(sh) = wb.sheet_mut(si) {
