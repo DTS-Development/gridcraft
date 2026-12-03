@@ -228,18 +228,29 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
         }
         Op::Lines { s, rows, insert: false, ids, .. } if live(s) => {
             // The lines it deletes that stand here, as runs of positions (from the bottom up, so
-            // each delete leaves the places of the next one alone). Lines gone already stay gone.
+            // each delete leaves the places of the next one alone). Lines gone already stay gone,
+            // but a delete of none (count 0, first) still names them: the lists note that I saw
+            // them go, as the sync transform keeps such a delete.
             let l = lids_for(new, *s, *rows);
             let mut alive: Vec<(u32, u64)> = Vec::new();
+            let mut dead: Vec<(u64, u32)> = Vec::new();
+            let mut dead_at = None;
             for &(first, len) in &ids.del {
                 for id in (0..u64::from(len)).map(|k| first + k) {
                     match l.rank(id) {
                         Some((p, true)) => alive.push((p, id)),
-                        Some((_, false)) => {}
+                        Some((p, false)) => {
+                            dead_at.get_or_insert(p);
+                            match dead.last_mut() {
+                                Some((f, n)) if *f + u64::from(*n) == id => *n += 1,
+                                _ => dead.push((id, 1)),
+                            }
+                        }
                         None => return None,
                     }
                 }
             }
+            let none = dead_at.map(|at| Op::Lines { s: *s, rows: *rows, at, count: 0, insert: false, holes: Vec::new(), ids: LineRef { del: dead, seen, ..ids.clone() } });
             alive.sort_unstable();
             let mut runs: Vec<(u32, Vec<(u64, u32)>, u32)> = Vec::new();
             for (p, id) in alive {
@@ -254,9 +265,8 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                     _ => runs.push((p, vec![(id, 1)], 1)),
                 }
             }
-            runs.into_iter()
-                .rev()
-                .map(|(at, del, count)| Op::Lines {
+            none.into_iter()
+                .chain(runs.into_iter().rev().map(|(at, del, count)| Op::Lines {
                     s: *s,
                     rows: *rows,
                     at,
@@ -264,7 +274,7 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                     insert: false,
                     holes: Vec::new(),
                     ids: LineRef { del, seen, ..ids.clone() },
-                })
+                }))
                 .collect()
         }
         Op::SheetAdd { id, .. } => {
@@ -541,5 +551,45 @@ mod tests {
         let top = DocState::sync_max_id(Some(&meta), 2);
         assert!((70_000..71_000).contains(&top), "{top}");
         assert!(top >= 70_002, "three ids handed out: {top}");
+    }
+
+    /// Seed 370 after a reset: someone deletes a table's columns while I (unconfirmed) delete its
+    /// last column and put one in after the column left. Laid again on the saved copy, my delete
+    /// of lines gone already still goes out (count 0) and names them, as the sync transform keeps
+    /// it, and my column stays outside the table everywhere. (Here `seen` alone covers the saved
+    /// copy's deaths; the delete of none keeps the lists the same as the transform makes them.)
+    #[test]
+    fn a_delete_of_lines_gone_already_is_laid_again_as_seen() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("insert.table", json!({ "range": "L1:M3", "header": true })).unwrap();
+        let wb = (*s.doc().unwrap().wb).clone();
+        let (mut a, mut b) = (page(&wb, 1000), page(&wb, 5000));
+        let mut server = Server::default();
+        a.execute("home.deleteColumns", json!({ "cols": "M:M" })).unwrap();
+        a.execute("home.insertColumns", json!({ "cols": "M:M" })).unwrap();
+        b.execute("home.deleteColumns", json!({ "cols": "L:M" })).unwrap();
+        server.submit(1, b.active_mut().unwrap().sync_take_local());
+        let got = server.entries(1, 0);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+
+        let u = a.active_mut().unwrap().sync_take_unconfirmed().unwrap();
+        let mut a = reopen(&b, 2000);
+        assert_eq!(a.active_mut().unwrap().sync_reapply(u).unwrap(), 0);
+        let seen = server.log.len();
+        let out = a.active_mut().unwrap().sync_take_local();
+        let none = out.iter().flat_map(|b| &b.ops).filter(|o| matches!(o, Op::Lines { insert: false, count: 0, ids, .. } if !ids.del.is_empty())).count();
+        assert_eq!(none, 1, "my delete of the column gone already goes out as a delete of none");
+        server.submit(0, out);
+        let got = server.entries(0, seen);
+        a.active_mut().unwrap().sync_apply(&got).unwrap();
+        let got = server.entries(1, seen);
+        b.active_mut().unwrap().sync_apply(&got).unwrap();
+        let tables = |s: &Session| -> Vec<String> { s.doc().unwrap().wb.sheets[0].tables.iter().map(|t| t.range.a1()).collect() };
+        for s in [&a, &b] {
+            assert!(tables(s).is_empty(), "{:?}", tables(s));
+            let confirmed = s.doc().unwrap().sync_confirmed().unwrap();
+            assert!(confirmed.sheets[0].tables.is_empty());
+        }
     }
 }
