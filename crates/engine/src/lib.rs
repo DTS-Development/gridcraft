@@ -446,7 +446,9 @@ impl Session {
             && !Arc::ptr_eq(&d.wb, &wb)
         {
             // A read-only document keeps no history: what it still changes is how it is shown.
-            if !d.view.read_only {
+            // Neither does one edited with others: undo takes back my own edits there (the sync
+            // history), and a copy of the workbook per edit would bring the others' edits back.
+            if !d.view.read_only && d.sync.is_none() {
                 d.undo.push(HistoryEntry { label: spec.label.trim_end_matches('…').to_string(), wb, selection: sel });
                 if d.undo.len() > UNDO_LIMIT {
                     d.undo.remove(0);

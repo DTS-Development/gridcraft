@@ -1341,6 +1341,19 @@ mod tests {
         assert_eq!(crate::ribbon::undo_redo_enabled(&a.session), (true, false));
     }
 
+    /// While editing with others the workbook keeps no history of its own (a copy per edit, which
+    /// would bring the others' edits back once syncing stops): undo is the sync history.
+    #[test]
+    fn editing_with_others_keeps_no_workbook_history() {
+        let mut a = joined(1000);
+        set(&mut a, "A1", "mine");
+        a.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        a.run("edit.undo", json!({})).unwrap();
+        let d = a.session.active().unwrap();
+        assert!(d.undo.is_empty() && d.redo.is_empty());
+        assert_eq!(crate::ribbon::undo_redo_enabled(&a.session), (true, true));
+    }
+
     /// Undo of a cell someone else wrote after me leaves theirs, sends nothing and says why.
     #[test]
     fn undo_of_a_cell_someone_wrote_over_says_so() {
