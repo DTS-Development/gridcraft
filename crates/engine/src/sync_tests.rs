@@ -2807,59 +2807,6 @@ fn a_new_table_keeps_a_column_for_each_when_its_columns_change_at_once() {
     }
 }
 
-/// Taking back my delete of rows puts in new rows (new ids: the old ones are gone for everyone),
-/// and the cells and the formulas my delete broke come back on them.
-#[test]
-fn undoing_a_delete_of_rows_puts_the_cells_on_new_rows() {
-    let row_id = |room: &mut Room, i: usize, pos: u32| {
-        let ids = room.clients[i].doc().sync_line_ids().expect("ids").0;
-        ids.get(&(1, true)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(1, true, 0))).id_at(pos)
-    };
-    let mut room = Room::new(2);
-    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[7], ["=J5*2"]]})).expect("set");
-    room.clients[0].s.execute("range.setValues", json!({"range": "L2", "values": [["=J6+1"]]})).expect("set");
-    room.settle();
-    let old = [row_id(&mut room, 0, 4), row_id(&mut room, 0, 5)];
-    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
-    room.settle();
-    set(&mut room, 1, "A1", 1.0);
-    room.settle();
-    undo(&mut room, 0);
-    room.settle();
-    for i in 0..2 {
-        let now = [row_id(&mut room, i, 4), row_id(&mut room, i, 5)];
-        assert!(now.iter().all(|id| id.is_some() && !old.contains(id)), "c{i}: rows {now:?} were {old:?}");
-        assert_eq!(value_at(&mut room, i, "J5"), "7", "c{i}");
-        assert_eq!(value_at(&mut room, i, "J6"), "14", "c{i}");
-        let f = room.clients[i].doc().wb.sheets[0].cells.get(CellRef::parse("L2").expect("cell")).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
-        assert_eq!(f.as_deref(), Some("J6+1"), "c{i}");
-    }
-    assert_eq!(row_id(&mut room, 0, 4), row_id(&mut room, 1, 4));
-    assert_converged(&mut room, 0);
-}
-
-/// One person gives a chart new data while another moves it: the move says nothing about the
-/// series, so the new data stays where the lines take it (a row put in after included).
-#[test]
-fn moving_a_chart_leaves_the_series_someone_else_gave_it() {
-    for first in [0usize, 1] {
-        let mut room = Room::new(2);
-        room.clients[1].s.execute("chart.selectData", json!({"range": "D1:E2"})).expect("data");
-        room.clients[0].s.execute("chart.move", json!({"at": "H10"})).expect("move");
-        room.flush(first);
-        room.deliver(1 - first, usize::MAX);
-        room.clients[1].s.execute("home.insertColumns", json!({"cols": "A:A"})).expect("insert");
-        room.settle();
-        let series = |wb: &Workbook| wb.sheets[0].charts.iter().map(|c| c.series.iter().map(|x| x.values.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
-        for i in 0..2 {
-            let d = room.clients[i].doc();
-            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
-            assert_eq!(series(&d.wb), series(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
-        }
-        assert_eq!(series(&room.clients[0].doc().wb), series(&room.clients[1].doc().wb), "first {first}");
-    }
-}
-
 /// The tables on the first sheet and their columns, checked to fit their widths.
 fn tables_fit(room: &mut Room) {
     for i in 0..room.clients.len() {
@@ -2955,6 +2902,59 @@ fn a_renamed_column_that_goes_takes_its_name_with_it() {
         assert_eq!(names.len(), 3, "client {i}: {names:?}");
     }
     assert_converged(&mut room, 0);
+}
+
+/// Taking back my delete of rows puts in new rows (new ids: the old ones are gone for everyone),
+/// and the cells and the formulas my delete broke come back on them.
+#[test]
+fn undoing_a_delete_of_rows_puts_the_cells_on_new_rows() {
+    let row_id = |room: &mut Room, i: usize, pos: u32| {
+        let ids = room.clients[i].doc().sync_line_ids().expect("ids").0;
+        ids.get(&(1, true)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(1, true, 0))).id_at(pos)
+    };
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[7], ["=J5*2"]]})).expect("set");
+    room.clients[0].s.execute("range.setValues", json!({"range": "L2", "values": [["=J6+1"]]})).expect("set");
+    room.settle();
+    let old = [row_id(&mut room, 0, 4), row_id(&mut room, 0, 5)];
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
+    room.settle();
+    set(&mut room, 1, "A1", 1.0);
+    room.settle();
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        let now = [row_id(&mut room, i, 4), row_id(&mut room, i, 5)];
+        assert!(now.iter().all(|id| id.is_some() && !old.contains(id)), "c{i}: rows {now:?} were {old:?}");
+        assert_eq!(value_at(&mut room, i, "J5"), "7", "c{i}");
+        assert_eq!(value_at(&mut room, i, "J6"), "14", "c{i}");
+        let f = room.clients[i].doc().wb.sheets[0].cells.get(CellRef::parse("L2").expect("cell")).and_then(|c| c.formula.as_ref().map(|f| f.text.clone()));
+        assert_eq!(f.as_deref(), Some("J6+1"), "c{i}");
+    }
+    assert_eq!(row_id(&mut room, 0, 4), row_id(&mut room, 1, 4));
+    assert_converged(&mut room, 0);
+}
+
+/// One person gives a chart new data while another moves it: the move says nothing about the
+/// series, so the new data stays where the lines take it (a row put in after included).
+#[test]
+fn moving_a_chart_leaves_the_series_someone_else_gave_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        room.clients[1].s.execute("chart.selectData", json!({"range": "D1:E2"})).expect("data");
+        room.clients[0].s.execute("chart.move", json!({"at": "H10"})).expect("move");
+        room.flush(first);
+        room.deliver(1 - first, usize::MAX);
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "A:A"})).expect("insert");
+        room.settle();
+        let series = |wb: &Workbook| wb.sheets[0].charts.iter().map(|c| c.series.iter().map(|x| x.values.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            assert!(d.sync_healed().is_empty(), "first {first} c{i}: {:?}", d.sync_healed());
+            assert_eq!(series(&d.wb), series(&d.sync_confirmed().expect("confirmed")), "first {first} c{i}");
+        }
+        assert_eq!(series(&room.clients[0].doc().wb), series(&room.clients[1].doc().wb), "first {first}");
+    }
 }
 
 /// Taking back my delete of a sheet puts it in again under a new id (the old one is gone for
@@ -3242,4 +3242,51 @@ fn steps_of_a_drag_become_one() {
         assert_eq!(value_at(&mut room, i, "K11"), "9", "c{i}");
     }
     assert_converged(&mut room, 0);
+}
+
+/// My delete of a table's row taken back (a change of the table's rows only) while someone puts
+/// a column in the table: it has the rows of mine and the columns of theirs, in either order (the
+/// shape of seed 2213; the exact case is held by a test in `sync_xform`).
+#[test]
+fn rows_of_a_table_taken_back_while_a_column_goes_in_keep_the_new_column() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:M4", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+        room.settle();
+        room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+        room.clients[1].s.execute("home.insertColumns", json!({"cols": "M:M"})).expect("insert");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let t = room.clients[i].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 11).map(|t| t.range.a1());
+            assert_eq!(t.as_deref(), Some("L1:N4"), "first {first} client {i}");
+        }
+        assert_converged(&mut room, 0);
+    }
+}
+
+/// A header renamed while someone else makes the table longer: the name stays, in either order.
+#[test]
+fn a_header_renamed_while_the_table_grows_keeps_its_name() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "P1:Q3", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("cell.set", json!({"cell": "P1", "input": "Name"})).expect("rename");
+        let name = room.clients[1].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 15).map(|t| t.name.clone()).expect("name");
+        room.clients[1].s.execute("table.resize", json!({"table": name, "range": "P1:Q5"})).expect("resize");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let t = room.clients[i].doc().wb.sheets[0].tables.iter().find(|t| t.range.start.col == 15).map(|t| (t.range.a1(), t.columns[0].name.clone()));
+            assert_eq!(t, Some(("P1:Q5".to_string(), "Name".to_string())), "first {first} client {i}");
+        }
+        assert_converged(&mut room, 0);
+    }
 }
