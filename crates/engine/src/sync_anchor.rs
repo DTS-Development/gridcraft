@@ -75,6 +75,36 @@ impl Anchors {
     }
 }
 
+impl Anchors {
+    /// Every range end the objects stand on, with its list (sheet, rows) and whether it is an end
+    /// (`true`) or a start, for [`crate::sync_ids::LineIds::gc`] to move. A floating object's near
+    /// cell is a start; its far corner is not one (it counts only an alive line, see
+    /// [`settle_floats`], so a dead one is the same as one a list has dropped).
+    pub fn ends_mut(&mut self, f: &mut dyn FnMut(SheetId, bool, &mut u64, bool)) {
+        for ((s, kind, _), rec) in self.recs.iter_mut() {
+            let float = is_float_kind(*kind);
+            for p in &mut rec.parts {
+                f(*s, true, &mut p[0][0], false);
+                f(*s, false, &mut p[1][0], false);
+                if !float {
+                    f(*s, true, &mut p[0][1], true);
+                    f(*s, false, &mut p[1][1], true);
+                }
+            }
+            for slot in &mut rec.series {
+                let t = slot.meta >> 8;
+                if t != 0 {
+                    let p = &mut slot.part;
+                    f(t, true, &mut p[0][0], false);
+                    f(t, true, &mut p[0][1], true);
+                    f(t, false, &mut p[1][0], false);
+                    f(t, false, &mut p[1][1], true);
+                }
+            }
+        }
+    }
+}
+
 /// The kinds whose position is a list of ranges.
 pub fn is_range_kind(kind: ObjKind) -> bool {
     matches!(kind, ObjKind::Merge | ObjKind::CondFormat | ObjKind::Validation | ObjKind::EditRange | ObjKind::Table | ObjKind::Filter)

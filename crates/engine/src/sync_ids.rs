@@ -231,6 +231,35 @@ impl LineIds {
         Some(if r.alive { (before + off, true) } else { (before, false) })
     }
 
+    /// From `id` towards the start (`back`) or the end, the ids of the runs on the way (their last
+    /// id going back, else their first), nearest first: where to look for a line another list
+    /// still has when it dropped `id`.
+    pub fn ids_from(&self, id: u64, back: bool) -> Vec<u64> {
+        let Some((at, _)) = self.spot_of(id) else { return Vec::new() };
+        let near = |r: &Run| if back { r.id + u64::from(r.len) - 1 } else { r.id };
+        if back { self.runs[..at].iter().rev().map(near).collect() } else { self.runs[at + 1..].iter().map(near).collect() }
+    }
+
+    /// Where a range end on `id` lands when the runs `gone` names (by first id, length, alive,
+    /// order of the delete) are dropped (see [`Self::gc`]): `id` itself when its run stays, else
+    /// the id of the run its walk comes to; `None` when it comes to no run or `id` is not here.
+    pub fn land(&self, id: u64, is_end: bool, gone: &dyn Fn(u64, u32, bool, u64) -> bool) -> Option<u64> {
+        let (at, _) = self.spot_of(id)?;
+        let marks: Vec<bool> = self.runs.iter().map(|r| gone(r.id, r.len, r.alive, r.death.rev)).collect();
+        if !marks[at] {
+            return Some(id);
+        }
+        let r = &self.runs[self.walk(at, is_end, &marks).0?];
+        Some(if is_end { r.id + u64::from(r.len) - 1 } else { r.id })
+    }
+
+    /// The order of the delete `id` died of; `None` when it is alive or not here.
+    pub fn died_at(&self, id: u64) -> Option<u64> {
+        let (at, _) = self.spot_of(id)?;
+        let r = &self.runs[at];
+        (!r.alive).then_some(r.death.rev)
+    }
+
     /// The place of `id` among all the lines, dead ones counted.
     pub fn full_pos(&self, id: u64) -> Option<u32> {
         let (at, off) = self.spot_of(id)?;

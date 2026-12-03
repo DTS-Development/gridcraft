@@ -10,7 +10,8 @@ use serde_json::Value as Json;
 use gridcraft_core::{CellRef, RangeRef};
 
 use crate::DocState;
-use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, line_edits, replay_lids};
+use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, line_edits, put_ends_mut, replay_lids};
+use crate::sync_ids::{LineIds, initial_id};
 use crate::sync_obj::{self, ObjEdit};
 use craft_collab_ot::core::Transform;
 
@@ -41,13 +42,18 @@ impl DocState {
     pub fn sync_set_floor(&mut self, floor: u64) {
         if let Some(st) = self.sync.as_mut() {
             st.client.set_floor(floor);
+            st.floor = st.floor.max(floor);
         }
+        self.sync_gc();
     }
 
     /// The floor the server's welcome (`collab-sync-state`) names, taken as it is.
     pub fn sync_welcome_floor(&mut self, floor: u64) {
         if let Some(st) = self.sync.as_mut() {
             st.client.welcome_floor(floor);
+            // (The lists are cleared at the next floor or after my edits are laid again: they
+            // still name lines the reopened copy may have dropped.)
+            st.floor = st.floor.max(floor);
         }
     }
 
@@ -112,6 +118,9 @@ impl DocState {
         self.sync_collect();
         let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
         let seen = st.client.rev();
+        // Lines that died this long ago may be gone from the others' lists: the edits laid again
+        // name none (see `DocState::sync_gc`).
+        let limit = seen.saturating_sub(st.gc_window);
         let mut sheets: HashSet<SheetId> = self.wb.sheets.iter().map(|s| s.sync_id).collect();
         // The lines as each edit saw them (the old saved state with my edits before it), and as
         // they are here (the new one with the edits kept so far).
@@ -122,12 +131,16 @@ impl DocState {
                 old = replay_lids(&old, std::slice::from_ref(&op));
                 continue;
             }
-            match rebase(&op, &mut old, &mut new, &mut sheets, seen) {
+            match rebase(&op, &mut old, &mut new, &mut sheets, seen, limit) {
                 Some(ops) => {
                     new = replay_lids(&new, &ops);
                     kept.extend(ops);
                 }
-                None => lost += 1,
+                None => {
+                    lost += 1;
+                    #[cfg(test)]
+                    LOST_OPS.with(|l| l.borrow_mut().push(op.clone()));
+                }
             }
             old = replay_lids(&old, std::slice::from_ref(&op));
         }
@@ -145,6 +158,7 @@ impl DocState {
             st.client.local_edit(kept);
         }
         self.sync = Some(st);
+        self.sync_gc();
         Ok(lost)
     }
 
@@ -224,13 +238,21 @@ impl Unconfirmed {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The edits [`DocState::sync_reapply`] could not keep, for the tests to look at.
+    pub(crate) static LOST_OPS: std::cell::RefCell<Vec<Op>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `op` (made on the lines of `old`) on the lines of `new`, or `None` when it cannot be kept (its
 /// sheet or the lines it writes are gone). A line edit is found again by its ids; every other edit
 /// goes through the transform the sync path uses, over the line edits that take `old` to `new`
 /// ([`line_edits`]), so the formulas, objects and areas in it move as they would have had it been
 /// sent before the reset.
-fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>, seen: u64) -> Option<Vec<Op>> {
+fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>, seen: u64, limit: u64) -> Option<Vec<Op>> {
     let live = |s: &SheetId| sheets.contains(s);
+    // A line the new lists have, not dead since `limit` or before.
+    let fresh = |l: &LineIds, id: u64| l.rank(id).is_some() && l.died_at(id).is_none_or(|d| d > limit);
     Some(match op {
         Op::Lines { s, rows, count, insert: true, ids, .. } if live(s) => {
             let l = lids_for(new, *s, *rows);
@@ -241,8 +263,19 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                 // In the saved copy already: the server had confirmed it.
                 return Some(Vec::new());
             }
+            // A line the new lists dropped (it died long ago, see `DocState::sync_gc`) is looked
+            // for by its neighbours on the old ones: the nearest the new lists have stands in.
+            let o = lids_for(old, *s, *rows);
+            let found = |id: u64| -> u64 {
+                if id == 0 || fresh(l, id) {
+                    return id;
+                }
+                let back = id == ids.after;
+                o.ids_from(id, back).into_iter().find(|&x| fresh(l, x)).unwrap_or(0)
+            };
+            let (after, before) = (found(ids.after), found(ids.before));
             // Right behind the line the author saw before the new ones, else in front of the one after.
-            let pos = match (ids.after, ids.before) {
+            let pos = match (after, before) {
                 (0, 0) => 0,
                 (0, b) => l.rank(b)?.0,
                 (a, _) => match l.rank(a)? {
@@ -250,7 +283,7 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                     (p, false) => p,
                 },
             };
-            let ids = LineRef { seen, ..ids.clone() };
+            let ids = LineRef { seen, after, before, ..ids.clone() };
             vec![Op::Lines { s: *s, rows: *rows, at: pos, count: *count, insert: true, holes: Vec::new(), ids }]
         }
         Op::Lines { s, rows, insert: false, ids, .. } if live(s) => {
@@ -262,8 +295,10 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
             let mut alive: Vec<(u32, u64)> = Vec::new();
             let mut dead: Vec<(u64, u32)> = Vec::new();
             let mut dead_at = None;
+            let mut known = false;
             for &(first, len) in &ids.del {
                 for id in (0..u64::from(len)).map(|k| first + k) {
+                    known |= l.rank(id).is_some();
                     match l.rank(id) {
                         Some((p, true)) => alive.push((p, id)),
                         Some((p, false)) => {
@@ -273,9 +308,13 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
                                 _ => dead.push((id, 1)),
                             }
                         }
-                        None => return None,
+                        // Dropped from the new lists: long dead there.
+                        None => {}
                     }
                 }
+            }
+            if !known {
+                return None;
             }
             let none = dead_at.map(|at| Op::Lines { s: *s, rows: *rows, at, count: 0, insert: false, holes: Vec::new(), ids: LineRef { del: dead, seen, ..ids.clone() } });
             alive.sort_unstable();
@@ -318,10 +357,47 @@ fn rebase(op: &Op, old: &mut Lids, new: &mut Lids, sheets: &mut HashSet<SheetId>
             vec![op.clone()]
         }
         Op::SheetMove { id, .. } if live(id) => vec![op.clone()],
-        Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Obj { s, .. } if live(s) => over_line_edits(op, old, new)?,
+        Op::Obj { s, .. } if live(s) => {
+            let mut ops = over_line_edits(op, old, new)?;
+            for o in &mut ops {
+                fresh_ends(o, old, new, limit);
+            }
+            ops
+        }
+        Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } if live(s) => over_line_edits(op, old, new)?,
         Op::Name { .. } | Op::Book { .. } | Op::CellStyle { .. } => over_line_edits(op, old, new)?,
         _ => return None,
     })
+}
+
+/// The id list of a sheet's rows or columns (the starting one when nothing was edited).
+fn list(l: &Lids, s: SheetId, rows: bool) -> std::borrow::Cow<'_, LineIds> {
+    l.get(&(s, rows)).map_or_else(|| std::borrow::Cow::Owned(LineIds::new(initial_id(s, rows, 0))), std::borrow::Cow::Borrowed)
+}
+
+/// An object write laid again names only lines every client still has (see `too_old` in
+/// [`crate::sync`]): an end on a line dead since `limit` or before, or that the new lists dropped,
+/// moves to where it lands ([`LineIds::land`], 0 when nowhere), and the sizes of such lines go.
+fn fresh_ends(op: &mut Op, old: &Lids, new: &Lids, limit: u64) {
+    let Op::Obj { s, kind, edit: ObjEdit::Put { ends, sizes, .. }, .. } = op else { return };
+    let stale = |l: &LineIds, id: u64| l.died_at(id).is_some_and(|d| d <= limit);
+    put_ends_mut(*kind, *s, ends, &mut |t, rows, id, is_end| {
+        let l = list(new, t, rows);
+        if *id <= 1 || (l.rank(*id).is_some() && !stale(&l, *id)) {
+            return;
+        }
+        let dropped = |_: u64, _: u32, alive: bool, died: u64| !alive && died <= limit;
+        *id = if l.rank(*id).is_some() {
+            l.land(*id, is_end, &dropped)
+        } else {
+            // Gone from the new lists: found by its walk on the lines it was made on.
+            let away = |first: u64, len: u32, alive: bool, died: u64| dropped(first, len, alive, died) || l.rank(first).is_none() || stale(&l, first);
+            list(old, t, rows).land(*id, is_end, &away).filter(|x| l.rank(*x).is_some())
+        }
+        .unwrap_or(0);
+    });
+    let (rl, cl) = (list(new, *s, true), list(new, *s, false));
+    sizes.retain(|&(id, _)| (rl.rank(id).is_some() && !stale(&rl, id)) || (cl.rank(id).is_some() && !stale(&cl, id)));
 }
 
 /// `op` transformed over the others' line edits (theirs ordered first, as the server did). `None`

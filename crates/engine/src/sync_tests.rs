@@ -82,7 +82,11 @@ impl Room {
             .map(|k| {
                 let mut s = Session::new();
                 s.add_document(DocState::new(wb.clone(), None, "t".into()));
-                s.active_mut().expect("doc").sync_enable(&ids, (1000 * (k as u64 + 1), 1000), 0, 0).expect("enable");
+                let d = s.active_mut().expect("doc");
+                d.sync_enable(&ids, (1000 * (k as u64 + 1), 1000), 0, 0).expect("enable");
+                if let Some(w) = gc_window() {
+                    d.sync_set_gc_window(w);
+                }
                 Client { s, seen: 0 }
             })
             .collect();
@@ -122,10 +126,33 @@ impl Room {
             assert!(names.windows(2).all(|w| w[0] != w[1]), "c{i}: two sheets of one name: {names:?}");
         }
         self.submit(i, out);
+        // The floor the server sends with what it gives out: everyone has had all up to it.
+        if gc_window().is_some() {
+            let floor = self.floor();
+            self.clients[i].doc().sync_set_floor(floor);
+        }
+        self.resync_if_asked(i);
     }
     fn flush(&mut self, i: usize) {
         let out = self.clients[i].doc().sync_take_local();
         self.submit(i, out);
+        self.resync_if_asked(i);
+    }
+    /// What the server may call its floor: everyone has had all up to it, and every entry still
+    /// to give out was made on it or later.
+    fn floor(&self) -> u64 {
+        let seen = self.clients.iter().map(|c| c.seen).min().unwrap_or(0);
+        self.server.log[seen..].iter().map(|e| e.2).fold(seen as u64, u64::min)
+    }
+    /// My edits waited too long to go out (see `DocState::sync_take_resync`): the host resyncs,
+    /// laying them again on the saved copy.
+    fn resync_if_asked(&mut self, i: usize) {
+        if self.clients[i].doc().sync_take_resync().is_none() {
+            return;
+        }
+        let from = (0..self.clients.len()).max_by_key(|&j| self.clients[j].seen).unwrap_or(i);
+        rejoin_client(self, i, from);
+        GC_RESYNCS.with(|c| c.set(c.get() + 1));
     }
     /// Everything sent, ordered and delivered everywhere.
     fn settle(&mut self) {
@@ -347,7 +374,15 @@ fn assert_converged(room: &mut Room, seed: u64) {
             let diff2: Vec<_> = b.iter().filter(|x| !a.contains(x)).collect();
             panic!("seed {seed}: client {i} line ids differ from the confirmed ones\n local only {diff:?}\n confirmed only {diff2:?}");
         }
+        // Clients clear their lists of dead lines at different times (see `DocState::sync_gc`):
+        // then the alive lines agree, and where the objects stand (the models below).
+        let alive = |l: &crate::sync::Lids| {
+            let mut v: Vec<_> = l.iter().map(|(k, v)| (*k, v.alive_runs())).filter(|x| gc_window().is_none() || x.1 != crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(x.0.0, x.0.1, 0)).alive_runs()).collect();
+            v.sort_by_key(|x| x.0);
+            v
+        };
         match &ref_ids {
+            Some(r) if gc_window().is_some() => assert_eq!(alive(&clids), alive(r), "seed {seed}: client {i} alive lines differ from client 0"),
             Some(r) => assert_eq!(&clids, r, "seed {seed}: client {i} line ids differ from client 0"),
             None => ref_ids = Some(clids),
         }
@@ -791,8 +826,18 @@ fn structural_fuzz(undo: bool) {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let n = 2 + (seed % 3) as usize;
         let mut room = Room::new(n);
+        // `SYNC_REJOIN=k`: about one step in `k` a client resyncs with its edits laid again.
+        let rejoin: Option<u64> = std::env::var("SYNC_REJOIN").ok().and_then(|x| x.parse().ok());
         for _ in 0..150 {
             let i = rng.below(n as u64) as usize;
+            if let Some(k) = rejoin
+                && rng.below(k) == 0
+                && room.clients[i].doc().sync_inflight_seq().is_none()
+            {
+                let from = (0..n).max_by_key(|&j| room.clients[j].seen).unwrap_or(i);
+                rejoin_client(&mut room, i, from);
+                continue;
+            }
             match rng.below(5) {
                 0..=2 if undo && rng.below(6) == 0 => {
                     let c = if rng.below(3) == 0 { "edit.redo" } else { "edit.undo" };
@@ -3100,6 +3145,64 @@ fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
         }
     }
     assert_converged(&mut room, 0);
+}
+
+/// `SYNC_GC=w`: the id lists drop lines dead more than `w` orders below the server's floor, which
+/// the test server sends (the fuzz runs with a small window, so that it happens often).
+fn gc_window() -> Option<u64> {
+    std::env::var("SYNC_GC").ok().and_then(|x| x.parse().ok())
+}
+
+thread_local! {
+    /// Resyncs the send check asked for, and leases handed to clients that joined again.
+    static GC_RESYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NEXT_LEASE: std::cell::Cell<u64> = const { std::cell::Cell::new(100_000) };
+}
+
+/// Client `i` resyncs as the host does: its undo steps and unconfirmed edits taken out, the saved
+/// copy (as client `from` has it) joined with a new lease, the edits laid again on it.
+fn rejoin_client(room: &mut Room, i: usize, from: usize) {
+    let h = room.clients[i].doc().sync_take_history().expect("history");
+    let u = room.clients[i].doc().sync_take_unconfirmed().expect("unconfirmed");
+    // (The fuzz puts in pictures a file can not hold: the workbook goes as it is.)
+    let (wb, meta, rev) = room.clients[from].doc().sync_snapshot().expect("snapshot");
+    let mut s = Session::new();
+    s.add_document(DocState::new(wb, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    let lease = NEXT_LEASE.with(|c| c.replace(c.get() + 1000));
+    d.sync_join(&meta, (lease, 1000), rev, 0).expect("join");
+    if let Some(w) = gc_window() {
+        d.sync_set_gc_window(w);
+        // The server gives the transform material from its floor on again (as a join does).
+        // (From far enough back that each entry's base is in it, as the server's closure does.)
+        let mut floor = room.floor().min(rev);
+        while let Some(b) = room.server.log[floor as usize..].iter().map(|e| e.2).min().filter(|&b| b < floor) {
+            floor = b;
+        }
+        d.sync_welcome_floor(floor);
+        let replay: Vec<Entry<Op>> = room.server.log[floor as usize..rev as usize]
+            .iter()
+            .enumerate()
+            .map(|(k, (from, _, base, ops))| Entry { rev: floor + k as u64 + 1, base: *base, own: *from == i, ops: ops.clone() })
+            .collect();
+        assert!(d.sync_apply(&replay).expect("replay").is_empty());
+    }
+    let lost = d.sync_reapply(u).expect("reapply");
+    // Only the edits on a sheet gone meanwhile are lost.
+    let sheets: Vec<u64> = d.wb.sheets.iter().map(|x| x.sync_id).collect();
+    for op in crate::collab_host::LOST_OPS.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+        let on = match &op {
+            Op::Cells { s, .. } | Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::Obj { s, .. } => Some(*s),
+            _ => None,
+        };
+        assert!(on.is_some_and(|s| !sheets.contains(&s)), "c{i}: an edit was lost over a resync: {op:?}");
+    }
+    d.sync_restore_history(h, lost, false);
+    // What was laid again goes out now, and passes the check.
+    let out = d.sync_take_local();
+    assert!(d.sync_take_resync().is_none(), "c{i}: the edits laid again fail the send check");
+    room.clients[i] = Client { s, seen: rev as usize };
+    room.submit(i, out);
 }
 
 /// Client `i` reopens the saved copy (as client `from` has it) after a reset, its undo steps

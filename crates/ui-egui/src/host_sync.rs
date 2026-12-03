@@ -651,6 +651,10 @@ impl SheetApp {
             }
             let batches = self.sync_doc_mut().map(|d| d.sync_take_local()).unwrap_or_default();
             self.send_batches(batches);
+            // My edits waited so long that the lines they name may be gone from the others' lists.
+            if let Some(why) = self.sync_doc_mut().and_then(|d| d.sync_take_resync()) {
+                self.resync(&why);
+            }
         }
         if let Some(d) = self.sync_doc_mut() {
             for r in d.sync_take_rejected() {
