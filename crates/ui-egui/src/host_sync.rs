@@ -1286,7 +1286,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(!out[0]["data"].to_string().contains("turned down"), "the turned-down edit does not go out again");
         let toast = a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        assert!(toast.contains('1'), "the turned-down edit is counted: {toast}");
+        assert_eq!(toast, "1 edit(s) not yet confirmed by the server could not be kept.", "the turned-down edit is told");
         // Confirmed this time: no resync follows.
         a.host_sync.inbox.push_back(apply(rev + 1, &out[0], true));
         a.pump_sync();
@@ -1417,6 +1417,26 @@ mod tests {
         let d = a.session.active().unwrap();
         assert!(d.undo.is_empty() && d.redo.is_empty());
         assert_eq!(crate::ribbon::undo_redo_enabled(&a.session), (true, true));
+    }
+
+    /// The undo list names my own steps while editing with others, and a drag that runs its
+    /// command over and over is one step there too.
+    #[test]
+    fn the_undo_list_names_my_steps_and_a_drag_is_one() {
+        let mut a = joined(1000);
+        let en = crate::i18n::Language::En;
+        a.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        set(&mut a, "A1", "one");
+        set(&mut a, "A1", "two");
+        let labels = crate::ribbon::undo_labels(&a.session, en);
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert_eq!(labels[0], labels[1]);
+        assert_ne!(labels[1], labels[2]);
+        crate::grid::coalesce_last_undo(&mut a);
+        assert_eq!(crate::ribbon::undo_labels(&a.session, en).len(), 2);
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shown(&a, "A1"), "", "both writes go back as one step");
+        assert_eq!(crate::ribbon::undo_labels(&a.session, en).len(), 1);
     }
 
     /// Undo of a cell someone else wrote after me leaves theirs, sends nothing and says why.

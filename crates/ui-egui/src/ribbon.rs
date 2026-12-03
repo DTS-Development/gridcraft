@@ -83,17 +83,7 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             }
             let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
             egui::Popup::menu(&undo_list).show(|ui| {
-                // While editing with others the steps are my own edits, which have no names (the
-                // workbook's own history is not what undo takes back): one plain step.
-                let syncing = app.session.active().is_some_and(|d| d.sync.is_some());
-                let labels: Vec<String> = if syncing {
-                    if can_undo { vec![app.ui.language.tr("Undo").to_string()] } else { Vec::new() }
-                } else {
-                    app.session
-                        .active()
-                        .map(|d| d.undo.iter().rev().take(20).map(|e| app.ui.language.tr("Undo {l}").replacen("{l}", app.ui.language.tr(&e.label), 1)).collect())
-                        .unwrap_or_default()
-                };
+                let labels = undo_labels(&app.session, app.ui.language);
                 if labels.is_empty() {
                     ui.label(crate::i18n::t(ui, "Can't Undo"));
                 }
@@ -293,6 +283,18 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
 /// Excel's; the ribbon's tab and collapsed state are left as they were for when it closes.
 /// Whether Undo and Redo would do something: the engine's own test, so while editing with others
 /// it is my own edits (the workbook's history is not what they take back).
+/// The undo list, newest first (at most 20): while editing with others my own steps (the sync
+/// history), else the workbook's history.
+pub(crate) fn undo_labels(s: &gridcraft_engine::Session, lang: crate::i18n::Language) -> Vec<String> {
+    let named = |l: &str| lang.tr("Undo {l}").replacen("{l}", lang.tr(l), 1);
+    s.active()
+        .map(|d| match d.sync_history_labels() {
+            Some((undo, _)) => undo.iter().take(20).map(|l| named(l)).collect(),
+            None => d.undo.iter().rev().take(20).map(|e| named(&e.label)).collect(),
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn undo_redo_enabled(s: &gridcraft_engine::Session) -> (bool, bool) {
     (gridcraft_engine::cmd::can_undo(s).is_ok(), gridcraft_engine::cmd::can_redo(s).is_ok())
 }

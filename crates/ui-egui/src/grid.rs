@@ -2381,9 +2381,14 @@ fn select_to_pointer(app: &mut SheetApp, geo: &Geo, sh: &Sheet, wb: &Workbook, p
     }
 }
 
-fn coalesce_last_undo(app: &mut SheetApp) {
-    // Merge consecutive drag steps into one undo entry.
+pub(crate) fn coalesce_last_undo(app: &mut SheetApp) {
+    // Merge consecutive drag steps into one undo entry (while editing with others, in the sync
+    // history: the workbook's own history is not kept then).
     if let Some(d) = app.session.active_mut()
+        && d.sync.is_some()
+    {
+        d.sync_coalesce_last();
+    } else if let Some(d) = app.session.active_mut()
         && d.undo.len() >= 2
     {
         let n = d.undo.len();
