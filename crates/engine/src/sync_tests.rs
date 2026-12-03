@@ -3506,6 +3506,34 @@ fn rows_of_a_table_taken_back_while_a_column_goes_in_keep_the_new_column() {
     }
 }
 
+/// A table's rows all deleted (it is hidden) while someone else deletes its first column and puts
+/// a row in it: the table comes back with the column that stands only, on every client and in
+/// either order (seed 4247 of the fuzz).
+#[test]
+fn a_column_deleted_from_a_hidden_table_is_gone_when_it_comes_back() {
+    for first in [0, 1] {
+        let mut room = Room::new(2);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:M3", "header": true})).expect("table");
+        room.settle();
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:3"})).expect("delete");
+        room.clients[1].s.execute("home.deleteColumns", json!({"cols": "L:L"})).expect("delete");
+        room.clients[1].s.execute("home.insertRows", json!({"rows": "2:2"})).expect("insert");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        tables_fit(&mut room);
+        for i in 0..2 {
+            let d = room.clients[i].doc();
+            for wb in [Some(d.wb.clone()), d.sync_confirmed_shape()].into_iter().flatten() {
+                let t = wb.sheets[0].tables.iter().find(|t| t.range.start.col >= 10).expect("table");
+                let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!((t.range.a1(), names), ("L1".to_string(), vec!["Column2"]), "first {first} client {i}");
+            }
+        }
+        assert_converged(&mut room, 0);
+    }
+}
+
 /// A header renamed while someone else makes the table longer: the name stays, in either order.
 #[test]
 fn a_header_renamed_while_the_table_grows_keeps_its_name() {

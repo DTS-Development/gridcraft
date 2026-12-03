@@ -2094,7 +2094,9 @@ pub(crate) fn apply_to_doc(
                         eprintln!("apply uid{} s{s} rows{rows} at {at} n {count} ins {insert} ids {lref:?} calc {calc}", d.uid);
                     }
                     let l = lids_for(lids, *s, *rows);
-                    let pre = if *insert && lref.base != 0 && anchors.is_some() { Some(l.clone()) } else { None };
+                    // (A column delete needs it only for the tables that are hidden.)
+                    let hidden_table = || anchors.as_deref().is_some_and(|an| an.recs.iter().any(|(rk, r)| rk.0 == *s && rk.1 == ObjKind::Table && r.hidden.is_some()));
+                    let pre = if anchors.is_some() && (*insert && lref.base != 0 || !*insert && !*rows && hidden_table()) { Some(l.clone()) } else { None };
                     if *insert {
                         if lref.base != 0 {
                             // Ids someone else's list holds already: taken by nobody (an editor hands
@@ -2121,8 +2123,10 @@ pub(crate) fn apply_to_doc(
                     } else {
                         l.delete_ids(&lref.del, lref.stamp(rev));
                     }
-                    if let (Some(pre), Some(an)) = (pre, anchors.as_deref_mut()) {
-                        sync_anchor::insert_into_hidden(an, *s, *rows, &pre, lids, lref.base, *count);
+                    match (pre, anchors.as_deref_mut()) {
+                        (Some(pre), Some(an)) if *insert => sync_anchor::insert_into_hidden(an, *s, *rows, &pre, lids, lref.base, *count),
+                        (Some(pre), Some(an)) => sync_anchor::delete_from_hidden(an, *s, &pre, lids),
+                        _ => {}
                     }
                 }
                 let stash = if *insert || holes.is_empty() { None } else { Some(stash_holes(&d.wb, si, *rows, *at, holes)) };
