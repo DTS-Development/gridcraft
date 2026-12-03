@@ -2918,3 +2918,89 @@ fn undoing_a_delete_of_a_sheet_puts_it_back_under_a_new_id() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// Three people take back their deletes at once (none has seen the others' undo): the lines and
+/// sheets that come back get new ids from each one's own lease, so no two ids meet, none is an
+/// id the deletes took, and everyone ends up with the same lines, sheets and cells.
+#[test]
+fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
+    let mut room = Room::new(3);
+    room.clients[0].s.execute("range.setValues", json!({"range": "J5:J6", "values": [[1], [2]]})).expect("set");
+    room.clients[1].s.execute("range.setValues", json!({"range": "J10:J11", "values": [[3], [4]]})).expect("set");
+    room.clients[2].s.execute("range.setValues", json!({"range": "C1:D1", "values": [[5, 6]]})).expect("set");
+    for i in 0..2 {
+        room.clients[i].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    }
+    room.settle();
+    for c in &mut room.clients {
+        Arc::make_mut(&mut c.doc().wb).active_sheet = 0;
+    }
+    let names: Vec<String> = room.clients[0].doc().wb.sheets[1..].iter().map(|s| s.name.clone()).collect();
+    room.clients[0].s.execute("cell.set", json!({"cell": "A1", "sheet": names[0], "input": "7"})).expect("set");
+    room.clients[1].s.execute("cell.set", json!({"cell": "A1", "sheet": names[1], "input": "8"})).expect("set");
+    room.settle();
+    let all_ids = |room: &mut Room, i: usize| {
+        // (Lines nobody touched are not listed; they stand on the sheet's first ids.)
+        let lids = room.clients[i].doc().sync_line_ids().expect("ids").0;
+        let sheets: Vec<u64> = room.clients[i].doc().wb.sheets.iter().map(|s| s.sync_id).collect();
+        let mut ids = sheets.clone();
+        for s in sheets {
+            for rows in [true, false] {
+                let l = lids.get(&(s, rows)).cloned().unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(s, rows, 0)));
+                ids.extend((0..40).filter_map(|p| l.id_at(p)));
+            }
+        }
+        ids
+    };
+    let line = |room: &mut Room, rows: bool, pos: u32| {
+        let s = room.clients[0].doc().wb.sheets[0].sync_id;
+        let lids = room.clients[0].doc().sync_line_ids().expect("ids").0;
+        lids.get(&(s, rows))
+            .cloned()
+            .unwrap_or_else(|| crate::sync_ids::LineIds::new(crate::sync_ids::initial_id(s, rows, 0)))
+            .id_at(pos)
+            .expect("line")
+    };
+    let mut gone: Vec<u64> =
+        [(true, 4), (true, 5), (true, 9), (true, 10), (false, 2), (false, 3)].into_iter().map(|(r, p)| line(&mut room, r, p)).collect();
+    let sheet_ids: Vec<u64> = room.clients[0].doc().wb.sheets[1..].iter().map(|s| s.sync_id).collect();
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "5:6"})).expect("delete");
+    room.clients[1].s.execute("home.deleteRows", json!({"rows": "10:11"})).expect("delete");
+    room.clients[2].s.execute("home.deleteColumns", json!({"cols": "C:D"})).expect("delete");
+    room.settle();
+    for (i, name) in names.iter().enumerate() {
+        room.clients[i].s.execute("home.deleteSheet", json!({"sheet": name})).expect("delete");
+    }
+    room.settle();
+    gone.extend(&sheet_ids);
+    assert!(all_ids(&mut room, 0).iter().all(|id| !gone.contains(id)));
+    // Each takes back the sheet delete, then the line delete, before anyone hears of the others.
+    for i in 0..3 {
+        undo(&mut room, i);
+        if i < 2 {
+            undo(&mut room, i);
+        }
+    }
+    room.settle();
+    for i in 0..3 {
+        let ids = all_ids(&mut room, i);
+        let mut seen = std::collections::HashSet::new();
+        let twice: Vec<u64> = ids.iter().filter(|id| !seen.insert(**id)).copied().collect();
+        assert!(twice.is_empty(), "c{i}: ids given twice {twice:?}");
+        let back: Vec<u64> = ids.iter().filter(|id| gone.contains(id)).copied().collect();
+        assert!(back.is_empty(), "c{i}: ids the deletes took came back {back:?}");
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets.len(), 3, "c{i}");
+        assert!(d.wb.sheets.iter().all(|s| !sheet_ids.contains(&s.sync_id)), "c{i}");
+        for (cell, v) in [("J5", "1"), ("J6", "2"), ("J10", "3"), ("J11", "4"), ("C1", "5"), ("D1", "6")] {
+            assert_eq!(value_at(&mut room, i, cell), v, "c{i} {cell}");
+        }
+        for (k, v) in ["7", "8"].iter().enumerate() {
+            let d = room.clients[i].doc();
+            let sh = d.wb.sheets.iter().find(|s| s.name == names[k]).expect("sheet back");
+            let got = sh.cells.get(CellRef::parse("A1").expect("cell")).map(|c| format!("{:?}", c.value));
+            assert!(got.as_deref().is_some_and(|g| g.contains(v)), "c{i} {}: {got:?}", names[k]);
+        }
+    }
+    assert_converged(&mut room, 0);
+}
