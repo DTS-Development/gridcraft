@@ -2859,3 +2859,62 @@ fn moving_a_chart_leaves_the_series_someone_else_gave_it() {
         assert_eq!(series(&room.clients[0].doc().wb), series(&room.clients[1].doc().wb), "first {first}");
     }
 }
+
+/// Taking back my delete of a sheet puts it in again under a new id (the old one is gone for
+/// everyone), with its cells, and the formulas my delete broke point at it again. An older step
+/// of mine on it still takes back its edit there, and a write of theirs elsewhere stays.
+#[test]
+fn undoing_a_delete_of_a_sheet_puts_it_back_under_a_new_id() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    let name = room.clients[0].doc().wb.sheets[1].name.clone();
+    let c = &mut room.clients[0].s;
+    c.execute("cell.set", json!({"cell": "B2", "sheet": name, "input": "7"})).expect("set");
+    c.execute("cell.set", json!({"cell": "B3", "sheet": name, "input": "8"})).expect("set");
+    room.clients[1].s.execute("cell.set", json!({"cell": "J1", "sheet": 0, "input": format!("={name}!B2+1")})).expect("formula");
+    room.settle();
+    let old = room.clients[0].doc().wb.sheets[1].sync_id;
+    room.clients[0].s.execute("home.deleteSheet", json!({"sheet": name})).expect("delete");
+    room.settle();
+    assert_eq!(room.clients[1].doc().wb.sheets.len(), 1);
+    set(&mut room, 1, "J2", 5.0);
+    undo(&mut room, 0);
+    room.settle();
+    let text = |room: &mut Room, i: usize, si: usize, cell: &str| {
+        let at = CellRef::parse(cell).expect("cell");
+        room.clients[i].doc().wb.sheets[si].cells.get(at).map_or("-".to_string(), |c| format!("{:?}", c.value))
+    };
+    for i in 0..2 {
+        let d = room.clients[i].doc();
+        assert_eq!(d.wb.sheets.len(), 2, "client {i}");
+        assert_eq!(d.wb.sheets[1].name, name, "client {i}");
+        assert_ne!(d.wb.sheets[1].sync_id, old, "client {i}: a new id");
+        assert_eq!(text(&mut room, i, 1, "B2"), "Number(7.0)", "client {i}");
+        assert_eq!(value_at(&mut room, i, "J1"), "8", "client {i}: the formula reads the sheet again");
+        assert_eq!(value_at(&mut room, i, "J2"), "5", "client {i}: their write stays");
+    }
+    assert_converged(&mut room, 0);
+    // The step before the delete (B3) takes back its write on the sheet that came back.
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(text(&mut room, i, 1, "B3"), "-", "client {i}");
+        assert_eq!(text(&mut room, i, 1, "B2"), "Number(7.0)", "client {i}");
+    }
+    assert_converged(&mut room, 0);
+    // Redo twice deletes it again; one more undo brings it back under yet another id.
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    room.settle();
+    let second = room.clients[1].doc().wb.sheets.len();
+    assert_eq!(second, 1);
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(room.clients[i].doc().wb.sheets.len(), 2, "client {i}");
+        assert_eq!(text(&mut room, i, 1, "B3"), "Number(8.0)", "client {i}");
+        assert_eq!(value_at(&mut room, i, "J1"), "8", "client {i}");
+    }
+    assert_converged(&mut room, 0);
+}

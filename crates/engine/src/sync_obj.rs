@@ -263,6 +263,11 @@ pub fn to_wire(kind: ObjKind, item: &mut Json, ids: &HashMap<String, SheetId>) {
     map_texts(kind, item, &|t| to_wire_text(t, ids));
 }
 
+/// Changes the formulas of an object as they travel (sheets named by id) with `f`.
+pub(crate) fn map_wire_texts(kind: ObjKind, item: &mut Json, f: &dyn Fn(&str) -> String) {
+    map_texts(kind, item, f);
+}
+
 pub fn from_wire(kind: ObjKind, item: &mut Json, wb: &Workbook) {
     map_texts(kind, item, &|t| from_wire_text(t, wb));
 }

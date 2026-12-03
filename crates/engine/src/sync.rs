@@ -515,11 +515,9 @@ fn inverse_of(now: &Arc<Workbook>, lines: &[Op], then: &Workbook, keys: &Keys, t
         apply_to_doc(&mut probe, &back, &mut keys, None, None, &mut sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None), false, 0);
         diff_objects(&probe.wb, then, &mut keys, &mut scratch, &mut renum)
     };
-    // A sheet that was deleted cannot come back under its id yet. (New numbers objects that
-    // come back take here are local: the edit that brings them back gives them leased ones.)
-    if regs.iter().any(|o| matches!(o, Op::SheetAdd { .. })) {
-        return Inverse::None;
-    }
+    // (A sheet my edit deleted comes back under its old id here; the undo gives it a new one:
+    // see [`DocState::sync_apply_inverse`]. New numbers objects that come back take here are
+    // local: the edit that brings them back gives them leased ones.)
     let mut regs = replacements(regs, UNDO_KEYS);
     // An object my edit removed comes back under its key (the steps below name it so).
     let mut was: HashMap<(SheetId, ObjKind, u64), u64> = HashMap::new();
@@ -599,6 +597,56 @@ fn rename_keys(st: &mut SyncState, alias: &HashMap<(SheetId, ObjKind, u64), u64>
                 && let Some(k) = alias.get(&(*s, *kind, *key))
             {
                 *key = *k;
+            }
+        }
+    }
+}
+
+/// Puts the sheet id `to` for `from` in the steps of the undo history: where they name the
+/// sheet, and in the formulas they carry (which name sheets by id, see [`to_wire_text`]).
+fn rename_sheet(st: &mut SyncState, from: SheetId, to: SheetId) {
+    let id = |s: &mut SheetId| {
+        if *s == from {
+            *s = to;
+        }
+    };
+    let (old, new) = (host_name(from), host_name(to));
+    let text = |t: &str| -> String {
+        if !t.contains(&old) {
+            return t.to_string();
+        }
+        let Ok(e) = gridcraft_formula::parse(t) else { return t.to_string() };
+        gridcraft_formula::print(&map_sheet_names(e, &|n| (n == old).then(|| new.clone())))
+    };
+    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()) {
+        for op in &mut step.inv {
+            match op {
+                Op::Cells { s, items } => {
+                    id(s);
+                    for f in items.iter_mut().filter_map(|(_, _, c)| c.as_mut()?.formula.as_mut()) {
+                        f.text = text(&f.text);
+                    }
+                }
+                Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::SheetDelete { id: s } => id(s),
+                Op::SheetAdd { id: s, after, .. } | Op::SheetMove { id: s, after } => {
+                    id(s);
+                    if let Some(a) = after {
+                        id(a);
+                    }
+                }
+                Op::Obj { s, kind, edit, .. } => {
+                    id(s);
+                    if let ObjEdit::Put { item, .. } = edit {
+                        sync_obj::map_wire_texts(*kind, item, &text);
+                    }
+                }
+                Op::Name { scope, def, .. } => {
+                    id(scope);
+                    if let Some(d) = def {
+                        d.formula = text(&d.formula);
+                    }
+                }
+                Op::Book { .. } | Op::CellStyle { .. } => {}
             }
         }
     }
@@ -2643,10 +2691,24 @@ impl DocState {
     pub(crate) fn sync_apply_inverse(&mut self, ops: &[Op]) {
         let Some(st) = self.sync.take() else { return };
         let mut keys = st.keys.clone();
+        // (A sheet that comes back starts with no objects: the keys left from the deleted one go.)
+        keys.retain(|(s, _), _| !ops.iter().any(|o| matches!(o, Op::SheetAdd { id, .. } if id == s)));
         let none = HashSet::new();
         let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None);
         apply_to_doc(self, ops, &mut keys, None, None, &mut gate, true, 0);
         let mut st = st;
+        // A sheet my delete took that comes back is a new sheet: its old id is gone for everyone
+        // (as a line's is), so it takes a new one, which the steps that named the old one name now.
+        for op in ops {
+            let Op::SheetAdd { id, .. } = op else { continue };
+            let Some(si) = self.wb.sheets.iter().position(|x| x.sync_id == *id) else { continue };
+            let new = st.next_id.take();
+            if let Some(sh) = Arc::make_mut(&mut self.wb).sheet_mut(si) {
+                sh.sync_id = new;
+            }
+            keys = keys.into_iter().map(|((s, k), v)| ((if s == *id { new } else { s }, k), v)).collect();
+            rename_sheet(&mut st, *id, new);
+        }
         st.applied = Some(keys);
         self.sync = Some(st);
     }
