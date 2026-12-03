@@ -3101,3 +3101,97 @@ fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// Client `i` reopens the saved copy (as client `from` has it) after a reset, its undo steps
+/// carried over (see [`DocState::sync_take_history`]); its unconfirmed edits are not laid again
+/// here (`lost`, `rejected` as the host tells).
+fn reset_client(room: &mut Room, i: usize, from: usize, lost: usize, rejected: bool) {
+    let h = room.clients[i].doc().sync_take_history().expect("history");
+    let (wb, meta, rev) = room.clients[from].doc().sync_snapshot().expect("snapshot");
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).expect("write");
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).expect("read");
+    let mut s = Session::new();
+    s.add_document(DocState::new(back, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    d.sync_join(&meta, (9000 + 1000 * i as u64, 1000), rev, 0).expect("join");
+    d.sync_restore_history(h, lost, rejected);
+    room.clients[i] = Client { s, seen: rev as usize };
+}
+
+/// A reset keeps my undo steps: they move with the rows others put in meanwhile, a cell someone
+/// else wrote meanwhile stays theirs, and a row I deleted comes back where it was.
+#[test]
+fn a_reset_keeps_my_undo_steps_over_what_others_did_meanwhile() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J1", 1.0);
+    set(&mut room, 0, "J5", 5.0);
+    set(&mut room, 0, "J8", 8.0);
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "8:8"})).expect("delete");
+    room.settle();
+    // Others go on while I am away (nothing of theirs reaches me).
+    room.clients[1].s.execute("home.insertRows", json!({"rows": "1:2"})).expect("insert");
+    set(&mut room, 1, "J3", 9.0);
+    room.flush(1);
+    room.deliver(1, usize::MAX);
+    reset_client(&mut room, 0, 1, 0, false);
+    assert_eq!(value_at(&mut room, 0, "J7"), "5");
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J10"), "8", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J10"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "-", "c{i}");
+    }
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J3"), "9", "c{i}");
+    }
+    assert_eq!(room.clients[0].doc().sync_take_notices(), vec![crate::sync::UNDO_NOTHING.to_string()]);
+    // Taken back steps are made again too.
+    let redo = |room: &mut Room| room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+    redo(&mut room);
+    redo(&mut room);
+    room.settle();
+    for i in 0..2 {
+        assert_eq!(value_at(&mut room, i, "J7"), "5", "c{i}");
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// The steps of my edits a reset could not keep go: the ones the server turned down, or all the
+/// unconfirmed ones when some were lost. The confirmed ones stay.
+#[test]
+fn a_reset_drops_the_steps_of_my_edits_it_did_not_keep() {
+    for (lost, rejected) in [(1, false), (0, true)] {
+        let mut room = Room::new(2);
+        set(&mut room, 0, "J1", 1.0);
+        room.settle();
+        set(&mut room, 0, "J2", 2.0);
+        // The batch with J2 goes out and is turned down (it never reaches the log).
+        drop(room.clients[0].doc().sync_take_local());
+        set(&mut room, 0, "J3", 3.0);
+        reset_client(&mut room, 0, 1, lost, rejected);
+        assert_eq!(value_at(&mut room, 0, "J1"), "1");
+        // J3's step stays only when the turned-down batch was all that went (it was not lost).
+        if rejected {
+            undo(&mut room, 0);
+            assert_eq!(room.clients[0].doc().sync_take_notices(), vec![crate::sync::UNDO_NOTHING.to_string()], "rejected");
+        }
+        undo(&mut room, 0);
+        room.settle();
+        for i in 0..2 {
+            assert_eq!(value_at(&mut room, i, "J1"), "-", "lost {lost} c{i}");
+        }
+        assert!(!room.clients[0].doc().sync_can_undo(false), "lost {lost} rejected {rejected}");
+        assert_converged(&mut room, 0);
+    }
+}
