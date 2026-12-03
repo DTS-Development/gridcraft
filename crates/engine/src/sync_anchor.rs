@@ -694,16 +694,23 @@ pub fn step(an: &mut Anchors, s: SheetId, kind: ObjKind, cur: Vec<(u64, Json)>, 
 
 /// Lines were put in on one axis of a sheet (`pre` is its id list before, `now` after, `base` the
 /// first new id): a table that is hidden gets the columns a table that was shown would, when the
-/// new lines stand between its ends (the dead lines counted), so the table that comes back is the
-/// one the others have.
+/// new lines stand between its ends (the dead lines counted) and the ends take them in, so the
+/// table that comes back is the one the others have.
 pub fn insert_into_hidden(an: &mut Anchors, s: SheetId, rows: bool, pre: &LineIds, lids: &Lids, base: u64, count: u32) {
-    let Some(p) = lids_of(lids, s, rows).full_pos(base) else { return };
+    let now = lids_of(lids, s, rows);
+    let (Some(p), Some((at, _))) = (now.full_pos(base), now.rank(base)) else { return };
     let other = lids_of(lids, s, !rows);
     let keys: Vec<u64> = an.recs.iter().filter(|(rk, r)| rk.0 == s && rk.1 == ObjKind::Table && r.hidden.is_some()).map(|(rk, _)| rk.2).collect();
     for k in keys {
         let Some(rec) = an.recs.get_mut(&(s, ObjKind::Table, k)) else { continue };
         let (Some(part), Some(item)) = (rec.parts.first(), rec.hidden.as_mut()) else { continue };
         let (own, off) = if rows { (part[0], part[1]) } else { (part[1], part[0]) };
+        // Only lines that the ends take in (as they would for a shown table): one who had seen
+        // the table's end lines die put theirs outside it.
+        let (from, to) = (now.resolve(own[0], false), now.resolve(own[1], true));
+        if !(from.is_some_and(|x| x <= i64::from(at)) && to.is_some_and(|x| i64::from(at) + i64::from(count) - 1 <= x)) {
+            continue;
+        }
         let (Some(a), Some(b), Some(c), Some(d)) = (pre.full_pos(own[0]), pre.full_pos(own[1]), other.full_pos(off[0]), other.full_pos(off[1])) else {
             continue;
         };
