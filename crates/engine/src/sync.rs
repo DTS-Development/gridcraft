@@ -456,6 +456,13 @@ pub struct SyncState {
     edits: u64,
     sent: u64,
     acked: u64,
+    /// The server's floor as last told, how far behind it the id lists keep dead lines (see
+    /// [`DocState::sync_gc`]), and the order they were last cleared up to.
+    pub(crate) floor: u64,
+    pub(crate) gc_window: u64,
+    gc_floor: u64,
+    /// Why my edits can not go out but by a resync (see [`DocState::sync_take_resync`]).
+    resync: Option<String>,
 }
 
 /// One undo (or redo) step: the ops that take back one command of mine, in the local model's
@@ -676,6 +683,9 @@ struct Meta {
     order: Vec<(SheetId, ObjKind, Vec<u64>)>,
 }
 
+/// The meta's form: 2 has the line ids packed ([`LineIds::pack`]).
+const META_VERSION: u64 = 2;
+
 fn kind_rank(k: ObjKind) -> usize {
     sync_obj::ALL.iter().position(|x| *x == k).unwrap_or(usize::MAX)
 }
@@ -694,6 +704,8 @@ thread_local! {
     pub(crate) static ID_MISMATCH_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Line edits a model could not take in (left out, or their command failed).
     pub(crate) static LINES_DROPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs the id lists dropped in [`DocState::sync_gc`].
+    pub(crate) static GC_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Totals for the tests to report: resync heals and id list alignments.
@@ -1738,6 +1750,138 @@ pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
     l
 }
 
+/// How many server orders below the floor the id lists keep the lines deleted (see
+/// [`DocState::sync_gc`]). An edit is sent only when what it names is younger (the send check),
+/// so a sender held back this long by a slow connection resyncs rather than sends.
+pub(crate) const GC_WINDOW: u64 = 1000;
+
+/// The ids my unconfirmed edits name, as `[first, end)` spans: the id lists keep their lines.
+fn pending_ids(pending: &[Op]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for op in pending {
+        match op {
+            Op::Lines { ids, .. } => {
+                out.extend([ids.after, ids.before].into_iter().filter(|&x| x != 0).map(|x| (x, x + 1)));
+                out.extend(ids.del.iter().map(|&(a, n)| (a, a.saturating_add(u64::from(n)))));
+            }
+            Op::Obj { edit: ObjEdit::Put { ends, sizes, .. }, .. } => {
+                // (A floating object's offsets ride along: keeping a line too many costs nothing.)
+                out.extend(ends.iter().chain(sizes.iter().map(|x| &x.0)).filter(|&&x| x > 1).map(|&x| (x, x + 1)));
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+impl DocState {
+    /// The server's floor ([`SyncState::floor`]): no edit to come was made before it (the server turns down a
+    /// batch whose base is below), and none names a line that had died more than
+    /// [`GC_WINDOW`] orders before its base (the send check). So the id lists drop the lines that
+    /// died at or before the floor less [`GC_WINDOW`] (and before any of my unconfirmed line edits was
+    /// made), keeping the ones my unconfirmed edits name; the objects' ends on them move to where
+    /// they stand ([`LineIds::gc`]). Every list resolves as before for the edits to come, whenever
+    /// each client does this.
+    pub(crate) fn sync_gc(&mut self) {
+        let Some(st) = self.sync.as_deref_mut() else { return };
+        let floor = st.floor;
+        // Lines put in by a command that is not collected yet are in the local lists only.
+        if !st.struct_log.is_empty() {
+            return;
+        }
+        let pend = st.client.pending();
+        let mine = pend.iter().filter_map(|o| match o {
+            Op::Lines { ids, .. } if !ids.is_empty() => Some(ids.seen),
+            _ => None,
+        });
+        let f = mine.fold(floor.saturating_sub(st.gc_window), u64::min);
+        if f < st.gc_floor.saturating_add((st.gc_window / 4).max(1)) {
+            return;
+        }
+        st.gc_floor = f;
+        let pins = pending_ids(&pend);
+        let pinned = |id: u64, len: u32| {
+            let end = id.saturating_add(u64::from(len));
+            // A span that starts before the run's end and ends after its start.
+            pins[..pins.partition_point(|p| p.0 < end)].iter().any(|p| p.1 > id)
+        };
+        // The ends on each list, from both models' objects.
+        let mut ends: HashMap<(SheetId, bool), Vec<(u64, bool)>> = HashMap::new();
+        for an in [&mut st.canchors, &mut st.anchors] {
+            an.ends_mut(&mut |s, rows, id, is_end| ends.entry((s, rows)).or_default().push((*id, is_end)));
+        }
+        let mut moved: HashMap<(SheetId, bool, u64, bool), u64> = HashMap::new();
+        for (k, l) in st.clids.iter_mut() {
+            let mut on = ends.remove(k).unwrap_or_default();
+            on.sort_unstable();
+            on.dedup();
+            #[cfg(test)]
+            let before = l.run_count();
+            let now = l.gc(f, &pinned, &on);
+            #[cfg(test)]
+            GC_DROPPED.with(|c| c.set(c.get() + before.saturating_sub(l.run_count())));
+            moved.extend(on.into_iter().zip(now).filter(|(a, b)| a.0 != *b).map(|((id, e), to)| ((k.0, k.1, id, e), to)));
+        }
+        if !moved.is_empty() {
+            for an in [&mut st.canchors, &mut st.anchors] {
+                an.ends_mut(&mut |s, rows, id, is_end| {
+                    if let Some(to) = moved.get(&(s, rows, *id, is_end)) {
+                        *id = *to;
+                    }
+                });
+            }
+        }
+        st.lids = replay_lids(&st.clids, &pend);
+    }
+}
+
+/// The line ids in the `ends` of an object write that the receivers resolve (see
+/// [`sync_anchor::ends_of`]), with their list (sheet, rows) and whether each is an end: every end
+/// of a range, a floating object's near cell and its chart's series references. (Its far corner
+/// counts only an alive line: a dead one and one a list has dropped come to the same.)
+pub(crate) fn put_ends_mut(kind: ObjKind, s: SheetId, ends: &mut [u64], f: &mut dyn FnMut(SheetId, bool, &mut u64, bool)) {
+    fn part(t: SheetId, g: &mut [u64], f: &mut dyn FnMut(SheetId, bool, &mut u64, bool)) {
+        f(t, true, &mut g[0], false);
+        f(t, true, &mut g[1], true);
+        f(t, false, &mut g[2], false);
+        f(t, false, &mut g[3], true);
+    }
+    if sync_anchor::is_float_kind(kind) {
+        if ends.len() < 6 {
+            return;
+        }
+        f(s, true, &mut ends[0], false);
+        f(s, false, &mut ends[2], false);
+        for g in ends[6..].chunks_mut(5).filter(|g| g.len() == 5 && g[4] >> 8 != 0) {
+            part(g[4] >> 8, g, f);
+        }
+    } else if sync_anchor::is_range_kind(kind) {
+        for g in ends.chunks_mut(4).filter(|g| g.len() == 4) {
+            part(s, g, f);
+        }
+    }
+}
+
+/// Whether `op`, sent at `base`, names a line some client may have dropped (see
+/// [`DocState::sync_gc`]): one that died at or before `limit` (`base - GC_WINDOW`) where the
+/// receivers look it up, or it puts lines in and was made before `limit` (who put lines in decides
+/// where the ends on dead lines go). The lines a delete names are not looked at: a delete of a
+/// line long dead changes nothing to come. [`crate::collab_host`]'s reset lays such edits again
+/// with lines that pass.
+fn too_old(op: &Op, lids: &Lids, limit: u64) -> bool {
+    let old = |s: SheetId, rows: bool, id: u64| id > 1 && lids.get(&(s, rows)).and_then(|l| l.died_at(id)).is_some_and(|d| d <= limit);
+    match op {
+        Op::Lines { s, rows, insert: true, ids, .. } if ids.base != 0 => ids.seen < limit || old(*s, *rows, ids.after),
+        Op::Obj { s, kind, edit: ObjEdit::Put { ends, sizes, .. }, .. } => {
+            let mut any = false;
+            put_ends_mut(*kind, *s, &mut ends.clone(), &mut |t, rows, id, _| any |= old(t, rows, *id));
+            any || sizes.iter().any(|&(id, _)| old(*s, true, id) || old(*s, false, id))
+        }
+        _ => false,
+    }
+}
+
 /// My undo and redo steps taken out over a reset (see [`DocState::sync_take_history`]).
 pub struct SyncHistory {
     hist: Vec<Step>,
@@ -1767,9 +1911,13 @@ pub(crate) fn line_edits(old: &mut Lids, new: &mut Lids) -> Vec<Op> {
         }
         let (ra, rb) = (a.alive_runs(), b.alive_runs());
         let lines = |at: u32, count: u32, insert: bool| Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids: LineRef::default() };
+        // A list may name more lines than a sheet has (an insert does not drop the ids it pushed
+        // off, a delete adds ids at the end): the ones past the sheet's end are left out.
+        let max = if rows { MAX_ROWS } else { MAX_COLS };
+        let on_sheet = |(at, n): (u32, u32)| (at < max).then(|| (at, n.min(max - at)));
         let gone = spans_outside(&ra, &rb);
-        out.extend(gone.into_iter().rev().map(|(at, n)| lines(at, n, false)));
-        out.extend(spans_outside(&rb, &ra).into_iter().map(|(at, n)| lines(at, n, true)));
+        out.extend(gone.into_iter().rev().filter_map(on_sheet).map(|(at, n)| lines(at, n, false)));
+        out.extend(spans_outside(&rb, &ra).into_iter().filter_map(on_sheet).map(|(at, n)| lines(at, n, true)));
     }
     out
 }
@@ -2351,6 +2499,10 @@ impl DocState {
             names_moved: false,
             notices: Vec::new(),
             rejected: Vec::new(),
+            floor: 0,
+            gc_window: GC_WINDOW,
+            gc_floor: 0,
+            resync: None,
         }));
         Ok(())
     }
@@ -2395,7 +2547,7 @@ impl DocState {
             st.canchors.recs.iter().filter(|(rk, _)| live(rk.0)).map(|(rk, r)| (rk.0, rk.1, rk.2, r.clone())).collect();
         recs.sort_by_key(|x| (x.0, kind_rank(x.1), x.2));
         let meta = Meta {
-            v: 1,
+            v: META_VERSION as u32,
             sheets: wb.sheets.iter().map(|x| x.sync_id).collect(),
             lids,
             keys: by_kind(&st.ckeys),
@@ -2411,10 +2563,14 @@ impl DocState {
     /// Errors (and stays off) when the meta doesn't fit the workbook: guessing would make the
     /// edits of others land on other lines and objects.
     pub fn sync_join(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
-        let m: Meta = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
-        if m.v != 1 {
-            return Err(format!("sync meta: version {}", m.v));
+        // (Version 1, made while this was being written, has the line ids unpacked: it is turned
+        // down as any other version.)
+        let m: Json = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
+        let v = m.get("v").and_then(Json::as_u64).unwrap_or(0);
+        if v != META_VERSION {
+            return Err(format!("sync meta: version {v}"));
         }
+        let m: Meta = serde_json::from_value(m).map_err(|e| format!("sync meta: {e}"))?;
         if m.sheets.len() != self.wb.sheets.len() {
             return Err(format!("sync meta: {} sheets for {}", m.sheets.len(), self.wb.sheets.len()));
         }
@@ -2532,11 +2688,59 @@ impl DocState {
     pub fn sync_take_local(&mut self) -> Vec<Batch<Op>> {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return Vec::new() };
+        if st.resync.is_some() {
+            return Vec::new();
+        }
+        // What goes out next is based at my revision now: held back so long that a line it names
+        // may be gone from the others' lists, it can only go by a resync (which lays it again).
+        let limit = st.client.rev().saturating_sub(st.gc_window);
+        if limit > 0 && st.client.resend().is_none() && st.client.pending().iter().any(|op| too_old(op, &st.lids, limit)) {
+            st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
+            return Vec::new();
+        }
         let b = st.client.next_send();
         if b.is_some() {
             st.sent = st.edits;
         }
         b.into_iter().collect()
+    }
+
+    /// Sets how far behind the floor the id lists keep dead lines (tests make it small).
+    #[cfg(test)]
+    pub(crate) fn sync_set_gc_window(&mut self, w: u64) {
+        if let Some(st) = self.sync.as_mut() {
+            st.gc_window = w;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_too_old(&self) -> Vec<String> {
+        let Some(st) = self.sync.as_deref() else { return vec![] };
+        let limit = st.client.rev().saturating_sub(st.gc_window);
+        let old = |s: SheetId, rows: bool, id: u64| id > 1 && st.lids.get(&(s, rows)).and_then(|l| l.died_at(id)).is_some_and(|d| d <= limit);
+        let mut out = Vec::new();
+        for op in st.client.pending().iter().filter(|op| too_old(op, &st.lids, limit)) {
+            if let Op::Obj { s, kind, edit: ObjEdit::Put { ends, sizes, .. }, .. } = op {
+                put_ends_mut(*kind, *s, &mut ends.clone(), &mut |t, rows, id, e| {
+                    if old(t, rows, *id) {
+                        out.push(format!("end s{t} rows{rows} {id} is_end{e} died {:?}", st.lids.get(&(t, rows)).and_then(|l| l.died_at(*id))));
+                    }
+                });
+                for &(id, _) in sizes {
+                    if old(*s, true, id) || old(*s, false, id) {
+                        out.push(format!("size {id}"));
+                    }
+                }
+            } else {
+                out.push(format!("limit {limit} {op:?}"));
+            }
+        }
+        out
+    }
+
+    /// Why my edits wait for a resync (see [`Self::sync_take_local`]): the host asks for one.
+    pub fn sync_take_resync(&mut self) -> Option<String> {
+        self.sync.as_mut()?.resync.take()
     }
 
     /// [`sync_take_local`](Self::sync_take_local) without sending: the diff of what runs before

@@ -61,9 +61,9 @@ struct Run {
     also: Vec<Stamp>,
 }
 
-/// The ids of one axis of one sheet, in line order.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(from = "Saved")]
+/// The ids of one axis of one sheet, in line order. Saved packed ([`LineIds::pack`]).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct LineIds {
     runs: Vec<Run>,
     /// The id of the next line put at the end for a deleted one (see [`LineIds::delete_ids`]).
@@ -82,18 +82,60 @@ struct Index {
     by_id: Vec<(u64, usize)>,
 }
 
-/// A [`LineIds`] as saved (the lookups are made again).
-#[derive(serde::Deserialize)]
-struct Saved {
-    runs: Vec<Run>,
-    tail: u64,
+impl serde::Serialize for LineIds {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.pack())
+    }
 }
 
-impl From<Saved> for LineIds {
-    fn from(s: Saved) -> Self {
-        let mut l = LineIds { runs: s.runs, tail: s.tail, idx: Index::default() };
-        l.reindex();
-        l
+impl TryFrom<String> for LineIds {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        LineIds::unpack(&s)
+    }
+}
+
+/// The packed form's version (the first byte).
+const PACKED: u8 = 1;
+
+fn put_var(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+/// A difference that may go either way, small either way.
+fn put_diff(out: &mut Vec<u8>, a: u64, b: u64) {
+    let d = a.wrapping_sub(b) as i64;
+    put_var(out, ((d << 1) ^ (d >> 63)) as u64);
+}
+
+/// Reads the packed form back, refusing anything that is not one.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, String> {
+        let (&b, rest) = self.0.split_first().ok_or("line ids: cut short")?;
+        self.0 = rest;
+        Ok(b)
+    }
+    fn var(&mut self) -> Result<u64, String> {
+        let mut x = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            x |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(x);
+            }
+        }
+        Err("line ids: a number too long".into())
+    }
+    fn diff(&mut self, b: u64) -> Result<u64, String> {
+        let z = self.var()?;
+        let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
+        Ok(b.wrapping_add(d as u64))
     }
 }
 
@@ -117,6 +159,132 @@ impl LineIds {
         };
         l.reindex();
         l
+    }
+
+    /// The list as a short text (what the meta of a saved copy carries): a version byte, then
+    /// numbers of 7 bits a byte. Each run is a flag byte (alive, id right after the run before,
+    /// one line, stamps left out when they are the start's, deleted again), then what the flags do
+    /// not say; the authors are numbered once, and a stamp's `seen` is told from its `rev`.
+    /// About 20 bytes a run before the base64.
+    pub fn pack(&self) -> String {
+        let mut by: Vec<u64> = self.runs.iter().flat_map(|r| [r.ins.by, r.death.by].into_iter().chain(r.also.iter().map(|t| t.by))).collect();
+        by.sort_unstable();
+        by.dedup();
+        let mut out = vec![PACKED];
+        put_var(&mut out, self.tail);
+        put_var(&mut out, by.len() as u64);
+        let mut last = 0;
+        for &b in &by {
+            put_var(&mut out, b - last);
+            last = b;
+        }
+        put_var(&mut out, self.runs.len() as u64);
+        let stamp = |out: &mut Vec<u8>, t: &Stamp| {
+            put_var(out, by.binary_search(&t.by).unwrap_or(0) as u64);
+            put_var(out, t.n);
+            put_var(out, t.rev);
+            put_diff(out, t.rev, t.seen);
+        };
+        let mut next = 0u64;
+        for r in &self.runs {
+            let flags = u8::from(r.alive)
+                | u8::from(r.id == next) << 1
+                | u8::from(r.len == 1) << 2
+                | u8::from(r.ins == Stamp::default()) << 3
+                | u8::from(r.death == Stamp::default()) << 4
+                | u8::from(!r.also.is_empty()) << 5;
+            out.push(flags);
+            if r.id != next {
+                put_diff(&mut out, r.id, next);
+            }
+            if r.len != 1 {
+                put_var(&mut out, u64::from(r.len));
+            }
+            if r.ins != Stamp::default() {
+                stamp(&mut out, &r.ins);
+            }
+            if r.death != Stamp::default() {
+                stamp(&mut out, &r.death);
+            }
+            if !r.also.is_empty() {
+                put_var(&mut out, r.also.len() as u64);
+                for t in &r.also {
+                    stamp(&mut out, t);
+                }
+            }
+            next = r.id.wrapping_add(u64::from(r.len));
+        }
+        crate::io::base64_encode(&out)
+    }
+
+    /// The list [`Self::pack`] gave (an error for anything else, the form saved before included).
+    pub fn unpack(text: &str) -> Result<Self, String> {
+        let bytes = crate::io::base64_decode(text).ok_or("line ids: not base64")?;
+        let mut rd = Reader(&bytes);
+        if rd.byte()? != PACKED {
+            return Err("line ids: an unknown form".into());
+        }
+        let tail = rd.var()?;
+        let nby = rd.var()?;
+        // (Every number takes a byte at least: a count above what is left is no list.)
+        let room = |rd: &Reader, n: u64| if n > rd.0.len() as u64 { Err("line ids: cut short".to_string()) } else { Ok(n as usize) };
+        let mut by = Vec::with_capacity(room(&rd, nby)?);
+        let mut last = 0u64;
+        for _ in 0..nby {
+            last = last.checked_add(rd.var()?).ok_or("line ids: an author out of range")?;
+            by.push(last);
+        }
+        let nruns = rd.var()?;
+        let mut runs = Vec::with_capacity(room(&rd, nruns)?);
+        let stamp = |rd: &mut Reader| -> Result<Stamp, String> {
+            let b = *by.get(rd.var()? as usize).ok_or("line ids: an unknown author")?;
+            let n = rd.var()?;
+            let rev = rd.var()?;
+            let seen = rev.wrapping_sub(rd.diff(0)?);
+            Ok(Stamp { by: b, seen, n, rev })
+        };
+        let (mut next, mut total) = (0u64, 0u32);
+        for _ in 0..nruns {
+            let flags = rd.byte()?;
+            if flags >> 6 != 0 {
+                return Err("line ids: an unknown flag".into());
+            }
+            let id = if flags & 2 != 0 { next } else { rd.diff(next)? };
+            let len = if flags & 4 != 0 { 1 } else { u32::try_from(rd.var()?).map_err(|_| "line ids: a run too long")? };
+            total = total.checked_add(len).filter(|_| len > 0).ok_or("line ids: too many lines")?;
+            let ins = if flags & 8 != 0 { Stamp::default() } else { stamp(&mut rd)? };
+            let death = if flags & 16 != 0 { Stamp::default() } else { stamp(&mut rd)? };
+            let mut also = Vec::new();
+            if flags & 32 != 0 {
+                let k = rd.var()?;
+                for _ in 0..room(&rd, k)? {
+                    also.push(stamp(&mut rd)?);
+                }
+            }
+            runs.push(Run { id, len, alive: flags & 1 != 0, ins, death, also });
+            next = id.wrapping_add(u64::from(len));
+        }
+        if !rd.0.is_empty() {
+            return Err("line ids: more after the list".into());
+        }
+        let mut l = LineIds { runs, tail, idx: Index::default() };
+        l.reindex();
+        Ok(l)
+    }
+
+    /// The largest lease number the list uses: the ids of leased inserts (`1 << 63 | id << 22 |
+    /// i`), and the authors and their counts of the edits on it.
+    pub fn top_leased(&self) -> u64 {
+        let mut top = 0;
+        for r in &self.runs {
+            if r.id >> 63 == 1 {
+                top = top.max((r.id & !(1 << 63)) >> 22);
+            }
+            for st in [&r.ins, &r.death].into_iter().chain(&r.also) {
+                top = top.max(st.by).max(st.n);
+            }
+        }
+        top
     }
 
     /// Makes the lookups again from the runs.
@@ -229,6 +397,35 @@ impl LineIds {
         let before = self.idx.alive[at];
         let r = &self.runs[at];
         Some(if r.alive { (before + off, true) } else { (before, false) })
+    }
+
+    /// From `id` towards the start (`back`) or the end, the ids of the runs on the way (their last
+    /// id going back, else their first), nearest first: where to look for a line another list
+    /// still has when it dropped `id`.
+    pub fn ids_from(&self, id: u64, back: bool) -> Vec<u64> {
+        let Some((at, _)) = self.spot_of(id) else { return Vec::new() };
+        let near = |r: &Run| if back { r.id + u64::from(r.len) - 1 } else { r.id };
+        if back { self.runs[..at].iter().rev().map(near).collect() } else { self.runs[at + 1..].iter().map(near).collect() }
+    }
+
+    /// Where a range end on `id` lands when the runs `gone` names (by first id, length, alive,
+    /// order of the delete) are dropped (see [`Self::gc`]): `id` itself when its run stays, else
+    /// the id of the run its walk comes to; `None` when it comes to no run or `id` is not here.
+    pub fn land(&self, id: u64, is_end: bool, gone: &dyn Fn(u64, u32, bool, u64) -> bool) -> Option<u64> {
+        let (at, _) = self.spot_of(id)?;
+        let marks: Vec<bool> = self.runs.iter().map(|r| gone(r.id, r.len, r.alive, r.death.rev)).collect();
+        if !marks[at] {
+            return Some(id);
+        }
+        let r = &self.runs[self.walk(at, is_end, &marks).0?];
+        Some(if is_end { r.id + u64::from(r.len) - 1 } else { r.id })
+    }
+
+    /// The order of the delete `id` died of; `None` when it is alive or not here.
+    pub fn died_at(&self, id: u64) -> Option<u64> {
+        let (at, _) = self.spot_of(id)?;
+        let r = &self.runs[at];
+        (!r.alive).then_some(r.death.rev)
     }
 
     /// The place of `id` among all the lines, dead ones counted.
@@ -390,6 +587,99 @@ impl LineIds {
             }
             Some(alive_before(self.runs.len()))
         }
+    }
+
+    /// The walk [`Self::resolve`] makes from the dead run `at` (`is_end`: towards the start), as
+    /// it would be with the runs `gone` dropped: the run it comes to that stays (none: the end of
+    /// the list), and the gone runs whose death it takes on.
+    fn walk(&self, at: usize, is_end: bool, gone: &[bool]) -> (Option<usize>, Vec<usize>) {
+        let mut t = (self.runs[at].death, self.runs[at].also.as_slice());
+        let mut followed = Vec::new();
+        let order: Box<dyn Iterator<Item = usize>> = if is_end { Box::new((0..at).rev()) } else { Box::new(at + 1..self.runs.len()) };
+        for i in order {
+            let q = &self.runs[i];
+            if q.ins.saw(&t.0) || t.1.iter().any(|x| q.ins.saw(x)) || (!q.alive && q.death.before(&t.0)) {
+                continue;
+            }
+            if q.alive || !gone[i] {
+                return (Some(i), followed);
+            }
+            t = (q.death, q.also.as_slice());
+            followed.push(i);
+        }
+        (None, followed)
+    }
+
+    /// Drops the dead runs whose delete was ordered at or before `floor` (every edit still to come
+    /// was made by someone who had seen them go), and forgets who put in the lines put in at or
+    /// before it (no edit to come can be one they had not seen), so neighbours join. The runs
+    /// `pinned` names (by first id and length) stay, with what their walks (see [`Self::resolve`])
+    /// need. `anchors` are range ends `(id, is_end)`: the ids they stand on now, in order, moved
+    /// off the dropped runs to the run their walk comes to, so they resolve as before now and
+    /// after any edit to come. One whose walk comes to no run keeps its id and its walk.
+    pub fn gc(&mut self, floor: u64, pinned: &dyn Fn(u64, u32) -> bool, anchors: &[(u64, bool)]) -> Vec<u64> {
+        let n = self.runs.len();
+        let old = |r: &Run| !r.alive && r.death.rev <= floor;
+        let mut gone: Vec<bool> = self.runs.iter().map(|r| old(r) && !pinned(r.id, r.len)).collect();
+        // Runs whose stamp a kept walk needs: it passes them because of who put them in.
+        let mut keep_ins = vec![false; n];
+        // A run that stays dead of an old delete walks as before: what it follows stays too.
+        let mut todo: Vec<usize> = (0..n).filter(|&i| old(&self.runs[i]) && !gone[i]).collect();
+        let keep_walk = |at: usize, is_end: bool, gone: &mut Vec<bool>, keep_ins: &mut Vec<bool>, todo: &mut Vec<usize>| {
+            let (to, followed) = self.walk(at, is_end, gone);
+            let path = match (is_end, to) {
+                (true, Some(i)) => i + 1..at,
+                (true, None) => 0..at,
+                (false, Some(i)) => at + 1..i,
+                (false, None) => at + 1..n,
+            };
+            keep_ins[path].iter_mut().for_each(|k| *k = true);
+            for k in followed {
+                gone[k] = false;
+                todo.push(k);
+            }
+        };
+        while let Some(at) = todo.pop() {
+            keep_walk(at, true, &mut gone, &mut keep_ins, &mut todo);
+            keep_walk(at, false, &mut gone, &mut keep_ins, &mut todo);
+        }
+        let mut out = Vec::with_capacity(anchors.len());
+        for &(id, is_end) in anchors {
+            let Some((at, _)) = self.spot_of(id).filter(|s| gone[s.0]) else {
+                out.push(id);
+                continue;
+            };
+            match self.walk(at, is_end, &gone) {
+                (Some(i), _) => {
+                    let r = &self.runs[i];
+                    out.push(if is_end { r.id + u64::from(r.len) - 1 } else { r.id });
+                }
+                (None, _) => {
+                    // Nothing before (after) it: it stays where it is, walking as before.
+                    gone[at] = false;
+                    let mut todo = vec![at];
+                    while let Some(k) = todo.pop() {
+                        keep_walk(k, true, &mut gone, &mut keep_ins, &mut todo);
+                        keep_walk(k, false, &mut gone, &mut keep_ins, &mut todo);
+                    }
+                    out.push(id);
+                }
+            }
+        }
+        let runs = std::mem::take(&mut self.runs);
+        self.runs = runs
+            .into_iter()
+            .zip(gone.into_iter().zip(keep_ins))
+            .filter(|(_, (g, _))| !g)
+            .map(|(mut r, (_, k))| {
+                if !k && r.ins.rev <= floor {
+                    r.ins = Stamp::default();
+                }
+                r
+            })
+            .collect();
+        self.compact();
+        out
     }
 
     /// Puts `count` new alive lines (ids from `base`) in at alive position `pos`, which the
@@ -657,19 +947,148 @@ mod tests {
         }
     }
 
-    /// A list saved before deletes of dead lines were noted (no `also`) reads back and saves the
-    /// same; one with a delete again names it.
+    /// A packed list (deletes again included) reads back as it was, lookups and all.
     #[test]
-    fn a_list_without_deletes_again_saves_as_before() {
+    fn a_list_packs_and_unpacks_to_itself() {
         let mut l = ids();
         l.delete_ids(&[(id(2), 2)], me(1, 1));
-        let old = serde_json::to_string(&l).expect("save");
-        assert!(!old.contains("also"), "{old}");
-        let back: LineIds = serde_json::from_str(&old).expect("load");
-        assert_eq!(serde_json::to_string(&back).expect("save"), old);
         l.delete_ids(&[(id(3), 1)], Stamp { by: 8, seen: 0, n: 1, rev: 2 });
-        let again = serde_json::to_string(&l).expect("save");
-        assert!(again.contains("also"), "{again}");
-        assert_eq!(serde_json::from_str::<LineIds>(&again).expect("load"), l);
+        let back = LineIds::unpack(&l.pack()).expect("load");
+        assert_eq!(back, l);
+        assert_eq!(back.idx.all, l.idx.all);
+        // Through the meta's JSON too, and a fresh list.
+        assert_eq!(serde_json::from_str::<LineIds>(&serde_json::to_string(&l).expect("save")).expect("load"), l);
+        assert_eq!(LineIds::unpack(&LineIds::new(9).pack()).expect("load"), LineIds::new(9));
+    }
+
+    /// The form saved before (runs as JSON) and broken text are turned down, not misread.
+    #[test]
+    fn a_list_in_another_form_is_turned_down() {
+        let mut l = ids();
+        l.delete_ids(&[(id(2), 2)], me(1, 1));
+        assert!(serde_json::from_str::<LineIds>(r#"{"runs":[],"tail":5}"#).is_err());
+        let p = l.pack();
+        let bytes = crate::io::base64_decode(&p).expect("base64");
+        for cut in 0..bytes.len() {
+            assert!(LineIds::unpack(&crate::io::base64_encode(&bytes[..cut])).is_err(), "cut at {cut}");
+        }
+        let mut more = bytes.clone();
+        more.push(0);
+        assert!(LineIds::unpack(&crate::io::base64_encode(&more)).is_err());
+        let mut other = bytes;
+        other[0] = 9;
+        assert!(LineIds::unpack(&crate::io::base64_encode(&other)).is_err());
+    }
+
+    /// The history the gc tests replay: who edited, having seen what, in server order.
+    struct Hist {
+        rng: u64,
+        /// The list as it was after each server order (index = rev).
+        at: Vec<LineIds>,
+        n: [u64; 4],
+        next: u64,
+    }
+    impl Hist {
+        fn new(seed: u64) -> Self {
+            Hist { rng: seed, at: vec![ids()], n: [0; 4], next: 1_000_000 }
+        }
+        fn below(&mut self, k: u64) -> u64 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng % k
+        }
+        /// One more edit by someone who had seen `seen` or later (and at most 6 behind), done to
+        /// each of `lists` (the same lines alive in all).
+        fn edit(&mut self, lists: &mut [&mut LineIds], seen_from: u64) {
+            let rev = self.at.len() as u64;
+            let low = seen_from.max(rev.saturating_sub(7));
+            let seen = low + self.below(rev - low);
+            let by = 1 + self.below(3);
+            self.n[by as usize] += 1;
+            let st = Stamp { by, seen, n: self.n[by as usize], rev };
+            let (p, ins, count) = (self.below(20) as u32, self.below(5) < 3, 1 + self.below(3) as u32);
+            let view = &self.at[seen as usize];
+            if ins {
+                let after = if p > 0 { view.id_at(p - 1) } else { None };
+                // Where the ordering puts it: behind `after`, wherever that is now.
+                let pos = after.map_or(0, |a| lists[0].resolve(a, true).expect("known") + 1) as u32;
+                let base = self.next;
+                self.next += 10;
+                for l in lists.iter_mut() {
+                    l.insert(after, pos, base, count, st);
+                }
+            } else {
+                let del = view.ids_at(p, count);
+                for l in lists.iter_mut() {
+                    l.delete_ids(&del, st);
+                }
+            }
+            self.at.push(lists[0].clone());
+        }
+    }
+
+    /// Every id the history ever had (alive or dead), for anchors.
+    fn all_ids(h: &Hist) -> Vec<u64> {
+        let mut v: Vec<u64> = h.at.iter().flat_map(|l| l.runs.iter().flat_map(|r| r.id..r.id + u64::from(r.len.min(25)))).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    #[test]
+    fn gc_resolves_as_before_for_edits_that_saw_the_floor() {
+        let mut shrank = 0;
+        for seed in 1..=300u64 {
+            let mut h = Hist::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut a = ids();
+            for _ in 0..40 {
+                h.edit(&mut [&mut a], 0);
+            }
+            let ends: Vec<(u64, bool)> = all_ids(&h).into_iter().flat_map(|id| [(id, true), (id, false)]).collect();
+            let mut b = a.clone();
+            let mut moved = ends.clone();
+            for round in 0..3 {
+                let floor = h.at.len() as u64 - 1 - h.below(8);
+                let pin = h.below(1 << 20);
+                let now = b.gc(floor, &|id, _| id % 7 == pin % 7, &moved.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>());
+                for (m, id) in moved.iter_mut().zip(now) {
+                    m.0 = id;
+                }
+                for _ in 0..15 {
+                    h.edit(&mut [&mut a, &mut b], floor);
+                    assert_eq!(a.alive_runs(), b.alive_runs(), "seed {seed} round {round}");
+                    for (e, m) in ends.iter().zip(&moved) {
+                        assert_eq!(a.resolve(e.0, e.1), b.resolve(m.0, m.1), "seed {seed} round {round} end {e:?} -> {m:?}");
+                    }
+                }
+            }
+            assert!(b.run_count() <= a.run_count(), "seed {seed}");
+            shrank += usize::from(b.run_count() < a.run_count());
+        }
+        assert!(shrank > 200, "{shrank}");
+    }
+
+    #[test]
+    fn gc_is_not_safe_for_an_edit_that_had_not_seen_the_floor() {
+        // Row 3 dies at rev 1; an end on it stands on row 2.
+        let mut a = ids();
+        a.delete_ids(&[(id(3), 1)], me(1, 1));
+        let mut b = a.clone();
+        let moved = b.gc(1, &|_, _| false, &[(id(3), true)]);
+        assert_eq!(moved, vec![id(2)]);
+        assert_eq!(b.run_count(), a.run_count() - 1);
+        // A line put in behind row 2 by someone who had seen row 3 die: both ends stay on row 2.
+        let saw = Stamp { by: 8, seen: 1, n: 1, rev: 2 };
+        let (mut a1, mut b1) = (a.clone(), b.clone());
+        a1.insert(Some(id(2)), 3, 100, 1, saw);
+        b1.insert(Some(id(2)), 3, 100, 1, saw);
+        assert_eq!(a1.resolve(id(3), true), b1.resolve(id(2), true));
+        // The same by someone who had not: the end that kept row 3 goes onto the new line.
+        let blind = Stamp { seen: 0, ..saw };
+        a.insert(Some(id(2)), 3, 100, 1, blind);
+        b.insert(Some(id(2)), 3, 100, 1, blind);
+        assert_eq!(a.resolve(id(3), true), Some(3));
+        assert_eq!(b.resolve(id(2), true), Some(2));
     }
 }
