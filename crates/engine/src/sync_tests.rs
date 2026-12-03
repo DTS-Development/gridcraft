@@ -3366,3 +3366,27 @@ fn a_table_row_taken_back_while_its_header_goes_is_in_the_table() {
         assert_converged(&mut room, 0);
     }
 }
+
+/// My delete of a table's rows taken back while someone renames its header and someone else
+/// deletes the row left: all see the same table, in any order (seed 8096 of the undo fuzz: the
+/// rename took the ids of the ends from my change, and the table was put by numbers where the
+/// ids hid it).
+#[test]
+fn table_rows_taken_back_while_renamed_and_emptied_agree() {
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+        let mut room = Room::new(3);
+        room.clients[0].s.execute("insert.table", json!({"range": "L1:L3", "header": true})).expect("table");
+        room.settle();
+        room.clients[1].s.execute("home.deleteRows", json!({"rows": "2:3"})).expect("delete");
+        room.settle();
+        room.clients[1].s.execute("edit.undo", json!({})).expect("undo");
+        room.clients[2].s.execute("cell.set", json!({"cell": "L1", "input": "Name"})).expect("rename");
+        room.clients[0].s.execute("home.deleteRows", json!({"rows": "1:1"})).expect("empty");
+        for i in order {
+            room.flush(i);
+        }
+        room.settle();
+        tables_fit(&mut room);
+        assert_converged(&mut room, 0);
+    }
+}
