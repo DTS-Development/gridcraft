@@ -921,8 +921,12 @@ fn insert_sparkline(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = s.doc()?.wb.active_sheet;
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        sh.sparklines.retain(|x| x.cell != loc);
-        sh.sparklines.push(Sparkline { cell: loc, source: src.clone(), kind, color: Color::Theme(4, 0), markers });
+        let line = Sparkline { cell: loc, source: src.clone(), kind, color: Color::Theme(4, 0), markers };
+        // One per cell: the one there is replaced where it is (the same again is no change).
+        match sh.sparklines.iter().position(|x| x.cell == loc) {
+            Some(i) => sh.sparklines[i] = line,
+            None => sh.sparklines.push(line),
+        }
         Ok(Json::Null)
     })
 }

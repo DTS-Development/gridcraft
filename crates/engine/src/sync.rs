@@ -1043,14 +1043,19 @@ fn names_by_key(wb: &Workbook, ids: &Ids) -> BTreeMap<(SheetId, String), WireNam
     wb.names
         .iter()
         .filter_map(|n| {
-            let scope = match n.scope {
-                None => 0,
-                Some(i) => wb.sheets.get(i).map(|s| s.sync_id).filter(|id| *id != 0 && *id != FALLBACK)?,
-            };
             let def = WireName { name: n.name.clone(), formula: to_wire_text(&n.formula, ids), comment: n.comment.clone(), hidden: n.hidden };
-            Some(((scope, n.name.to_lowercase()), def))
+            Some((name_key(wb, n)?, def))
         })
         .collect()
+}
+
+/// The scope and key a name travels under ([`Op::Name`]), if it is shared.
+fn name_key(wb: &Workbook, n: &DefinedName) -> Option<(SheetId, String)> {
+    let scope = match n.scope {
+        None => 0,
+        Some(i) => wb.sheets.get(i).map(|s| s.sync_id).filter(|id| *id != 0 && *id != FALLBACK)?,
+    };
+    Some((scope, n.name.to_lowercase()))
 }
 
 /// The names that changed, as [`Op::Name`]s. The formulas are compared as they travel: one whose
@@ -1058,9 +1063,13 @@ fn names_by_key(wb: &Workbook, ids: &Ids) -> BTreeMap<(SheetId, String), WireNam
 fn diff_names(old: &Workbook, old_ids: &Ids, new: &Workbook, new_ids: &Ids, ops: &mut Vec<Op>) {
     let (a, b) = (names_by_key(old, old_ids), names_by_key(new, new_ids));
     let sheets: HashSet<SheetId> = new.sheets.iter().map(|s| s.sync_id).collect();
-    for (k, v) in &b {
-        if a.get(k) != Some(v) {
-            ops.push(Op::Name { scope: k.0, key: k.1.clone(), def: Some(v.clone()) });
+    // In the list's order: a new name goes at the end of the others' list, so several go in the
+    // order they have here.
+    let mut sent = HashSet::new();
+    for k in new.names.iter().filter_map(|n| name_key(new, n)) {
+        let Some(v) = b.get(&k) else { continue };
+        if a.get(&k) != Some(v) && sent.insert(k.clone()) {
+            ops.push(Op::Name { scope: k.0, key: k.1, def: Some(v.clone()) });
         }
     }
     // (The names of a deleted sheet go with it.)

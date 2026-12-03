@@ -387,12 +387,13 @@ fn string_literals(f: &str) -> String {
 }
 
 fn store_scenarios(wb: &mut Workbook, list: &[Scenario]) {
-    wb.names.retain(|n| !(n.scope.is_none() && n.name.eq_ignore_ascii_case(SCENARIO_NAME)));
     if list.is_empty() {
+        wb.names.retain(|n| !(n.scope.is_none() && n.name.eq_ignore_ascii_case(SCENARIO_NAME)));
         return;
     }
     let text = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
-    wb.names.push(DefinedName {
+    // Changed where it is, as the others change it.
+    super::formulas::put_name(&mut wb.names, DefinedName {
         name: SCENARIO_NAME.into(),
         scope: None,
         // Excel caps string literals at 255 characters: store `"…"&"…"` chunks.
