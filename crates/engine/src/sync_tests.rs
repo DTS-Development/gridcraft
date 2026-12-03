@@ -665,26 +665,154 @@ fn a_chart_moved_on_its_sheet_keeps_its_place_in_the_stack() {
     }
 }
 
-/// Bring Forward and Send Backward change only the order of the charts, images or shapes, and
-/// no op carries an order: the others keep the old one. (Open: needs an order op; see
-/// collab-notes-1125/sim-impl-grid.md "12-03 목록 순서".)
-#[test]
-#[ignore = "arrange order does not travel yet"]
-fn a_chart_brought_forward_is_brought_forward_for_everyone() {
-    use crate::sync_obj::ObjKind;
-    let mut room = Room::new(2);
+/// The charts of the active sheet by id, in stacking order (the last one on top).
+fn chart_ids(room: &mut Room, i: usize) -> Vec<u64> {
+    kind_list(room, i, crate::sync_obj::ObjKind::Chart).iter().filter_map(|c| c["id"].as_u64()).collect()
+}
+
+/// A room whose sheet has three charts, everyone having seen them.
+fn three_charts() -> (Room, Vec<u64>) {
+    three_charts_in(2)
+}
+
+fn three_charts_in(n: usize) -> (Room, Vec<u64>) {
+    let mut room = Room::new(n);
     for r in ["H1:I2", "H4:I5"] {
         room.clients[0].s.execute("insert.chart", json!({"range": r})).expect("chart");
     }
     room.settle();
-    let first = kind_list(&mut room, 0, ObjKind::Chart)[0]["id"].as_u64().expect("id");
-    room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": first})).expect("forward");
-    let want = kind_list(&mut room, 0, ObjKind::Chart);
+    let ids = chart_ids(&mut room, 0);
+    assert_eq!(ids.len(), 3);
+    (room, ids)
+}
+
+/// Bring Forward and Send Backward change only the order of the charts, pictures and shapes: it
+/// travels as the moved object's stacking key.
+#[test]
+fn a_chart_brought_forward_is_brought_forward_for_everyone() {
+    for (cmd, extreme, pick) in
+        [("arrange.bringForward", false, 0), ("arrange.bringForward", true, 0), ("arrange.sendBackward", false, 2), ("arrange.sendBackward", true, 2)]
+    {
+        let (mut room, ids) = three_charts();
+        let key = if cmd == "arrange.bringForward" { "toFront" } else { "toBack" };
+        room.clients[0].s.execute(cmd, json!({"kind": "chart", "id": ids[pick], key: extreme})).expect("arrange");
+        let want = chart_ids(&mut room, 0);
+        assert_ne!(want, ids, "{cmd} {extreme}");
+        let from = room.server.log.len();
+        room.flush(0);
+        // One write: the moved chart's key.
+        let sent: Vec<&Op> = room.server.log[from..].iter().flat_map(|e| &e.3).collect();
+        assert!(
+            matches!(sent.as_slice(), [Op::Obj { edit: crate::sync_obj::ObjEdit::Put { item, props: Some(p), .. }, .. }] if p == &vec!["z".to_string()] && item["id"].as_u64() == Some(ids[pick])),
+            "{cmd} {extreme}: {sent:?}"
+        );
+        room.settle();
+        assert_converged(&mut room, 0);
+        for i in 0..2 {
+            assert_eq!(chart_ids(&mut room, i), want, "{cmd} {extreme} c{i}");
+        }
+    }
+}
+
+#[test]
+fn a_chart_brought_forward_and_sent_back_at_once_ends_the_same_for_everyone() {
+    for first in [0usize, 1] {
+        // The same chart one way and the other: the one ordered last wins.
+        let (mut room, ids) = three_charts();
+        room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[1], "toFront": true})).expect("front");
+        room.clients[1].s.execute("arrange.sendBackward", json!({"kind": "chart", "id": ids[1], "toBack": true})).expect("back");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, 0);
+        let order = chart_ids(&mut room, 0);
+        assert_eq!(chart_ids(&mut room, 1), order, "first c{first}");
+        let want = if first == 0 { vec![ids[1], ids[0], ids[2]] } else { vec![ids[0], ids[2], ids[1]] };
+        assert_eq!(order, want, "first c{first}");
+        // Two charts, one each way: both move.
+        let (mut room, ids) = three_charts();
+        room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0]})).expect("forward");
+        room.clients[1].s.execute("arrange.sendBackward", json!({"kind": "chart", "id": ids[2]})).expect("backward");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, 0);
+        let order = chart_ids(&mut room, 0);
+        assert_eq!(chart_ids(&mut room, 1), order, "first c{first}");
+        assert_eq!((order.len(), order.contains(&ids[0]), order.contains(&ids[2])), (3, true, true));
+    }
+}
+
+#[test]
+fn two_charts_brought_to_the_front_at_once_stand_the_same_for_everyone() {
+    for first in [0usize, 1] {
+        let (mut room, ids) = three_charts();
+        room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0], "toFront": true})).expect("front");
+        room.clients[1].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[1], "toFront": true})).expect("front");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, 0);
+        let order = chart_ids(&mut room, 0);
+        assert_eq!(chart_ids(&mut room, 1), order);
+        assert_eq!(order[0], ids[2], "first c{first}");
+    }
+}
+
+#[test]
+fn undoing_a_bring_forward_puts_the_chart_back_with_its_old_key() {
+    let (mut room, ids) = three_charts();
+    let keys = |room: &mut Room, i: usize| room.clients[i].doc().wb.active().expect("sheet").obj_z.clone();
+    let before = keys(&mut room, 0);
+    room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0], "toFront": true})).expect("front");
+    room.settle();
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
     room.settle();
     assert_converged(&mut room, 0);
     for i in 0..2 {
-        assert_eq!(kind_list(&mut room, i, ObjKind::Chart), want, "c{i}");
+        assert_eq!(chart_ids(&mut room, i), ids, "c{i}");
+        assert_eq!(keys(&mut room, i), before, "c{i}");
     }
+}
+
+#[test]
+fn a_joiner_stacks_the_charts_as_the_room_does() {
+    let (mut room, ids) = three_charts();
+    room.clients[0].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[0], "toFront": true})).expect("front");
+    room.settle();
+    // Client 1 opens the room again from client 0's saved copy and meta.
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let mut s = Session::new();
+    s.add_document(DocState::new(wb, None, "t".into()));
+    s.active_mut().expect("doc").sync_join(&meta, (900_000, 1000), rev, 0).expect("join");
+    room.clients[1] = Client { s, seen: rev as usize };
+    room.settle();
+    let z = |room: &mut Room, i: usize| room.clients[i].doc().wb.active().expect("sheet").obj_z.clone();
+    assert_eq!(z(&mut room, 1), z(&mut room, 0));
+    // Moved again after joining: the same for both.
+    room.clients[1].s.execute("arrange.sendBackward", json!({"kind": "chart", "id": ids[1]})).expect("back");
+    room.settle();
+    assert_converged(&mut room, 0);
+    assert_eq!(chart_ids(&mut room, 1), chart_ids(&mut room, 0));
+}
+
+#[test]
+fn a_meta_without_stacking_keys_makes_them_from_the_order() {
+    let (mut room, _) = three_charts();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let mut m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    m.as_object_mut().expect("object").remove("zs");
+    let mut wb = wb;
+    for sh in &mut wb.sheets {
+        std::sync::Arc::make_mut(sh).obj_z.clear();
+    }
+    let mut s = Session::new();
+    s.add_document(DocState::new(wb, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    d.sync_join(&m.to_string(), (900_000, 1000), rev, 0).expect("join");
+    let sh = d.wb.active().expect("sheet");
+    let keys: Vec<String> = crate::sync_obj::ObjKind::Chart.items(sh).iter().map(|c| c["z"].as_str().expect("z").to_string()).collect();
+    assert_eq!(keys, (0..3).map(crate::sync_frac::initial).collect::<Vec<_>>());
 }
 
 #[test]
@@ -783,6 +911,65 @@ fn random_edits_converge() {
         assert!(room.server.log.iter().map(|e| e.3.len()).sum::<usize>() > 15, "seed {seed}: the run made hardly any ops");
         assert_converged(&mut room, seed);
     }
+}
+
+/// Charts brought forward, sent back, added, moved and deleted by several people at once: everyone
+/// ends with one stacking order, each chart once.
+#[test]
+fn random_stacking_converges() {
+    let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut moves = 0;
+    for seed in 1..=seeds {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let n = 2 + (seed % 2) as usize;
+        let (mut room, _) = three_charts_in(n);
+        for _ in 0..80 {
+            let i = rng.below(n as u64) as usize;
+            let ids = chart_ids(&mut room, i);
+            match rng.below(8) {
+                0..=2 if !ids.is_empty() => {
+                    let id = ids[rng.below(ids.len() as u64) as usize];
+                    let (cmd, key) = if rng.below(2) == 0 { ("arrange.bringForward", "toFront") } else { ("arrange.sendBackward", "toBack") };
+                    drop(room.clients[i].s.execute(cmd, json!({"kind": "chart", "id": id, key: rng.below(2) == 0})));
+                }
+                3 if rng.below(3) == 0 => {
+                    let r = 1 + rng.below(9);
+                    drop(room.clients[i].s.execute("insert.chart", json!({"range": format!("H{r}:I{}", r + 1)})));
+                }
+                3 if !ids.is_empty() && ids.len() > 1 => {
+                    let id = ids[rng.below(ids.len() as u64) as usize];
+                    drop(room.clients[i].s.execute("chart.delete", json!({"chart": id})));
+                }
+                4 if rng.below(4) == 0 => drop(room.clients[i].s.execute("edit.undo", json!({}))),
+                5 => room.flush(i),
+                _ => {
+                    let max = 1 + rng.below(3) as usize;
+                    room.deliver(i, max)
+                }
+            }
+        }
+        room.settle();
+        moves += room
+            .server
+            .log
+            .iter()
+            .flat_map(|e| &e.3)
+            .filter(|o| matches!(o, Op::Obj { edit: crate::sync_obj::ObjEdit::Put { props: Some(p), .. }, .. } if p.iter().any(|x| x == "z")))
+            .count();
+        assert_converged(&mut room, seed);
+        let order = chart_ids(&mut room, 0);
+        for i in 1..n {
+            assert_eq!(chart_ids(&mut room, i), order, "seed {seed} c{i}");
+        }
+        let mut uniq = order.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), order.len(), "seed {seed}: {order:?}");
+        let sh = room.clients[0].doc().wb.active().expect("sheet").clone();
+        let keys: Vec<Option<String>> = crate::sync_obj::ObjKind::Chart.items(&sh).iter().map(|c| c["z"].as_str().map(String::from)).collect();
+        assert!(keys.iter().all(|k| k.as_deref().is_some_and(|k| crate::sync_frac::is_key(k) && k.len() <= 40)), "seed {seed}: {keys:?}");
+    }
+    assert!(moves > 10 * seeds as usize, "hardly any moves: {moves}");
 }
 
 /// Edits that also move rows, columns and sheets.
@@ -2359,6 +2546,7 @@ fn every_workbook_and_sheet_field_travels_or_is_local_on_purpose() {
         view: _,               // local: each person's own view
         preserved: _,          // local: parts kept from the file
         sync_id: _,            // the sheet's room id itself
+        obj_z: _,              // Obj Chart/Image/Shape "z"
     } = gridcraft_model::Sheet::new("x".to_string());
 }
 

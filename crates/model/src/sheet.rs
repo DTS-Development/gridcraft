@@ -115,6 +115,11 @@ pub struct Sheet {
     /// out; a sheet keeps its id while it moves or is renamed. Not saved in the file or JSON.
     #[serde(skip)]
     pub sync_id: u64,
+    /// The stacking-order keys of the charts, pictures and shapes in a simultaneous-editing room
+    /// (`"chart:3"` → key): the order travels as a key per object, so a move changes one object.
+    /// Empty off a room. Not saved in the file or JSON (the room's meta carries them).
+    #[serde(skip)]
+    pub obj_z: BTreeMap<String, String>,
 }
 
 /// Default width of a column (points) and height of a row (points) for the default font.
@@ -169,6 +174,7 @@ impl Sheet {
             view: SheetViewMode::Normal,
             preserved: None,
             sync_id: 0,
+            obj_z: BTreeMap::new(),
         }
     }
 
