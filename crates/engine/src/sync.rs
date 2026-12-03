@@ -441,13 +441,14 @@ pub struct SyncState {
     notices: Vec<String>,
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
     rejected: Vec<String>,
-    /// My own edits to take back, newest last (see [`DocState::sync_undo`]), and the ones taken back.
+    /// My own edits to take back, newest last (see [`DocState::sync_undo_take`]), and the ones taken back.
     hist: Vec<Step>,
     hist_redo: Vec<Step>,
     /// What takes back the edit the last collect found (the command that ran takes it), and what
     /// an undo or redo running now records it as.
     last_inv: Option<Inverse>,
-    replaying: Option<bool>,
+    /// An undo (`true`) or redo running now, and the name of the step it takes.
+    replaying: Option<(bool, String)>,
     /// The keys of the objects as an undo or redo left them (the edit that sends it gives some
     /// others).
     applied: Option<Keys>,
@@ -466,6 +467,8 @@ pub(crate) struct Step {
     edit: u64,
     /// The command changed nothing (taking it back says nothing either).
     quiet: bool,
+    /// The name of the command, as the undo list shows it.
+    label: String,
 }
 
 /// What takes back an edit: the ops (line edits among them run as commands do), or none (the
@@ -2705,9 +2708,10 @@ impl DocState {
         }
     }
 
-    /// After a command ran (and its edit was collected): an undoable one is a step of the undo
-    /// history, an undo's or redo's edit a step of the other one; other edits are not recorded.
-    pub(crate) fn sync_record(&mut self, undoable: bool) {
+    /// After a command ran (and its edit was collected): an undoable one (`label`: its name) is a
+    /// step of the undo history, an undo's or redo's edit a step of the other one; other edits are
+    /// not recorded.
+    pub(crate) fn sync_record(&mut self, label: Option<&str>) {
         let Some(st) = self.sync.as_mut() else { return };
         let inv = st.last_inv.take();
         match (st.replaying.take(), inv) {
@@ -2717,13 +2721,13 @@ impl DocState {
                 st.hist_redo.clear();
             }
             // (A step that changed nothing is a step too, as without others.)
-            (Some(undo), inv) => {
+            (Some((undo, label)), inv) => {
                 let inv = if let Some(Inverse::Ops(inv)) = inv { inv } else { Vec::new() };
-                let step = Step { quiet: inv.is_empty(), inv, edit: st.edits };
+                let step = Step { quiet: inv.is_empty(), inv, edit: st.edits, label };
                 if undo { st.hist_redo.push(step) } else { st.hist.push(step) }
             }
-            (None, Some(Inverse::Ops(inv))) if undoable => {
-                st.hist.push(Step { quiet: inv.is_empty(), inv, edit: st.edits });
+            (None, Some(Inverse::Ops(inv))) if label.is_some() => {
+                st.hist.push(Step { quiet: inv.is_empty(), inv, edit: st.edits, label: label.unwrap_or_default().to_string() });
                 if st.hist.len() > crate::UNDO_LIMIT {
                     st.hist.remove(0);
                 }
@@ -2749,8 +2753,33 @@ impl DocState {
         if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
         }
-        st.replaying = Some(!redo);
+        st.replaying = Some((!redo, step.label));
         Some(step.inv)
+    }
+
+    /// The names of my steps to take back and to make again, newest first (what the undo list
+    /// shows while editing with others). `None` when not syncing.
+    pub fn sync_history_labels(&self) -> Option<(Vec<String>, Vec<String>)> {
+        let st = self.sync.as_ref()?;
+        let names = |v: &[Step]| v.iter().rev().map(|s| s.label.clone()).collect();
+        Some((names(&st.hist), names(&st.hist_redo)))
+    }
+
+    /// Makes my last two steps one when they have the same name (a drag that runs its command
+    /// over and over is one step, as without others): taking it back takes back both, the newer
+    /// first.
+    pub fn sync_coalesce_last(&mut self) {
+        let Some(st) = self.sync.as_mut() else { return };
+        let [.., prev, last] = st.hist.as_mut_slice() else { return };
+        if prev.label != last.label {
+            return;
+        }
+        // (The older step's ops are in the places the newer one's leave.)
+        let older = std::mem::replace(&mut prev.inv, std::mem::take(&mut last.inv));
+        prev.inv.extend(older);
+        prev.edit = last.edit;
+        prev.quiet &= last.quiet;
+        st.hist.pop();
     }
 
     /// Applies ops of an undo step that are not line edits (see [`Self::sync_undo_take`]).

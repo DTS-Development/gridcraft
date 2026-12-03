@@ -605,7 +605,7 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
                 // (Each step is a step of the other history: the last one is recorded by the command.)
                 let d = s.doc_mut()?;
                 d.sync_collect();
-                d.sync_record(false);
+                d.sync_record(None);
             }
             super::sheet::sync_run_inverse(s, &ops)?;
         }
@@ -638,7 +638,7 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
                 // (Each step is a step of the other history: the last one is recorded by the command.)
                 let d = s.doc_mut()?;
                 d.sync_collect();
-                d.sync_record(false);
+                d.sync_record(None);
             }
             super::sheet::sync_run_inverse(s, &ops)?;
         }
