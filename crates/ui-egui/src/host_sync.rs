@@ -81,6 +81,10 @@ pub struct HostSync {
     lost: usize,
     /// My unconfirmed edits of the workbook a reset reloads: laid on the saved copy once it syncs.
     carry: Option<gridcraft_engine::collab_host::Unconfirmed>,
+    /// My batch the server turned down for good, taken off before the resync: not laid again.
+    turned_down: Option<gridcraft_engine::collab_host::Unconfirmed>,
+    /// My undo steps of the workbook a reset reloads: put back once it syncs (with meta).
+    history: Option<gridcraft_engine::sync::SyncHistory>,
     /// Syncing: changes may go out.
     ready: bool,
     lease_out: bool,
@@ -231,8 +235,15 @@ impl SheetApp {
                 match reason {
                     "stale" => self.on_stale(num("seq")),
                     "missing-blob" => self.on_missing_blob(num("seq"), m.get("hashes")),
-                    // Any other refused change will never be confirmed: catch up with the server again.
-                    _ => self.resync(&format!("the server refused a change ({reason})")),
+                    // Any other refused change will never be confirmed: it is taken off (laid again
+                    // after the reset it would be turned down again) and the page catches up.
+                    _ => {
+                        if self.refused_is_inflight(num("seq")) {
+                            let t = self.sync_doc_mut().and_then(|d| d.sync_abandon());
+                            self.host_sync.turned_down = self.host_sync.turned_down.take().or(t);
+                        }
+                        self.resync(&format!("the server refused a change ({reason})"))
+                    }
                 }
             }
             Some("gridcraft:collab-ids") if on => self.on_ids(m),
@@ -257,6 +268,7 @@ impl SheetApp {
             lost: hs.lost + if reset.is_some() { 0 } else { hs.carry.as_ref().map_or(0, |c| c.len()) },
             // Laid again only on the saved copy a reset reloads (another workbook has other lines).
             carry: if reset.is_some() { hs.carry } else { None },
+            history: if reset.is_some() { hs.history } else { None },
             ..HostSync::default()
         };
         if !sync {
@@ -306,11 +318,13 @@ impl SheetApp {
                 if let Some(f) = s.floor {
                     d.sync_welcome_floor(f);
                 }
-                // After a reset: my edits the server had not confirmed go on the saved copy (and out).
-                let mut lost = 0;
+                // After a reset: my edits the server had not confirmed go on the saved copy (and out),
+                // all but a batch it turned down.
+                let (mut lost, mut rejected) = (0, 0);
                 // (Not on a page that may not edit: nothing it makes goes out, so they are lost.)
                 if let Some(carry) = self.host_sync.carry.take() {
-                    let n = carry.len();
+                    rejected = carry.turned_down();
+                    let n = carry.len() - rejected;
                     match self.sync_doc_mut().filter(|_| lease.1 > 0).map(|d| d.sync_reapply(carry)) {
                         Some(Ok(k)) => lost += k,
                         Some(Err(e)) => {
@@ -320,6 +334,14 @@ impl SheetApp {
                         None => lost += n,
                     }
                 }
+                // My undo steps follow what changed meanwhile (on the same ids: only with meta).
+                if let Some(h) = self.host_sync.history.take()
+                    && s.meta.is_some()
+                    && let Some(d) = self.sync_doc_mut()
+                {
+                    d.sync_restore_history(h, lost, rejected > 0);
+                }
+                let lost = lost + rejected;
                 let hs = &mut self.host_sync;
                 hs.granted_top = hs.granted_top.max(lease.0.saturating_add(lease.1));
                 hs.stale_at = None;
@@ -709,7 +731,15 @@ impl SheetApp {
                 self.session.set_active(i);
                 let Some(d) = self.session.active_mut().filter(|d| d.uid != uid) else { continue };
                 let from_room = Some(d.uid) == room;
-                match d.sync_take_unconfirmed() {
+                let turned_down = if from_room { self.host_sync.turned_down.take() } else { None };
+                if from_room {
+                    self.host_sync.history = d.sync_take_history();
+                }
+                let c = match (turned_down, d.sync_take_unconfirmed()) {
+                    (Some(t), Some(c)) => Some(t.after_turned_down(c)),
+                    (t, c) => c.or(t),
+                };
+                match c {
                     Some(c) if from_room && !c.is_empty() => self.host_sync.carry = Some(c),
                     Some(c) => self.host_sync.lost += c.len(),
                     None => {}
@@ -1206,7 +1236,8 @@ mod tests {
         let mut b = joined(100_000);
         set(&mut a, "A1", "mine");
         set(&mut a, "A3", "on a deleted row");
-        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
+        // Out of step (revision 5 with nothing before it).
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": 5, "baseRev": 4, "data": { "v": 1, "ops": [] } }] }));
         a.pump_sync();
         assert_eq!(sent(&mut a, "collab-resync").len(), 1);
         sent(&mut a, "collab-changed");
@@ -1230,6 +1261,40 @@ mod tests {
         b.host_sync.inbox.push_back(apply(2, &out[0], false));
         b.pump_sync();
         assert_eq!(shown(&b, "A2"), "mine");
+    }
+
+    /// A batch the server turned down (not as stale) is not laid again after the reset (it would
+    /// be turned down again, and the page would resync in a loop); the edits after it are, and my
+    /// undo steps of those stay while the turned-down one's go.
+    #[test]
+    fn a_turned_down_batch_is_not_laid_again_after_the_reset() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        set(&mut a, "A1", "turned down");
+        let first = sent(&mut a, "collab-changed").remove(0);
+        set(&mut a, "B2", "after it");
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": first["seq"], "region": "doc", "reason": "invalid" }));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-resync").len(), 1);
+        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
+        host_open(&mut a, &bytes, true, false);
+        a.host_sync.inbox.push_back(ids(200_000));
+        a.pump_sync();
+        assert_eq!((shown(&a, "A1"), shown(&a, "B2")), (String::new(), "after it".to_string()));
+        let out = sent(&mut a, "collab-changed");
+        assert_eq!(out.len(), 1);
+        assert!(!out[0]["data"].to_string().contains("turned down"), "the turned-down edit does not go out again");
+        let toast = a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains('1'), "the turned-down edit is counted: {toast}");
+        // Confirmed this time: no resync follows.
+        a.host_sync.inbox.push_back(apply(rev + 1, &out[0], true));
+        a.pump_sync();
+        assert!(sent(&mut a, "collab-resync").is_empty() && a.host_sync.ready);
+        // The step of the edit kept takes it back; none is left for the turned-down one.
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shown(&a, "B2"), "");
+        assert!(!crate::ribbon::undo_redo_enabled(&a.session).0, "no step left for the turned-down edit");
     }
 
     /// Reloaded view-only, the page cannot send the edits it held: they are counted, not laid.

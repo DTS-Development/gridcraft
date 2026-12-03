@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 use gridcraft_core::{CellRef, RangeRef};
 
 use crate::DocState;
-use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, replay_lids};
+use crate::sync::{LineRef, Lids, Op, SheetId, apply_to_doc, lids_for, line_edits, replay_lids};
 use crate::sync_obj::{self, ObjEdit};
 use craft_collab_ot::core::Transform;
 
@@ -25,6 +25,16 @@ impl DocState {
     /// transform log kept. `false` when no batch was on its way.
     pub fn sync_requeue(&mut self) -> bool {
         self.sync.as_mut().is_some_and(|st| st.client.requeue())
+    }
+
+    /// My batch on its way was turned down for good (not `stale`): it is taken off the client and
+    /// kept, with what it was made on, for [`Unconfirmed::after_turned_down`], so a reset does not
+    /// lay it again (the server would turn it down again, and the page would resync in a loop).
+    /// `None` when no batch was on its way.
+    pub fn sync_abandon(&mut self) -> Option<Unconfirmed> {
+        let st = self.sync.as_mut()?;
+        let ops = st.client.abandon();
+        (!ops.is_empty()).then(|| Unconfirmed { turned_down: ops.len(), ops, clids: st.clids.clone() })
     }
 
     /// The floor a `collab-apply` names: transform material at or below it is dropped.
@@ -89,14 +99,15 @@ impl DocState {
     pub fn sync_take_unconfirmed(&mut self) -> Option<Unconfirmed> {
         self.sync_collect();
         let st = self.sync.as_ref()?;
-        Some(Unconfirmed { ops: st.client.pending(), clids: st.clids.clone() })
+        Some(Unconfirmed { ops: st.client.pending(), clids: st.clids.clone(), turned_down: 0 })
     }
 
     /// After a reset (the saved copy reopened and joined): lays the edits [`Self::sync_take_unconfirmed`]
     /// took on it as my own unconfirmed edits, so the next take sends them. The lines they name are
     /// found again by their ids, so a row the others put in meanwhile moves my cells down with it.
-    /// An edit already in the saved copy (confirmed before the reset) is not laid twice. Returns how
-    /// many edits could not be kept (their sheet or lines are gone).
+    /// An edit already in the saved copy (confirmed before the reset) is not laid twice, nor is the
+    /// batch the server turned down (only the places of the edits after it). Returns how many of the
+    /// other edits could not be kept (their sheet or lines are gone).
     pub fn sync_reapply(&mut self, u: Unconfirmed) -> Result<usize, String> {
         self.sync_collect();
         let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
@@ -106,7 +117,11 @@ impl DocState {
         // they are here (the new one with the edits kept so far).
         let (mut old, mut new) = (u.clids, st.clids.clone());
         let (mut kept, mut lost) = (Vec::new(), 0);
-        for op in u.ops {
+        for (i, op) in u.ops.into_iter().enumerate() {
+            if i < u.turned_down {
+                old = replay_lids(&old, std::slice::from_ref(&op));
+                continue;
+            }
             match rebase(&op, &mut old, &mut new, &mut sheets, seen) {
                 Some(ops) => {
                     new = replay_lids(&new, &ops);
@@ -130,8 +145,6 @@ impl DocState {
             st.client.local_edit(kept);
         }
         self.sync = Some(st);
-        // Undo steps made before the reset would take back edits of the old copy.
-        self.sync_clear_history();
         Ok(lost)
     }
 
@@ -184,6 +197,8 @@ pub struct Unconfirmed {
     ops: Vec<Op>,
     /// The confirmed line ids they were made on.
     clids: Lids,
+    /// How many of the first `ops` are the batch the server turned down (not laid again).
+    turned_down: usize,
 }
 
 impl Unconfirmed {
@@ -194,6 +209,18 @@ impl Unconfirmed {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// The edits of the batch the server turned down (lost to the reset).
+    pub fn turned_down(&self) -> usize {
+        self.turned_down
+    }
+
+    /// `self` (a batch [`DocState::sync_abandon`] took) with the edits made after it (`later`, taken
+    /// by [`DocState::sync_take_unconfirmed`] on the same confirmed lines).
+    pub fn after_turned_down(mut self, later: Unconfirmed) -> Unconfirmed {
+        self.ops.extend(later.ops);
+        self
     }
 }
 
@@ -315,59 +342,6 @@ fn over_line_edits(op: &Op, old: &mut Lids, new: &mut Lids) -> Option<Vec<Op>> {
             .sum()
     };
     (writes(&cur) == writes(std::slice::from_ref(op))).then_some(cur)
-}
-
-/// The line edits that take the lines of `old` to those of `new`, for every sheet and axis where
-/// they differ: the lines gone, deleted from the bottom up, then the lines new, put in from the
-/// top down (each in the places the ones before it left).
-fn line_edits(old: &mut Lids, new: &mut Lids) -> Vec<Op> {
-    let mut keys: Vec<(SheetId, bool)> = old.keys().chain(new.keys()).copied().collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut out = Vec::new();
-    for (s, rows) in keys {
-        let a = lids_for(old, s, rows).clone();
-        let b = lids_for(new, s, rows);
-        if a.same_lines(b) {
-            continue;
-        }
-        let (ra, rb) = (a.alive_runs(), b.alive_runs());
-        let lines = |at: u32, count: u32, insert: bool| Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids: LineRef::default() };
-        let gone = spans_outside(&ra, &rb);
-        out.extend(gone.into_iter().rev().map(|(at, n)| lines(at, n, false)));
-        out.extend(spans_outside(&rb, &ra).into_iter().map(|(at, n)| lines(at, n, true)));
-    }
-    out
-}
-
-/// The positions of the lines of `runs` whose ids `other` does not have, as `(at, count)` spans.
-fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
-    let mut ids: Vec<(u64, u64)> = other.iter().map(|&(id, n)| (id, id + u64::from(n))).collect();
-    ids.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    let mut pos = 0u32;
-    for &(first, len) in runs {
-        let (mut cur, end) = (first, first + u64::from(len));
-        while cur < end {
-            // The first span of `other` that ends after `cur`.
-            let k = ids.partition_point(|iv| iv.1 <= cur);
-            let (inside, stop) = match ids.get(k) {
-                Some(&(a, b)) if a <= cur => (true, b.min(end)),
-                Some(&(a, _)) => (false, a.min(end)),
-                None => (false, end),
-            };
-            let n = (stop - cur) as u32;
-            if !inside {
-                match out.last_mut() {
-                    Some((at, c)) if *at + *c == pos => *c += n,
-                    _ => out.push((pos, n)),
-                }
-            }
-            pos += n;
-            cur = stop;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
