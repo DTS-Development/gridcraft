@@ -791,6 +791,19 @@ fn structural_seeds_that_broke_tables_converge() {
     structural_fuzz_seeds(true, &[4048, 5667, 7645, 7911, 7975, 8096]);
 }
 
+/// Seed 6824 of the undo fuzz, a known limit of 0.15.0 (sim-impl-grid.md "12-03 엔진 undo", 6824):
+/// a column put in just past a table end whose line had died, by one who had not seen it die, is
+/// inside the table by the ids but outside by the positions. The name the confirmed model gives it
+/// is made up by the transform (len + 1 from the table it moved over), and the local model, which
+/// never went through that transform, has none; a name made up anywhere depends on the names the
+/// edits around it add and take (tried: sim-impl-grid.md). Columns with ids of their own (0.16.0)
+/// would let the changes meet by column.
+#[test]
+#[ignore = "known limit: table column names made up where edits meet (seed 6824)"]
+fn structural_seed_6824_names_a_column_taken_in_by_the_ids() {
+    structural_fuzz_seeds(true, &[6824]);
+}
+
 fn structural_fuzz(undo: bool) {
     let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(60);
     structural_fuzz_seeds(undo, &(1..=seeds).collect::<Vec<_>>());
