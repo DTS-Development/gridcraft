@@ -1721,6 +1721,72 @@ pub(crate) fn replay_lids(clids: &Lids, pending: &[Op]) -> Lids {
     l
 }
 
+/// My undo and redo steps taken out over a reset (see [`DocState::sync_take_history`]).
+pub struct SyncHistory {
+    hist: Vec<Step>,
+    redo: Vec<Step>,
+    /// The local workbook, line ids and object keys the steps' places are of.
+    wb: Arc<Workbook>,
+    lids: Lids,
+    keys: Keys,
+    /// My edits then: up to `acked` confirmed, up to `sent` in the batch on its way.
+    acked: u64,
+    sent: u64,
+}
+
+/// The line edits that take the lines of `old` to those of `new`, for every sheet and axis where
+/// they differ: the lines gone, deleted from the bottom up, then the lines new, put in from the
+/// top down (each in the places the ones before it left).
+pub(crate) fn line_edits(old: &mut Lids, new: &mut Lids) -> Vec<Op> {
+    let mut keys: Vec<(SheetId, bool)> = old.keys().chain(new.keys()).copied().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = Vec::new();
+    for (s, rows) in keys {
+        let a = lids_for(old, s, rows).clone();
+        let b = lids_for(new, s, rows);
+        if a.same_lines(b) {
+            continue;
+        }
+        let (ra, rb) = (a.alive_runs(), b.alive_runs());
+        let lines = |at: u32, count: u32, insert: bool| Op::Lines { s, rows, at, count, insert, holes: Vec::new(), ids: LineRef::default() };
+        let gone = spans_outside(&ra, &rb);
+        out.extend(gone.into_iter().rev().map(|(at, n)| lines(at, n, false)));
+        out.extend(spans_outside(&rb, &ra).into_iter().map(|(at, n)| lines(at, n, true)));
+    }
+    out
+}
+
+/// The positions of the lines of `runs` whose ids `other` does not have, as `(at, count)` spans.
+fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
+    let mut ids: Vec<(u64, u64)> = other.iter().map(|&(id, n)| (id, id + u64::from(n))).collect();
+    ids.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut pos = 0u32;
+    for &(first, len) in runs {
+        let (mut cur, end) = (first, first + u64::from(len));
+        while cur < end {
+            // The first span of `other` that ends after `cur`.
+            let k = ids.partition_point(|iv| iv.1 <= cur);
+            let (inside, stop) = match ids.get(k) {
+                Some(&(a, b)) if a <= cur => (true, b.min(end)),
+                Some(&(a, _)) => (false, a.min(end)),
+                None => (false, end),
+            };
+            let n = (stop - cur) as u32;
+            if !inside {
+                match out.last_mut() {
+                    Some((at, c)) if *at + *c == pos => *c += n,
+                    _ => out.push((pos, n)),
+                }
+            }
+            pos += n;
+            cur = stop;
+        }
+    }
+    out
+}
+
 /// The steps of an undo history after an edit of others came in (`local`: as it applies to the
 /// local model). Each step's ops are transformed over it, the newest first, and the edit over
 /// them on the way down (so that it reaches each step in that step's places). A step's change to
@@ -2719,6 +2785,65 @@ impl DocState {
             st.hist.clear();
             st.hist_redo.clear();
         }
+    }
+
+    /// Takes my undo and redo steps out, with what they were made on, before the workbook is
+    /// closed for a reset; [`Self::sync_restore_history`] puts them back on the reopened saved
+    /// copy. `None` when not syncing.
+    pub fn sync_take_history(&mut self) -> Option<SyncHistory> {
+        self.sync_collect();
+        let st = self.sync.as_mut()?;
+        Some(SyncHistory {
+            hist: std::mem::take(&mut st.hist),
+            redo: std::mem::take(&mut st.hist_redo),
+            wb: self.wb.clone(),
+            lids: st.lids.clone(),
+            keys: st.keys.clone(),
+            acked: st.acked,
+            sent: st.sent,
+        })
+    }
+
+    /// After a reset (the saved copy joined with its meta, and my unconfirmed edits laid on it
+    /// again): puts back the steps [`Self::sync_take_history`] took. What changed meanwhile (the
+    /// edits of others, and mine that were lost) reaches them as an edit of others does: they
+    /// move with its lines, and a cell or setting it wrote stays as it is now. `lost`: how many of
+    /// my unconfirmed edits could not be laid again; `rejected`: the server turned my batch on its
+    /// way down. The steps of my unconfirmed edits go when some were lost (the edits are not
+    /// told apart once sent), else those of the batch turned down; the confirmed ones stay.
+    /// (Without meta the lines and objects have other ids and keys: the history starts again.)
+    pub fn sync_restore_history(&mut self, h: SyncHistory, lost: usize, rejected: bool) {
+        let SyncHistory { mut hist, mut redo, wb, mut lids, mut keys, acked, sent } = h;
+        let Some(mut st) = self.sync.take() else { return };
+        let keep = |s: &Step| s.edit <= acked || (lost == 0 && !(rejected && s.edit <= sent));
+        hist.retain(keep);
+        redo.retain(keep);
+        // What takes the local model then to the one now, in its places then: the line edits
+        // (by their ids), then the rest as a diff of the two once the lines match.
+        let mut theirs = line_edits(&mut lids, &mut st.lids.clone());
+        let calc = std::mem::replace(&mut self.calc, gridcraft_calc::Calc::new());
+        let mut then = DocState { sync: None, ..self.clone() };
+        self.calc = calc;
+        then.wb = wb;
+        let none = HashSet::new();
+        let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Off, &none, None);
+        apply_to_doc(&mut then, &theirs, &mut keys, None, None, &mut gate, false, 0);
+        // (Objects others put in meanwhile take keys here that no step names.)
+        let mut lease = Lease::new(UNDO_KEYS, u64::MAX >> 4);
+        theirs.extend(diff_objects(&then.wb, &self.wb, &mut keys, &mut lease, &mut Vec::new()));
+        rebase(&mut hist, &theirs, None, u64::MAX);
+        rebase(&mut redo, &theirs, None, u64::MAX);
+        // Counted as this state counts: the unconfirmed ones laid again go out with the next
+        // batch (edit 1), the rest are confirmed (edit 0).
+        for s in hist.iter_mut().chain(redo.iter_mut()) {
+            s.edit = u64::from(s.edit > acked);
+        }
+        if hist.iter().chain(&redo).any(|s| s.edit > 0) {
+            st.edits = st.edits.max(1);
+        }
+        st.hist = hist;
+        st.hist_redo = redo;
+        self.sync = Some(st);
     }
 
     /// The edits of others turned down since the last call (`rev: why`), for the host's log (see
