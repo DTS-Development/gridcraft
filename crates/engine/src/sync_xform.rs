@@ -57,8 +57,9 @@ fn table_put_over((item, mine, ends): TablePut, (theirs_item, theirs, theirs_end
         }
     }
     // The ids of the ends the same way (none when either side has none: the positions place it).
-    // A change of the names alone leaves the span where my ids have it.
-    let ends = match (rows_mine && (cols_mine || !has(theirs, "range")), ends.len(), theirs_ends.len()) {
+    // A change of the names alone over my change of the range alone leaves the span where my ids
+    // have it (if I changed the list too, my span went with my list, which lost).
+    let ends = match (rows_mine && (cols_mine || !has(theirs, "range") && !has(mine, "columns")), ends.len(), theirs_ends.len()) {
         (true, _, _) => ends.clone(),
         (false, 4, 4) => {
             let (r, c) = (if rows_mine { ends } else { theirs_ends }, if cols_mine { ends } else { theirs_ends });
