@@ -873,6 +873,11 @@ fn cell_same(a_wb: &Workbook, a_ids: &Ids, a: &Cell, b_wb: &Workbook, b_ids: &Id
     content && a_wb.styles.get(a.style) == b_wb.styles.get(b.style)
 }
 
+/// The tables of each sheet and their ranges (what structured references point at).
+fn table_ranges(wb: &Workbook) -> Vec<Vec<(String, RangeRef)>> {
+    wb.sheets.iter().map(|s| s.tables.iter().map(|t| (t.name.clone(), t.range)).collect()).collect()
+}
+
 fn sheet_ids(wb: &Workbook) -> Vec<SheetId> {
     wb.sheets.iter().map(|s| s.sync_id).filter(|id| *id != 0 && *id != FALLBACK).collect()
 }
@@ -3061,6 +3066,9 @@ impl DocState {
                 copy_changed_lids(&mut st.lids, &st.clids);
                 differ
             };
+            // (Settling can put back a table the line edits hid, or move one: what refers to it is
+            // worked out again below.)
+            let tables = table_ranges(&self.wb);
             if !differ.is_empty() {
                 if settle_sheets(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &differ) {
                     changed = true;
@@ -3084,6 +3092,9 @@ impl DocState {
                 if !on.is_empty() && settle_sheets(self, &mut st.keys, &st.lids, &mut st.anchors, Some(&st.canchors), &on) {
                     changed = true;
                 }
+            }
+            if table_ranges(&self.wb) != tables {
+                crate::cmd::recalc_all(&mut self.calc, Arc::make_mut(&mut self.wb));
             }
             // A floating object sized by its cells (a resize keeps its size and a line edit sizes it
             // from its far corner) and the print area (a range of positions) come out of crossed
