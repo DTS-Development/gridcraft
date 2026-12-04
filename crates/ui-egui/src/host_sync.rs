@@ -90,8 +90,11 @@ pub struct HostSync {
     lease_out: bool,
     /// The server gave no more ids (permanently): why.
     lease_denied: Option<String>,
+    /// A refusal that may pass (`rate`, `store`): when to ask again.
     lease_retry_at: Option<f64>,
     lease_retried: bool,
+    /// Such refusals in a row: each pause is twice the last (up to a minute).
+    lease_tries: u32,
     low_grants: u8,
     /// Past the last id granted: the largest id this page can have handed out, plus one.
     granted_top: u64,
@@ -373,10 +376,15 @@ impl SheetApp {
                 "min-from" => lang.tr("the document's ids are too far ahead for the server to give out more").to_string(),
                 _ => m.get("error").and_then(Json::as_str).unwrap_or("the server gave no ids").to_string(),
             };
-            if matches!(code, "rate" | "store") && !self.host_sync.lease_retried {
-                // Once more in a few seconds.
-                self.host_sync.lease_retried = true;
-                self.host_sync.lease_retry_at = Some(crate::now_ms() + LEASE_RETRY_MS);
+            if matches!(code, "rate" | "store") {
+                // It may pass: asked again after a pause that grows, never given up (the first
+                // lease too: the page stays read-only until it comes).
+                let hs = &mut self.host_sync;
+                let pause = (LEASE_RETRY_MS * f64::from(1u32 << hs.lease_tries.min(5))).min(60_000.0);
+                hs.lease_tries += 1;
+                hs.lease_retried = true;
+                hs.lease_retry_at = Some(crate::now_ms() + pause);
+                self.relock();
                 return;
             }
             self.ids_denied(why);
@@ -391,6 +399,7 @@ impl SheetApp {
             }
             self.host_sync.low_grants = 0;
             self.host_sync.lease_retried = false;
+            self.host_sync.lease_tries = 0;
             return self.enable_sync(s, (from, count));
         }
         let Some(d) = self.sync_doc_mut() else { return };
@@ -404,6 +413,7 @@ impl SheetApp {
         hs.low_grants = 0;
         hs.lease_denied = None;
         hs.lease_retried = false;
+        hs.lease_tries = 0;
         hs.lease_retry_at = None;
         self.relock();
     }
@@ -624,7 +634,8 @@ impl SheetApp {
     /// ids left and none coming. The host's own `readOnly` always holds.
     fn relock(&mut self) {
         let hs = &self.host_sync;
-        let (host_ro, waiting, on) = (hs.host_read_only, hs.lease_denied.is_some() || hs.lease_out, hs.on());
+        // (A refusal that may pass leaves it waiting too, until the ids come.)
+        let (host_ro, waiting, on) = (hs.host_read_only, hs.lease_denied.is_some() || hs.lease_out || hs.lease_retry_at.is_some(), hs.on());
         let Some(d) = self.sync_doc_mut() else { return };
         let syncing = d.sync.is_some();
         let starved = syncing && d.sync_ids_left() < STARVED && waiting;
@@ -637,6 +648,15 @@ impl SheetApp {
     fn flush_sync(&mut self) {
         if !self.host_sync.on() {
             return;
+        }
+        // The first lease, refused for now: asked again once the pause is over (`ready` waits for it).
+        if self.host_sync.start.is_some()
+            && !self.host_sync.lease_out
+            && self.host_sync.lease_retry_at.is_some_and(|t| crate::now_ms() >= t)
+        {
+            self.host_sync.lease_retry_at = None;
+            let min_from = self.host_sync.start.as_ref().map_or(0, |s| self.start_max_id(s));
+            self.ask_lease(min_from);
         }
         if self.host_sync.ready && !self.host_sync.resyncing && !self.host_sync.host_read_only {
             let left = self.sync_doc().map_or(LEASE, |d| d.sync_ids_left());
@@ -1131,6 +1151,52 @@ mod tests {
         a.host_sync.inbox.push_back(ids(900_000));
         a.pump_sync();
         assert!(!a.session.read_only(), "ids after all: editing goes on");
+    }
+
+    /// The first lease refused for now (`rate`, as after a reset when every page asks at once):
+    /// asked again after the pause, again and again, read-only meanwhile, editing once it comes
+    /// (review 12-04 core B C1, W1).
+    #[test]
+    fn a_first_lease_refused_for_now_is_asked_again_until_it_comes() {
+        let rate = json!({ "type": "gridcraft:collab-ids", "from": 0, "count": 0, "code": "rate", "error": "slow down" });
+        let mut a = page();
+        host_open(&mut a, &book(), true, false);
+        a.host_sync.inbox.push_back(state(0, false, None));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-id-lease").len(), 1);
+        for _ in 0..3 {
+            a.host_sync.inbox.push_back(rate.clone());
+            a.pump_sync();
+            assert!(sent(&mut a, "collab-id-lease").is_empty(), "not at once");
+            assert!(a.session.read_only() && a.host_sync.lease_denied.is_none());
+            a.host_sync.lease_retry_at = Some(0.0);
+            a.pump_sync();
+            assert_eq!(sent(&mut a, "collab-id-lease").len(), 1, "asked again after the pause");
+        }
+        a.host_sync.inbox.push_back(ids(1000));
+        a.pump_sync();
+        assert!(a.session.active().unwrap().sync_active() && !a.session.read_only(), "editing once the ids come");
+    }
+
+    /// Few ids left while a refusal that may pass waits out its pause: read-only until ids come,
+    /// so no id past the lease is handed out (review 12-04 core B W2).
+    #[test]
+    fn few_ids_left_while_waiting_out_a_refusal_is_read_only() {
+        let mut a = joined(1000);
+        while a.session.active().unwrap().sync_ids_left() >= STARVED {
+            a.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        }
+        a.pump_sync();
+        sent(&mut a, "collab-id-lease");
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 0, "count": 0, "code": "store", "error": "busy" }));
+        a.pump_sync();
+        assert!(a.session.read_only(), "waiting for ids with few left");
+        a.host_sync.lease_retry_at = Some(0.0);
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-id-lease").len(), 1);
+        a.host_sync.inbox.push_back(ids(900_000));
+        a.pump_sync();
+        assert!(!a.session.read_only());
     }
 
     /// A view-only page joins without ids (the server gives it none) and takes the others' edits.
