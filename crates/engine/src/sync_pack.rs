@@ -382,6 +382,48 @@ impl Recs {
     }
 }
 
+/// Texts (the stacking keys of a list), each its length then its bytes. Saved as the packed text.
+// (The meta's `zs` uses it; until that is merged here only the tests do.)
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Texts(pub Vec<String>);
+
+#[allow(dead_code)]
+impl Texts {
+    pub fn pack(&self) -> String {
+        let mut out = vec![FORM];
+        put_var(&mut out, self.0.len() as u64);
+        for t in &self.0 {
+            put_text(&mut out, t);
+        }
+        crate::io::base64_encode(&out)
+    }
+
+    pub fn unpack(text: &str) -> Result<Self, String> {
+        let b = start(text, "texts")?;
+        let mut rd = Reader::new(&b[1..]);
+        let n = rd.var()?;
+        let mut v = Vec::with_capacity(rd.room(n)?);
+        for _ in 0..n {
+            v.push(read_text(&mut rd)?);
+        }
+        end(&rd, "texts")?;
+        Ok(Texts(v))
+    }
+}
+
+impl serde::Serialize for Texts {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.pack())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Texts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Texts::unpack(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +479,14 @@ mod tests {
         back.reverse();
         assert_eq!(Recs::unpack(&Recs(back).pack(Some(&st)), Some(&read)), Ok(recs.clone()), "packed in the same order");
         cuts(&recs.pack(Some(&st)), |t| Recs::unpack(t, Some(&read)).is_ok());
+
+        let texts = Texts(vec!["a0".into(), String::new(), "Zz~한".into()]);
+        for list in [texts.clone(), Texts::default()] {
+            assert_eq!(Texts::unpack(&list.pack()), Ok(list.clone()));
+            let v: Texts = serde_json::from_value(serde_json::to_value(&list).expect("to")).expect("from");
+            assert_eq!(v, list);
+        }
+        cuts(&texts.pack(), |t| Texts::unpack(t).is_ok());
+        assert!(serde_json::from_value::<Texts>(json!(["a0"])).is_err(), "the JSON list form");
     }
 }
