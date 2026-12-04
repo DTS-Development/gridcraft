@@ -1531,9 +1531,6 @@ fn big_sheet_timing() {
         "watching: a one-cell edit received {:?} (median) {:?} (most), own confirmed {:?} (median); 50 waiting: {one_by_one:?} each one a call, {at_once:?} each in one call",
         each[25], each[49], acks[25]
     );
-    if std::env::var("BIG_ONLY").is_ok() {
-        return;
-    }
     // Crossed inserts on the same sheet: the replay of my unconfirmed insert on the confirmed
     // model (positions, names and formulas) runs when the other one's arrives.
     room.clients[1].s.execute("home.insertRows", json!({"rows": "60:60"})).expect("insert");
@@ -1548,6 +1545,9 @@ fn big_sheet_timing() {
     room.deliver(1, usize::MAX);
     let crossed_back = t.elapsed() - from;
     eprintln!("crossed inserts: the other one's arriving {crossed:?}, both ordered back {crossed_back:?}");
+    if std::env::var("BIG_ONLY").is_ok() {
+        return;
+    }
     // A rename with 100 defined names: the names and every formula cell are compared as they travel.
     for k in 0..100 {
         room.clients[0].s.execute("formulas.defineName", json!({"name": format!("Name_{k}"), "refersTo": format!("=Sheet1!$A${}:$B${}", k + 1, k + 9)})).expect("name");

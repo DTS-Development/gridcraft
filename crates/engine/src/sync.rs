@@ -1653,13 +1653,21 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
         }
     }
     if formulas {
-        // Only the text of a formula both have (the rest of a cell is no position).
+        // Only the text of a formula both have (the rest of a cell is no position). Bands the
+        // copy shares with the local model (the heal shares the same ones with the confirmed
+        // model) are passed over without a look.
+        let moved_text = |a: &gridcraft_model::Cell, b: &gridcraft_model::Cell| match (&a.formula, &b.formula) {
+            (Some(x), Some(y)) => !(x.text != y.text && x.array == y.array),
+            _ => true,
+        };
         for si in 0..d.wb.sheets.len() {
             let id = d.wb.sheets[si].sync_id;
             let Some(sc) = scratch.wb.sheets.iter().find(|x| x.sync_id == id && id != FALLBACK) else { continue };
-            let fix: Vec<(CellRef, Arc<gridcraft_model::Formula>)> = d.wb.sheets[si]
-                .cells
-                .iter()
+            let here = &d.wb.sheets[si].cells;
+            let fix: Vec<(CellRef, Arc<gridcraft_model::Formula>)> = here
+                .diff_with(&sc.cells, &moved_text)
+                .into_iter()
+                .filter_map(|c| here.get(c).map(|x| (c, x)))
                 .filter_map(|(c, x)| {
                     let (a, b) = (x.formula.as_ref()?, sc.cells.get(c)?.formula.as_ref()?);
                     (a.text != b.text && a.array == b.array).then(|| (c, b.clone()))
