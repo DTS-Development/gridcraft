@@ -747,7 +747,8 @@ mod tests {
         assert_eq!(l.id_at(2), Some(id(5)));
         assert_eq!(l.rank(id(3)), Some((2, false)));
         assert_eq!(l.rank(id(5)), Some((2, true)));
-        assert_eq!(l.run_count(), 3);
+        // (The lines left at the end have ids of their own: a run of their own.)
+        assert_eq!(l.run_count(), 4);
     }
 
     #[test]
