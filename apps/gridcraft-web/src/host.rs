@@ -34,7 +34,9 @@
 //!   `collab-resync { reason }`, `collab-blob-out { hash, b64 }` (before the change naming it), `collab-need-blob { hash }`.
 //!   `request-bytes` with `save` then answers with the workbook the server confirmed (values calculated) and
 //!   `collab: { rev, meta }`, after a `collab-meta { meta }`; with `snapshot: true` (the server's own copy) the
-//!   unsaved-changes state stays as it was, else the workbook counts as saved. With `local: true` (as wordcraft's)
+//!   unsaved-changes state stays as it was (a view-only page gives it too: it holds the confirmed workbook as
+//!   any other), else the workbook counts as saved once it is handed over. Without syncing, `snapshot: true`
+//!   is only read, like `check`. With `local: true` (as wordcraft's)
 //!   it is the workbook as shown, my unconfirmed edits included (to keep them when simultaneous editing stopped):
 //!   only read, like `check`, the saved state stays, and a view-only page gives it too. Both flags at once fails
 //!   with `invalid-argument`.
@@ -309,8 +311,8 @@ impl Bridge {
                     }
                     let sent = message(&fields).is_some_and(|m| self.parent.post_message_with_transfer(&m, &self.origin, &js_sys::Array::of1(&buffer)).is_ok());
                     // Handed over for storing: it counts as saved under that name (see `sync`); the
-                    // server's own copy (`snapshot`) does not.
-                    if sent && purpose == "save" && !local && !(collab.is_some() && snapshot) {
+                    // server's own copy (`snapshot`) and the copy as shown (`local`) do not.
+                    if sent && purpose == "save" && !local && !snapshot {
                         self.saved.borrow_mut().push(name);
                     }
                     sent

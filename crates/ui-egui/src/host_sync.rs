@@ -798,10 +798,10 @@ impl SheetApp {
     }
 
     /// A save the host asked for while syncing: the confirmed workbook (values calculated) and the
-    /// `meta` stored beside it, with its revision. The server's own request (`snapshot`) leaves the
-    /// unsaved-changes state alone; the user's save counts the workbook as saved. `None` when the
-    /// workbook is not syncing.
-    pub fn sync_save(&mut self, snapshot: bool) -> Option<Result<(String, Vec<u8>, Json, u64), String>> {
+    /// `meta` stored beside it, with its revision. The unsaved-changes state is left alone: the
+    /// bridge counts the user's save as saved once it is handed over (the server's own request,
+    /// `snapshot`, never). `None` when the workbook is not syncing.
+    pub fn sync_save(&mut self) -> Option<Result<(String, Vec<u8>, Json, u64), String>> {
         let d = self.sync_doc_mut()?;
         let (mut wb, meta, rev) = d.sync_snapshot()?;
         // The confirmed model keeps no values: the saved copy has them, as Save writes them.
@@ -812,9 +812,6 @@ impl SheetApp {
             let bytes = gridcraft_engine::io::save_bytes(&wb, "x.xlsx").map_err(|e| e.to_string())?;
             Ok((format!("{stem}.xlsx"), bytes, meta, rev))
         })();
-        if made.is_ok() && !snapshot {
-            d.saved = d.wb.clone();
-        }
         Some(made)
     }
 
@@ -1123,7 +1120,7 @@ mod tests {
         a.pump_sync();
         set(&mut a, "A3", "unconfirmed");
         assert!(a.session.active().unwrap().is_dirty());
-        let (name, bytes, meta, rev) = a.sync_save(true).expect("syncing").expect("a snapshot");
+        let (name, bytes, meta, rev) = a.sync_save().expect("syncing").expect("a snapshot");
         assert_eq!((name.as_str(), rev), ("Book.xlsx", 1));
         assert!(meta.is_object() && meta.get("sheets").is_some(), "{meta}");
         assert!(a.session.active().unwrap().is_dirty(), "the server's snapshot is no save");
@@ -1131,8 +1128,8 @@ mod tests {
         let text = |c: &str| gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], CellRef::parse(c).unwrap());
         assert_eq!(text("A2"), "42", "formulas carry their values");
         assert_eq!(text("A3"), "", "only confirmed edits are saved");
-        a.sync_save(false).expect("syncing").expect("a save");
-        assert!(!a.session.active().unwrap().is_dirty(), "the user's save counts as saved");
+        a.sync_save().expect("syncing").expect("a save");
+        assert!(a.session.active().unwrap().is_dirty(), "counted as saved by the bridge once handed over");
     }
 
     /// The host's `local` copy (when simultaneous editing stopped) is the workbook as shown, my
@@ -1150,7 +1147,7 @@ mod tests {
         let (wb, _) = gridcraft_engine::io::open_bytes(&name, &bytes).unwrap();
         let text = |c: &str| gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], CellRef::parse(c).unwrap());
         assert_eq!((text("A1").as_str(), text("A2").as_str()), ("confirmed", "unconfirmed"));
-        let (_, confirmed, _, _) = a.sync_save(true).unwrap().unwrap();
+        let (_, confirmed, _, _) = a.sync_save().unwrap().unwrap();
         let (wb, _) = gridcraft_engine::io::open_bytes(&name, &confirmed).unwrap();
         assert_eq!(gridcraft_engine::display::cell_text(&wb, &wb.sheets[0], CellRef::parse("A2").unwrap()), "", "the confirmed copy has not got it");
     }
@@ -1164,7 +1161,7 @@ mod tests {
         let m = sent(&mut a, "collab-changed").remove(0);
         a.host_sync.inbox.push_back(apply(1, &m, true));
         a.pump_sync();
-        let (_, bytes, meta, rev) = a.sync_save(true).unwrap().unwrap();
+        let (_, bytes, meta, rev) = a.sync_save().unwrap().unwrap();
         let mut c = page();
         host_open(&mut c, &bytes, true, false);
         c.host_sync.inbox.push_back(state(rev, false, Some(&meta)));
@@ -1344,7 +1341,7 @@ mod tests {
         v.pump_sync();
         assert_eq!(shown(&v, "A1"), "seen");
         assert!(v.host_sync.outbox.is_empty());
-        let (_, _, _, rev) = v.sync_save(true).unwrap().unwrap();
+        let (_, _, _, rev) = v.sync_save().unwrap().unwrap();
         assert_eq!(rev, 1);
     }
 
@@ -1410,7 +1407,7 @@ mod tests {
         set(&mut a, "A2", "typed meanwhile");
         assert!(sent(&mut a, "collab-changed").is_empty() && sent(&mut a, "collab-resync").is_empty(), "nothing goes out");
         assert_eq!(shown(&a, "A2"), "typed meanwhile", "typing goes on");
-        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        let (_, bytes, meta, rev) = b.sync_save().unwrap().unwrap();
         a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
         a.pump_sync();
         assert!(a.host_sync.reset_pending.is_some(), "the reset waits for the reload");
@@ -1446,7 +1443,7 @@ mod tests {
         let theirs = sent(&mut b, "collab-changed").remove(0);
         b.host_sync.inbox.push_back(apply(1, &theirs, true));
         b.pump_sync();
-        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        let (_, bytes, meta, rev) = b.sync_save().unwrap().unwrap();
         a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
         host_open(&mut a, &bytes, true, false);
         a.host_sync.inbox.push_back(ids(200_000));
@@ -1475,7 +1472,7 @@ mod tests {
         a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": first["seq"], "region": "doc", "reason": "invalid" }));
         a.pump_sync();
         assert_eq!(sent(&mut a, "collab-resync").len(), 1);
-        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        let (_, bytes, meta, rev) = b.sync_save().unwrap().unwrap();
         a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
         host_open(&mut a, &bytes, true, false);
         a.host_sync.inbox.push_back(ids(200_000));
@@ -1505,7 +1502,7 @@ mod tests {
         a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
         a.pump_sync();
         sent(&mut a, "collab-changed");
-        let (_, bytes, meta, rev) = b.sync_save(true).unwrap().unwrap();
+        let (_, bytes, meta, rev) = b.sync_save().unwrap().unwrap();
         a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
         host_open(&mut a, &bytes, true, true);
         assert_eq!(shown(&a, "A1"), "");

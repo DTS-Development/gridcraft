@@ -121,19 +121,21 @@ impl HostSave {
 /// The active workbook as .xlsx and the name Save gives it. `save` first takes in a cell still
 /// being edited and the view (as Save does); `check` and `preview` leave the app untouched but
 /// still count that cell. While syncing, `save` is the workbook the server confirmed, with its
-/// `(meta, rev)`: nothing of the app is touched (see [`gridcraft_ui_egui::SheetApp::sync_save`]). `local` is read
+/// `(meta, rev)`: nothing of the app is touched (see [`gridcraft_ui_egui::SheetApp::sync_save`]); the
+/// bridge counts it as saved once handed over. `local`, and `snapshot` without syncing, are read
 /// as `check` is: the workbook as shown.
 pub fn workbook_bytes(app: &mut gridcraft_ui_egui::SheetApp, purpose: &str, kind: HostSave) -> Result<(String, Vec<u8>, Option<(serde_json::Value, u64)>), String> {
     if app.session.active().is_none() {
         return Err("not-ready".into());
     }
-    let purpose = if kind == HostSave::Local { "check" } else { purpose };
+    let only_read = kind == HostSave::Local || (kind == HostSave::Snapshot && !app.host_sync.on());
+    let purpose = if only_read { "check" } else { purpose };
     let snapshot = kind == HostSave::Snapshot;
     if purpose == "save" && app.host_sync.on() {
         if !snapshot && app.host_sync.watching() {
             return Err("read-only".into());
         }
-        return match app.sync_save(snapshot) {
+        return match app.sync_save() {
             Some(made) => made.map(|(name, bytes, meta, rev)| (name, bytes, Some((meta, rev)))),
             None => Err("not-ready".into()),
         };
@@ -471,6 +473,24 @@ mod tests {
         assert!(view.host_sync.watching());
         assert_eq!(workbook_bytes(&mut view, "save", HostSave::User).unwrap_err(), "read-only");
         assert!(workbook_bytes(&mut view, "save", HostSave::Local).is_ok_and(|(_, _, collab)| collab.is_none()));
+    }
+
+    /// `snapshot` on a page that does not sync is only read (as wordcraft's): the cell being
+    /// edited and the unsaved-changes state stay, and a read-only page gives it too (review 12-04
+    /// core B W3).
+    #[test]
+    fn a_snapshot_without_syncing_is_only_read() {
+        let mut s = gridcraft_engine::Session::new();
+        s.new_workbook();
+        let mut app = gridcraft_ui_egui::SheetApp::new(s, Default::default());
+        app.run("cell.set", serde_json::json!({ "cell": "A1", "input": "mine" })).unwrap();
+        assert!(app.session.active().unwrap().is_dirty());
+        let (name, bytes, collab) = workbook_bytes(&mut app, "save", HostSave::Snapshot).unwrap();
+        assert_eq!((a1(&name, &bytes).as_str(), collab.is_none()), ("mine", true));
+        assert!(app.session.active().unwrap().is_dirty(), "no save");
+        app.session.active_mut().unwrap().view.read_only = true;
+        assert!(workbook_bytes(&mut app, "save", HostSave::Snapshot).is_ok());
+        assert_eq!(workbook_bytes(&mut app, "save", HostSave::User).unwrap_err(), "read-only");
     }
 
     #[test]
