@@ -796,11 +796,11 @@ fn lease_fits(from: u64, count: u64) -> bool {
 
 // ------------------------------------------------------------------ wire conversion
 
-/// Sheet names (lower case) to room ids.
+/// Sheet names (ASCII lower case, as the workbook matches them) to room ids.
 pub(crate) type Ids = HashMap<String, SheetId>;
 
 fn ids_of(wb: &Workbook) -> Ids {
-    wb.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.name.to_lowercase(), s.sync_id)).collect()
+    wb.sheets.iter().filter(|s| s.sync_id != 0 && s.sync_id != FALLBACK).map(|s| (s.name.to_ascii_lowercase(), s.sync_id)).collect()
 }
 
 pub(crate) fn map_sheet_names(e: gridcraft_formula::Expr, f: &dyn Fn(&str) -> Option<String>) -> gridcraft_formula::Expr {
@@ -833,7 +833,7 @@ pub(crate) fn to_wire_text(text: &str, ids: &Ids) -> String {
     let Ok(e) = gridcraft_formula::parse(text) else { return text.to_string() };
     let changed = std::cell::Cell::new(false);
     let e = map_sheet_names(e, &|n| {
-        ids.get(&n.to_lowercase()).map(|id| {
+        ids.get(&n.to_ascii_lowercase()).map(|id| {
             changed.set(true);
             host_name(*id)
         })
@@ -953,7 +953,7 @@ fn diff_sheet(old: &Workbook, old_ids: &Ids, o: &Sheet, new: &Workbook, new_ids:
     if !fresh.is_empty() {
         for (at, c) in sh.cells.iter() {
             let Some(f) = &c.formula else { continue };
-            let lower = f.text.to_lowercase();
+            let lower = f.text.to_ascii_lowercase();
             if !fresh.iter().any(|n| lower.contains(n.as_str())) || items.iter().any(|x| (x.0, x.1) == (at.row, at.col)) {
                 continue;
             }

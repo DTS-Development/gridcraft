@@ -122,7 +122,7 @@ impl Room {
         // No two sheets have one name, confirmed or not (formulas find sheets by name).
         let d = self.clients[i].doc();
         for wb in [Some(d.wb.clone()), d.sync_confirmed_shape()].into_iter().flatten() {
-            let mut names: Vec<String> = wb.sheets.iter().map(|x| x.name.to_lowercase()).collect();
+            let mut names: Vec<String> = wb.sheets.iter().map(|x| x.name.to_ascii_lowercase()).collect();
             names.sort();
             assert!(names.windows(2).all(|w| w[0] != w[1]), "c{i}: two sheets of one name: {names:?}");
         }
@@ -4403,3 +4403,26 @@ fn an_edit_larger_than_a_batch_goes_in_several() {
     assert_eq!(value_at(&mut room, 1, "A1"), "1");
 }
 
+/// Sheet names that differ in a non-ASCII letter's case are two sheets to the workbook (it
+/// matches names by ASCII case) and so to the formulas that travel: each names its own sheet
+/// (review 12-04 core B S7).
+#[test]
+fn sheet_names_differing_in_non_ascii_case_stay_two_sheets() {
+    let mut room = Room::new(2);
+    let c = &mut room.clients[0].s;
+    c.execute("sheet.rename", json!({"sheet": 0, "name": "Über"})).expect("rename");
+    c.execute("home.insertSheet", json!({"before": 0})).expect("insert");
+    c.execute("sheet.rename", json!({"sheet": 0, "name": "über"})).expect("rename");
+    c.execute("sheet.activate", json!({"sheet": 1})).expect("activate");
+    c.execute("cell.set", json!({ "cell": "B1", "input": "='über'!A1+1" })).expect("formula");
+    room.settle();
+    let text = |room: &mut Room, i: usize| {
+        let d = room.clients[i].doc();
+        let sh = d.wb.sheets.iter().find(|s| s.name == "Über").expect("sheet");
+        sh.cells.get(CellRef::parse("B1").expect("cell")).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone())
+    };
+    let mine = text(&mut room, 0);
+    assert!(mine.as_deref().is_some_and(|t| t.contains("über")), "{mine:?}");
+    assert_eq!(text(&mut room, 1), mine, "names the other sheet");
+    assert_converged(&mut room, 0);
+}
