@@ -59,6 +59,7 @@ use crate::DocState;
 use crate::sync_anchor::{self, Anchors};
 use crate::sync_ids::{self, LineIds, PENDING, Stamp};
 use crate::sync_obj::{self, Keys, ObjEdit, ObjKind};
+use crate::sync_pack as pack;
 
 /// A sheet's identity in the room.
 pub type SheetId = u64;
@@ -677,15 +678,18 @@ struct Meta {
     v: u32,
     sheets: Vec<SheetId>,
     lids: Vec<(SheetId, bool, LineIds)>,
-    keys: Vec<(SheetId, ObjKind, Vec<u64>)>,
-    ids: Vec<(SheetId, ObjKind, Vec<u64>)>,
-    recs: Vec<(SheetId, ObjKind, u64, sync_anchor::Rec)>,
-    order: Vec<(SheetId, ObjKind, Vec<u64>)>,
+    /// Packed ([`pack::Ids`], [`pack::Recs`], [`pack::Texts`]; the starting keys told by their place).
+    keys: Vec<(SheetId, ObjKind, String)>,
+    ids: Vec<(SheetId, ObjKind, String)>,
+    /// The anchors of each list's objects.
+    recs: Vec<(SheetId, ObjKind, String)>,
+    order: Vec<(SheetId, ObjKind, String)>,
     /// The stacking keys of the charts, pictures and shapes, in list order (the file has none).
-    zs: Vec<(SheetId, ObjKind, Vec<String>)>,
+    zs: Vec<(SheetId, ObjKind, String)>,
 }
 
-/// The meta's form: 2 has the line ids packed ([`LineIds::pack`]).
+/// The meta's form: 2 has the line ids, object ids and anchors packed ([`LineIds::pack`],
+/// [`pack`]).
 const META_VERSION: u64 = 2;
 
 fn kind_rank(k: ObjKind) -> usize {
@@ -2535,8 +2539,16 @@ impl DocState {
             .map(|((s, r), l)| (*s, *r, l.clone()))
             .collect();
         lids.sort_by_key(|x| (x.0, x.1));
+        // The starting keys of a list are looked for up to twice as far as it is long.
+        let mut upto: HashMap<(SheetId, ObjKind), usize> = HashMap::new();
+        for (sk, n) in st.ckeys.iter().chain(&st.canchors.order).map(|(sk, l)| (*sk, l.len())).chain(st.canchors.recs.keys().map(|rk| ((rk.0, rk.1), 1))) {
+            *upto.entry(sk).or_default() += n;
+        }
+        let starts: HashMap<(SheetId, ObjKind), pack::Start> =
+            upto.into_iter().filter(|(sk, _)| live(sk.0)).map(|(sk, n)| (sk, pack::Start::new(sk.0, sk.1, 2 * n + 64))).collect();
         let by_kind = |m: &HashMap<(SheetId, ObjKind), Vec<u64>>| {
-            let mut v: Vec<(SheetId, ObjKind, Vec<u64>)> = m.iter().filter(|((s, _), _)| live(*s)).map(|((s, k), l)| (*s, *k, l.clone())).collect();
+            let mut v: Vec<(SheetId, ObjKind, String)> =
+                m.iter().filter(|((s, _), _)| live(*s)).map(|(sk, l)| (sk.0, sk.1, pack::Ids(l.clone()).pack(starts.get(sk)))).collect();
             v.sort_by_key(|x| (x.0, kind_rank(x.1)));
             v
         };
@@ -2545,20 +2557,21 @@ impl DocState {
             for kind in sync_obj::ALL.into_iter().filter(|k| k.has_id()) {
                 let items = kind.items(sh);
                 if !items.is_empty() {
-                    ids.push((sh.sync_id, kind, items.iter().map(|i| i.get("id").and_then(Json::as_u64).unwrap_or(0)).collect()));
+                    let l = pack::Ids(items.iter().map(|i| i.get("id").and_then(Json::as_u64).unwrap_or(0)).collect());
+                    ids.push((sh.sync_id, kind, l.pack(None)));
                     if kind.stacked() {
-                        zs.push((
-                            sh.sync_id,
-                            kind,
-                            items.iter().map(|i| i.get("z").and_then(Json::as_str).unwrap_or_default().to_string()).collect(),
-                        ));
+                        let z = pack::Texts(items.iter().map(|i| i.get("z").and_then(Json::as_str).unwrap_or_default().to_string()).collect());
+                        zs.push((sh.sync_id, kind, z.pack()));
                     }
                 }
             }
         }
-        let mut recs: Vec<(SheetId, ObjKind, u64, sync_anchor::Rec)> =
-            st.canchors.recs.iter().filter(|(rk, _)| live(rk.0)).map(|(rk, r)| (rk.0, rk.1, rk.2, r.clone())).collect();
-        recs.sort_by_key(|x| (x.0, kind_rank(x.1), x.2));
+        let mut groups: HashMap<(SheetId, ObjKind), pack::Recs> = HashMap::new();
+        for (rk, r) in st.canchors.recs.iter().filter(|(rk, _)| live(rk.0)) {
+            groups.entry((rk.0, rk.1)).or_default().0.push((rk.2, r.clone()));
+        }
+        let mut recs: Vec<(SheetId, ObjKind, String)> = groups.iter().map(|(sk, g)| (sk.0, sk.1, g.pack(starts.get(sk)))).collect();
+        recs.sort_by_key(|x| (x.0, kind_rank(x.1)));
         let meta = Meta {
             v: META_VERSION as u32,
             sheets: wb.sheets.iter().map(|x| x.sync_id).collect(),
@@ -2590,7 +2603,20 @@ impl DocState {
         }
         let clean = !self.is_dirty();
         let wb = Arc::make_mut(&mut self.wb);
-        for (s, kind, ids) in &m.ids {
+        // (Reading a list needs only its sheet and kind: the starting keys are worked out again.)
+        let unpack = |l: &[(SheetId, ObjKind, String)]| -> Result<Vec<((SheetId, ObjKind), Vec<u64>)>, String> {
+            l.iter().map(|(s, k, t)| Ok(((*s, *k), pack::Ids::unpack(t, Some(&pack::Start::new(*s, *k, 0)))?.0))).collect()
+        };
+        let keys: Keys = unpack(&m.keys).map_err(|e| format!("sync meta: {e}"))?.into_iter().collect();
+        let order = unpack(&m.order).map_err(|e| format!("sync meta: {e}"))?;
+        let ids = unpack(&m.ids).map_err(|e| format!("sync meta: {e}"))?;
+        let mut recs = HashMap::new();
+        for (s, k, t) in &m.recs {
+            for (key, r) in pack::Recs::unpack(t, Some(&pack::Start::new(*s, *k, 0))).map_err(|e| format!("sync meta: {e}"))?.0 {
+                recs.insert((*s, *k, key), r);
+            }
+        }
+        for ((s, kind), ids) in &ids {
             let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: an object on no sheet")?;
             let mut items = kind.items(&wb.sheets[si]);
             if items.len() != ids.len() {
@@ -2607,6 +2633,7 @@ impl DocState {
         // differ from the room's.
         let mut zs_seen = HashSet::new();
         for (s, kind, zs) in &m.zs {
+            let zs = pack::Texts::unpack(zs).map_err(|e| format!("sync meta: {e}"))?.0;
             let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: stacking keys on no sheet")?;
             let mut items = kind.items(&wb.sheets[si]);
             if !kind.stacked() || items.len() != zs.len() || !zs.iter().all(|z| crate::sync_frac::is_key(z)) {
@@ -2615,7 +2642,7 @@ impl DocState {
             if !zs_seen.insert((*s, *kind)) {
                 return Err(format!("sync meta: {kind:?} stacking keys twice"));
             }
-            for (it, z) in items.iter_mut().zip(zs) {
+            for (it, z) in items.iter_mut().zip(&zs) {
                 it["z"] = Json::from(z.as_str());
             }
             if let Some(sh) = wb.sheet_mut(si) {
@@ -2633,11 +2660,7 @@ impl DocState {
         }
         self.sync_enable(&m.sheets, lease, rev, last_seq)?;
         let lids: Lids = m.lids.into_iter().map(|(s, r, l)| ((s, r), l)).collect();
-        let keys: Keys = m.keys.into_iter().map(|(s, k, l)| ((s, k), l)).collect();
-        let an = Anchors {
-            recs: m.recs.into_iter().map(|(s, k, key, r)| ((s, k, key), r)).collect(),
-            order: m.order.into_iter().map(|(s, k, l)| ((s, k), l)).collect(),
-        };
+        let an = Anchors { recs, order: order.into_iter().collect() };
         // Every list has its keys, and the anchors put the objects where the file has them.
         let mut fits = self.wb.sheets.iter().all(|sh| {
             sync_obj::ALL.into_iter().all(|kind| kind.items(sh).len() == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))

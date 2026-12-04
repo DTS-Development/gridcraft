@@ -28,6 +28,7 @@ pub mod sync_check;
 mod sync_frac;
 mod sync_ids;
 mod sync_obj;
+mod sync_pack;
 mod sync_xform;
 pub mod tables;
 

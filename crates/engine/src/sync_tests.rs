@@ -967,11 +967,14 @@ fn a_meta_without_stacking_keys_or_with_wrong_ones_is_turned_down() {
     let mut gone = m.clone();
     gone.as_object_mut().expect("object").remove("zs");
     assert!(join(&gone).is_err(), "no zs");
-    let first = |m: &mut serde_json::Value| m["zs"][0][2].as_array_mut().expect("keys").clone();
-    let keys = first(&mut m.clone());
-    for bad in [json!(keys[..2]), json!(["0001i", "0001i0", "0002i"]), json!([keys[1], keys[0], keys[2]])] {
+    use crate::sync_pack::Texts;
+    let keys = Texts::unpack(m["zs"][0][2].as_str().expect("packed")).expect("keys").0;
+    let packed = |l: &[&String]| Texts(l.iter().map(|k| k.to_string()).collect()).pack();
+    let not_keys = Texts(vec!["0001i".into(), "0001i0".into(), "0002i".into()]).pack();
+    let cut = m["zs"][0][2].as_str().expect("packed")[..4].to_string();
+    for bad in [packed(&[&keys[0], &keys[1]]), not_keys, packed(&[&keys[1], &keys[0], &keys[2]]), cut, "[]".to_string()] {
         let mut x = m.clone();
-        x["zs"][0][2] = bad.clone();
+        x["zs"][0][2] = json!(bad);
         assert!(join(&x).is_err(), "{bad}");
     }
 }
@@ -1558,11 +1561,16 @@ fn big_sheet_timing() {
             let d = room.clients[0].doc();
             let runs = d.sync_line_ids().expect("ids").0.get(&(1, true)).map_or(0, |l| l.run_count());
             // What one who comes in now receives besides the file, and one working out of the merges.
-            let meta = d.sync_snapshot().map_or(0, |x| x.1.len());
+            let text = d.sync_snapshot().map(|x| x.1).unwrap_or_default();
+            let meta = text.len();
+            // How much of it each part takes (KB).
+            let parts: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let part = |k: &str| parts.get(k).map_or(0, |v| v.to_string().len() / 1024);
+            let parts = format!("lids {} recs {} keys {} order {}", part("lids"), part("recs"), part("keys"), part("order"));
             let from = t.elapsed();
             d.sync_settle_merges();
             let settle = t.elapsed() - from;
-            laps.push(format!("{}: {lap:?} ({runs} runs, meta {} KB, settle {settle:?})", k - 99, meta / 1024));
+            laps.push(format!("{}: {lap:?} ({runs} runs, meta {} KB [{parts}], settle {settle:?})", k - 99, meta / 1024));
             lap = std::time::Duration::ZERO;
         }
     }

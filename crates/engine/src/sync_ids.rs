@@ -98,46 +98,7 @@ impl TryFrom<String> for LineIds {
 /// The packed form's version (the first byte).
 const PACKED: u8 = 1;
 
-fn put_var(out: &mut Vec<u8>, mut x: u64) {
-    while x >= 0x80 {
-        out.push((x as u8) | 0x80);
-        x >>= 7;
-    }
-    out.push(x as u8);
-}
-
-/// A difference that may go either way, small either way.
-fn put_diff(out: &mut Vec<u8>, a: u64, b: u64) {
-    let d = a.wrapping_sub(b) as i64;
-    put_var(out, ((d << 1) ^ (d >> 63)) as u64);
-}
-
-/// Reads the packed form back, refusing anything that is not one.
-struct Reader<'a>(&'a [u8]);
-
-impl Reader<'_> {
-    fn byte(&mut self) -> Result<u8, String> {
-        let (&b, rest) = self.0.split_first().ok_or("line ids: cut short")?;
-        self.0 = rest;
-        Ok(b)
-    }
-    fn var(&mut self) -> Result<u64, String> {
-        let mut x = 0u64;
-        for shift in (0..64).step_by(7) {
-            let b = self.byte()?;
-            x |= u64::from(b & 0x7f) << shift;
-            if b < 0x80 {
-                return Ok(x);
-            }
-        }
-        Err("line ids: a number too long".into())
-    }
-    fn diff(&mut self, b: u64) -> Result<u64, String> {
-        let z = self.var()?;
-        let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
-        Ok(b.wrapping_add(d as u64))
-    }
-}
+use crate::sync_pack::{Reader, put_diff, put_var};
 
 impl PartialEq for LineIds {
     fn eq(&self, o: &Self) -> bool {
@@ -220,22 +181,21 @@ impl LineIds {
     /// The list [`Self::pack`] gave (an error for anything else, the form saved before included).
     pub fn unpack(text: &str) -> Result<Self, String> {
         let bytes = crate::io::base64_decode(text).ok_or("line ids: not base64")?;
-        let mut rd = Reader(&bytes);
+        let mut rd = Reader::new(&bytes);
         if rd.byte()? != PACKED {
             return Err("line ids: an unknown form".into());
         }
         let tail = rd.var()?;
         let nby = rd.var()?;
         // (Every number takes a byte at least: a count above what is left is no list.)
-        let room = |rd: &Reader, n: u64| if n > rd.0.len() as u64 { Err("line ids: cut short".to_string()) } else { Ok(n as usize) };
-        let mut by = Vec::with_capacity(room(&rd, nby)?);
+        let mut by = Vec::with_capacity(rd.room(nby)?);
         let mut last = 0u64;
         for _ in 0..nby {
             last = last.checked_add(rd.var()?).ok_or("line ids: an author out of range")?;
             by.push(last);
         }
         let nruns = rd.var()?;
-        let mut runs = Vec::with_capacity(room(&rd, nruns)?);
+        let mut runs = Vec::with_capacity(rd.room(nruns)?);
         let stamp = |rd: &mut Reader| -> Result<Stamp, String> {
             let b = *by.get(rd.var()? as usize).ok_or("line ids: an unknown author")?;
             let n = rd.var()?;
@@ -257,14 +217,14 @@ impl LineIds {
             let mut also = Vec::new();
             if flags & 32 != 0 {
                 let k = rd.var()?;
-                for _ in 0..room(&rd, k)? {
+                for _ in 0..rd.room(k)? {
                     also.push(stamp(&mut rd)?);
                 }
             }
             runs.push(Run { id, len, alive: flags & 1 != 0, ins, death, also });
             next = id.wrapping_add(u64::from(len));
         }
-        if !rd.0.is_empty() {
+        if !rd.done() {
             return Err("line ids: more after the list".into());
         }
         let mut l = LineIds { runs, tail, idx: Index::default() };
