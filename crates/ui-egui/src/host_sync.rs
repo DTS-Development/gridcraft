@@ -258,8 +258,20 @@ impl SheetApp {
     /// without it nothing is synced.
     fn sync_opened(&mut self, sync: bool, uid: Option<u64>) {
         let reset = self.host_sync.reset_pending.take();
-        let hs = std::mem::take(&mut self.host_sync);
-        // The messages, the open results and the picture bytes outlive the open.
+        let mut hs = std::mem::take(&mut self.host_sync);
+        // The messages, the open results and the picture bytes outlive the open. Only the bytes the
+        // waiting messages name are kept: the opened workbook has the others' pictures in it, and
+        // they would stay twice for the whole session (another change naming one fetches it again).
+        let named: HashSet<&str> = hs
+            .inbox
+            .iter()
+            .filter_map(|m| m.get("changes").and_then(Json::as_array))
+            .flatten()
+            .filter_map(|c| c.pointer("/data/blobs").and_then(Json::as_array))
+            .flatten()
+            .filter_map(Json::as_str)
+            .collect();
+        hs.blobs.retain(|h, _| named.contains(h.as_str()));
         self.host_sync = HostSync {
             inbox: hs.inbox,
             outbox: hs.outbox,
