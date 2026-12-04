@@ -152,7 +152,8 @@ impl SheetApp {
         let mut i = 0;
         let mut end = end;
         while i < end {
-            let t = hs.inbox[i]["type"].as_str().unwrap_or("").to_string();
+            // (Looked at without a copy: this runs every frame over what waits.)
+            let t = hs.inbox[i]["type"].as_str().unwrap_or("");
             let ids = t == "gridcraft:collab-ids" && hs.lease_out;
             if t != "gridcraft:collab-blob" && t != "gridcraft:collab-blob-missing" && !ids {
                 i += 1;
@@ -160,6 +161,7 @@ impl SheetApp {
             }
             let m = hs.inbox.remove(i).unwrap_or_default();
             end -= 1;
+            let t = m["type"].as_str().unwrap_or("");
             if t == "gridcraft:collab-ids" {
                 // (Only the answer to a lease asked for: a first one waits behind its sync state.)
                 if self.host_sync.on() {
