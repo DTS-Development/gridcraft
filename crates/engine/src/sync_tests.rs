@@ -980,6 +980,54 @@ fn a_meta_without_stacking_keys_or_with_wrong_ones_is_turned_down() {
     }
 }
 
+/// A meta comes from whoever saved: a chart series field past the four a series has, ids past
+/// the leases or a sheet twice are turned down with an error (not a panic), and the lease asked
+/// for does not climb past what the server gives.
+#[test]
+fn a_meta_with_values_out_of_range_is_turned_down() {
+    let (mut room, _) = three_charts();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let join = |m: &serde_json::Value| {
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb.clone(), None, "t".into()));
+        s.active_mut().expect("doc").sync_join(&m.to_string(), (900_000, 1000), rev, 0)
+    };
+    let m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    assert!(join(&m).is_ok());
+    let chart = m["recs"].as_array().expect("recs").iter().position(|r| r[1] == "Chart").expect("a chart's anchor");
+    // The lists are packed: each is read, changed and packed again (the starting keys by their place).
+    use crate::sync_pack::{Ids, Recs, Start};
+    let start = |e: &serde_json::Value| {
+        Start::new(e[0].as_u64().expect("sheet"), serde_json::from_value(e[1].clone()).expect("kind"), 0)
+    };
+    let recs = |f: &dyn Fn(&mut crate::sync_anchor::Rec)| {
+        let mut x = m.clone();
+        let st = start(&x["recs"][chart]);
+        let mut r = Recs::unpack(x["recs"][chart][2].as_str().expect("packed"), Some(&st)).expect("recs");
+        f(&mut r.0[0].1);
+        x["recs"][chart][2] = json!(r.pack(Some(&st)));
+        x
+    };
+    let x = recs(&|r| {
+        r.series = vec![crate::sync_anchor::Slot { series: 0, field: 99, part: [[0, 0], [0, 0]], meta: 0 }];
+    });
+    assert!(join(&x).is_err(), "a series field past the four");
+    let x = recs(&|r| r.float = Some((f32::INFINITY, 0.0, true)));
+    assert!(join(&x).is_err(), "an offset that is not a number");
+    let mut x = m.clone();
+    x["sheets"][0] = json!(i64::MAX);
+    assert!(join(&x).is_err(), "a sheet id past the leases");
+    let top = DocState::sync_max_id(Some(&x.to_string()), 1);
+    assert!(top < crate::sync_check::MAX_ID, "the lease asked for: {top}");
+    let mut x = m.clone();
+    let st = start(&x["keys"][0]);
+    let mut keys = Ids::unpack(x["keys"][0][2].as_str().expect("packed"), Some(&st)).expect("keys");
+    keys.0[0] = 1u64 << 50;
+    x["keys"][0][2] = json!(keys.pack(Some(&st)));
+    assert!(join(&x).is_err(), "a key past the leases");
+    assert!(DocState::sync_max_id(Some(&x.to_string()), 1) < crate::sync_check::MAX_ID);
+}
+
 #[test]
 fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
     let mut room = Room::new(2);
@@ -4425,4 +4473,29 @@ fn sheet_names_differing_in_non_ascii_case_stay_two_sheets() {
     assert!(mine.as_deref().is_some_and(|t| t.contains("über")), "{mine:?}");
     assert_eq!(text(&mut room, 1), mine, "names the other sheet");
     assert_converged(&mut room, 0);
+}
+
+/// Taking back my line edit on a sheet someone protected since is refused as the line commands
+/// are (core review S8): the lines and cells stay as they are for everyone.
+#[test]
+fn undoing_my_line_edit_on_a_sheet_protected_since_is_refused() {
+    for insert in [true, false] {
+        let mut room = Room::new(2);
+        set(&mut room, 0, "J2", 1.0);
+        set(&mut room, 0, "J5", 2.0);
+        room.settle();
+        let cmd = if insert { "home.insertRows" } else { "home.deleteRows" };
+        room.clients[0].s.execute(cmd, json!({"rows": "2:3"})).expect("lines");
+        room.settle();
+        room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+        room.settle();
+        let before = (value_at(&mut room, 0, "J2"), value_at(&mut room, 0, "J5"));
+        let r = room.clients[0].s.execute("edit.undo", json!({}));
+        assert!(r.is_err(), "insert {insert}: the undo went through");
+        room.settle();
+        assert_converged(&mut room, 0);
+        for i in 0..2 {
+            assert_eq!((value_at(&mut room, i, "J2"), value_at(&mut room, i, "J5")), before, "insert {insert} c{i}");
+        }
+    }
 }

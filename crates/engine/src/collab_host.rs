@@ -169,7 +169,9 @@ impl DocState {
     pub fn sync_max_id(meta: Option<&str>, sheets: usize) -> u64 {
         let Some(m) = meta.and_then(|m| serde_json::from_str::<Json>(m).ok()) else { return sheets as u64 };
         let list = |k: &str| m.get(k).and_then(Json::as_array).cloned().unwrap_or_default();
-        let num = |v: Option<&Json>| v.and_then(Json::as_u64).unwrap_or(0);
+        // (An id past the ones leases give is no id: the meta is turned down when joined, and
+        // asking for a lease above it would only be refused again and again.)
+        let num = |v: Option<&Json>| v.and_then(Json::as_u64).filter(|v| *v < crate::sync_check::MAX_ID).unwrap_or(0);
         let mut top = list("sheets").iter().map(|v| num(Some(v))).max().unwrap_or(0).max(sheets as u64);
         // Object keys: the ones with the top bit are worked out from the sheet, not leased.
         for e in list("keys").iter().chain(list("order").iter()) {
@@ -177,7 +179,7 @@ impl DocState {
             let start = crate::sync_pack::Start::new(0, crate::sync_obj::ObjKind::Merge, 0);
             let ids = e.get(2).and_then(Json::as_str).and_then(|t| crate::sync_pack::Ids::unpack(t, Some(&start)).ok()).unwrap_or_default();
             for k in ids.0 {
-                if k >> 63 == 0 {
+                if k >> 63 == 0 && k < crate::sync_check::MAX_ID {
                     top = top.max(k);
                 }
             }
@@ -186,7 +188,7 @@ impl DocState {
         // in and deleted it with their own count.
         for e in list("lids") {
             if let Some(l) = e.get(2).and_then(Json::as_str).and_then(|t| LineIds::unpack(t).ok()) {
-                top = top.max(l.top_leased());
+                top = top.max(Some(l.top_leased()).filter(|v| *v < crate::sync_check::MAX_ID).unwrap_or(0));
             }
         }
         top

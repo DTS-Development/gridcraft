@@ -1373,17 +1373,18 @@ pub(crate) fn paint_quadrant(
         let prims = gridcraft_chart::render_sparkline(sp.kind, &vals, [col[0], col[1], col[2], 255], sp.markers, rect.width(), rect.height());
         crate::chartview::paint_prims(p, rect.min, &prims, 1.0);
     }
-    // Filter buttons.
+    // Filter buttons (of the columns in view only: a range from elsewhere may be any width).
+    let shown = |r: &RangeRef| r.start.col.max(range.start.col)..=r.end.col.min(range.end.col);
     let mut buttons: Vec<(CellRef, bool)> = Vec::new();
     if let Some(af) = &sh.autofilter {
-        for col in af.range.start.col..=af.range.end.col {
+        for col in shown(&af.range) {
             let active = af.criteria.iter().any(|(o, _)| af.range.start.col + o == col);
             buttons.push((CellRef::new(af.range.start.row, col), active));
         }
     }
     for tb in &sh.tables {
         if tb.filter_button && tb.header_row {
-            for col in tb.range.start.col..=tb.range.end.col {
+            for col in shown(&tb.range) {
                 buttons.push((CellRef::new(tb.range.start.row, col), false));
             }
         }

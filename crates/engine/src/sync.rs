@@ -138,7 +138,7 @@ impl SheetProp {
             SheetProp::Protection(_) => 13,
         }
     }
-    fn read(sh: &Sheet) -> Vec<SheetProp> {
+    pub(crate) fn read(sh: &Sheet) -> Vec<SheetProp> {
         vec![
             SheetProp::Name(sh.name.clone()),
             SheetProp::Freeze(sh.freeze),
@@ -692,6 +692,47 @@ struct Meta {
     order: Vec<(SheetId, ObjKind, String)>,
     /// The stacking keys of the charts, pictures and shapes, in list order (the file has none).
     zs: Vec<(SheetId, ObjKind, String)>,
+}
+
+/// What a saved copy's meta may hold, read alone (it comes from whoever saved it): ids below
+/// [`crate::sync_check::MAX_ID`] (object keys worked out from the sheet have the top bit), each sheet
+/// once, anchors whose series fields are ones a chart has and whose offsets are numbers. Checked
+/// before the meta touches the workbook, on the lists unpacked (`lists`: the keys, ids and order).
+fn check_meta(m: &Meta, lists: &[&[((SheetId, ObjKind), Vec<u64>)]], recs: &[(SheetId, ObjKind, u64, &sync_anchor::Rec)]) -> Result<(), String> {
+    use crate::sync_check::{MAX_ID, MAX_RANGES};
+    let sheet = |s: SheetId| if s == FALLBACK || (s != 0 && s < MAX_ID) { Ok(()) } else { Err(format!("bad sheet id {s}")) };
+    let key = |k: u64| if k >> 63 == 1 || k < MAX_ID { Ok(()) } else { Err(format!("bad object key {k}")) };
+    let mut seen = HashSet::new();
+    for s in &m.sheets {
+        sheet(*s)?;
+        if !seen.insert(*s) {
+            return Err(format!("sheet {s} twice"));
+        }
+    }
+    for (s, _, l) in &m.lids {
+        sheet(*s)?;
+        if l.top_leased() >= MAX_ID {
+            return Err("line ids of a lease out of range".into());
+        }
+    }
+    for ((s, _), list) in lists.iter().flat_map(|l| l.iter()) {
+        sheet(*s)?;
+        list.iter().try_for_each(|k| key(*k))?;
+    }
+    for (s, _, k, r) in recs {
+        sheet(*s)?;
+        key(*k)?;
+        if r.parts.len() > MAX_RANGES || r.series.len() > 4 * MAX_RANGES {
+            return Err("an object anchor with too many ranges".into());
+        }
+        if r.series.iter().any(|x| x.field >= sync_anchor::SERIES_FIELDS.len() || x.series >= MAX_RANGES) {
+            return Err("a chart series reference out of range".into());
+        }
+        if r.float.is_some_and(|(dx, dy, _)| !dx.is_finite() || !dy.is_finite()) {
+            return Err("a floating object's offset that is not a number".into());
+        }
+    }
+    m.zs.iter().try_for_each(|(s, _, _)| sheet(*s))
 }
 
 /// The meta's form: 2 has the line ids, object ids and anchors packed ([`LineIds::pack`],
@@ -2654,24 +2695,36 @@ impl DocState {
             return Err(format!("sync meta: version {v}"));
         }
         let m: Meta = serde_json::from_value(m).map_err(|e| format!("sync meta: {e}"))?;
+        // (Reading a list needs only its sheet and kind: the starting keys are worked out again.)
+        // Everything is unpacked and checked before the workbook is touched.
+        let unpack = |l: &[(SheetId, ObjKind, String)]| -> Result<Vec<((SheetId, ObjKind), Vec<u64>)>, String> {
+            l.iter().map(|(s, k, t)| Ok(((*s, *k), pack::Ids::unpack(t, Some(&pack::Start::new(*s, *k, 0)))?.0))).collect()
+        };
+        let keys = unpack(&m.keys).map_err(|e| format!("sync meta: {e}"))?;
+        let order = unpack(&m.order).map_err(|e| format!("sync meta: {e}"))?;
+        let ids = unpack(&m.ids).map_err(|e| format!("sync meta: {e}"))?;
+        let mut rec_list = Vec::new();
+        for (s, k, t) in &m.recs {
+            for (key, r) in pack::Recs::unpack(t, Some(&pack::Start::new(*s, *k, 0))).map_err(|e| format!("sync meta: {e}"))?.0 {
+                rec_list.push((*s, *k, key, r));
+            }
+        }
+        let zs_lists = m
+            .zs
+            .iter()
+            .map(|(s, k, t)| Ok((*s, *k, pack::Texts::unpack(t)?.0)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| format!("sync meta: {e}"))?;
+        let rec_refs: Vec<_> = rec_list.iter().map(|(s, k, key, r)| (*s, *k, *key, r)).collect();
+        check_meta(&m, &[&keys, &ids, &order], &rec_refs).map_err(|e| format!("sync meta: {e}"))?;
+        drop(rec_refs);
+        let keys: Keys = keys.into_iter().collect();
+        let recs: HashMap<_, _> = rec_list.into_iter().map(|(s, k, key, r)| ((s, k, key), r)).collect();
         if m.sheets.len() != self.wb.sheets.len() {
             return Err(format!("sync meta: {} sheets for {}", m.sheets.len(), self.wb.sheets.len()));
         }
         let clean = !self.is_dirty();
         let wb = Arc::make_mut(&mut self.wb);
-        // (Reading a list needs only its sheet and kind: the starting keys are worked out again.)
-        let unpack = |l: &[(SheetId, ObjKind, String)]| -> Result<Vec<((SheetId, ObjKind), Vec<u64>)>, String> {
-            l.iter().map(|(s, k, t)| Ok(((*s, *k), pack::Ids::unpack(t, Some(&pack::Start::new(*s, *k, 0)))?.0))).collect()
-        };
-        let keys: Keys = unpack(&m.keys).map_err(|e| format!("sync meta: {e}"))?.into_iter().collect();
-        let order = unpack(&m.order).map_err(|e| format!("sync meta: {e}"))?;
-        let ids = unpack(&m.ids).map_err(|e| format!("sync meta: {e}"))?;
-        let mut recs = HashMap::new();
-        for (s, k, t) in &m.recs {
-            for (key, r) in pack::Recs::unpack(t, Some(&pack::Start::new(*s, *k, 0))).map_err(|e| format!("sync meta: {e}"))?.0 {
-                recs.insert((*s, *k, key), r);
-            }
-        }
         for ((s, kind), ids) in &ids {
             let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: an object on no sheet")?;
             let mut items = kind.items(&wb.sheets[si]);
@@ -2688,8 +2741,7 @@ impl DocState {
         // Every stacked list has its keys from the meta: keys made here from the order would
         // differ from the room's.
         let mut zs_seen = HashSet::new();
-        for (s, kind, zs) in &m.zs {
-            let zs = pack::Texts::unpack(zs).map_err(|e| format!("sync meta: {e}"))?.0;
+        for (s, kind, zs) in &zs_lists {
             let si = m.sheets.iter().position(|x| x == s).ok_or("sync meta: stacking keys on no sheet")?;
             let mut items = kind.items(&wb.sheets[si]);
             if !kind.stacked() || items.len() != zs.len() || !zs.iter().all(|z| crate::sync_frac::is_key(z)) {
@@ -2698,7 +2750,7 @@ impl DocState {
             if !zs_seen.insert((*s, *kind)) {
                 return Err(format!("sync meta: {kind:?} stacking keys twice"));
             }
-            for (it, z) in items.iter_mut().zip(&zs) {
+            for (it, z) in items.iter_mut().zip(zs) {
                 it["z"] = Json::from(z.as_str());
             }
             if let Some(sh) = wb.sheet_mut(si) {

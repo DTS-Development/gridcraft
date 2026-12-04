@@ -564,12 +564,14 @@ impl SheetApp {
     /// Takes in a `collab-apply`; `false` when it waits for picture bytes (asked for).
     fn apply_changes(&mut self, m: &Json) -> bool {
         let Some(changes) = m.get("changes").and_then(Json::as_array) else { return true };
-        // Pictures this page has not seen: asked for, and the message waits for them.
+        // Pictures this page has not seen: asked for, and the message waits for them. (Only what
+        // a hash looks like: anything else names no bytes, and its picture comes without them.)
         let missing: Vec<String> = changes
             .iter()
             .filter_map(|c| c.pointer("/data/blobs").and_then(Json::as_array))
             .flatten()
             .filter_map(Json::as_str)
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
             .filter(|h| !self.host_sync.blobs.contains_key(*h))
             .map(str::to_string)
             .collect();
@@ -598,12 +600,25 @@ impl SheetApp {
                 restore_blobs(&mut v, &self.host_sync.blobs);
                 v
             });
-            let ops = ops.and_then(|v| serde_json::from_value::<Vec<Op>>(v).ok());
             // (Without its base a change would be moved over every one before it.)
             let base = c.get("baseRev").and_then(Json::as_u64);
-            let (Some(rev), Some(ops), Some(base)) = (rev, ops, base) else {
+            let (Some(rev), Some(base)) = (rev, base) else {
                 self.resync("a change from the host could not be read");
                 return true;
+            };
+            // A change with an op this page cannot read is taken in with none, as one that fails
+            // the checks is (every editor reads it the same way, so the room stays in step):
+            // catching up would read the same change again and again.
+            let ops = match ops.map(serde_json::from_value::<Vec<Op>>) {
+                Some(Ok(ops)) => ops,
+                Some(Err(e)) => {
+                    log::warn!("sync: an edit ordered {rev} could not be read and was turned down: {e}");
+                    Vec::new()
+                }
+                None => {
+                    log::warn!("sync: an edit ordered {rev} came without its ops and was turned down");
+                    Vec::new()
+                }
             };
             entries.push(Entry { rev, base, own: c.get("own").and_then(Json::as_bool) == Some(true), ops });
         }
@@ -1062,6 +1077,48 @@ mod tests {
         assert_eq!(rev_of(&a), 2);
         assert_eq!(*a.session.active().unwrap().wb, *before, "the workbook is as it was");
         assert!(sent(&mut a, "collab-resync").is_empty());
+    }
+
+    /// A change with an op this page cannot read (a number past u32, a kind it does not know) is
+    /// taken in with no ops, as one that fails the checks: no resync (which would read it again
+    /// and again), the revision moves on and the next change is taken in.
+    #[test]
+    fn a_change_that_cannot_be_read_is_taken_with_no_ops() {
+        let mut a = joined(1000);
+        for (rev, ops) in
+            [(1, json!([{ "k": "Cells", "s": 1, "items": [[4_294_967_296u64, 0, null]] }])), (2, json!([{ "k": "Nothing" }])), (3, json!("no list"))]
+        {
+            a.host_sync
+                .inbox
+                .push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": rev, "baseRev": rev - 1, "data": { "ops": ops } }] }));
+            a.pump_sync();
+            assert_eq!(rev_of(&a), rev);
+        }
+        assert!(sent(&mut a, "collab-resync").is_empty());
+        let mut b = joined(100_000);
+        set(&mut b, "B1", "theirs");
+        let theirs = sent(&mut b, "collab-changed").remove(0);
+        let mut next = apply(4, &theirs, false);
+        next["changes"][0]["baseRev"] = json!(3);
+        a.host_sync.inbox.push_back(next);
+        a.pump_sync();
+        assert_eq!(rev_of(&a), 4);
+        assert_eq!(shown(&a, "B1"), "theirs");
+        assert!(sent(&mut a, "collab-resync").is_empty());
+    }
+
+    /// Only what looks like a picture's hash is asked for: anything else names no bytes.
+    #[test]
+    fn only_picture_hashes_are_asked_for() {
+        let mut a = joined(1000);
+        let good = "ab".repeat(32);
+        let blobs = json!(["x", "../etc", "AB".repeat(32), "a".repeat(65), good]);
+        a.host_sync
+            .inbox
+            .push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "data": { "ops": [], "blobs": blobs } }] }));
+        a.pump_sync();
+        let asked: Vec<Json> = sent(&mut a, "collab-need-blob").into_iter().map(|m| m["hash"].clone()).collect();
+        assert_eq!(asked, vec![json!(good)]);
     }
 
     /// A batch refused as `stale` goes out again at once from the current revision, with no

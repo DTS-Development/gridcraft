@@ -51,8 +51,9 @@ fn table_put_over((item, mine, ends): TablePut, (theirs_item, theirs, theirs_end
         .map(|(end, f, src)| range(src, end, f));
     if let Some(r) = item.get_mut("range") {
         for ((end, f), v) in [("start", "row"), ("end", "row"), ("start", "col"), ("end", "col")].into_iter().zip(merged) {
-            if let (Some(e), Some(v)) = (r.get_mut(end), v) {
-                e[f] = v;
+            // (An end that is no object is left: indexing it would panic.)
+            if let (Some(e), Some(v)) = (r.get_mut(end).and_then(serde_json::Value::as_object_mut), v) {
+                e.insert(f.to_string(), v);
             }
         }
     }
@@ -792,6 +793,17 @@ fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::lines_over_lines;
+
+    /// A table change whose range ends are no objects (it fails the checks, but the transform
+    /// must not panic on it either) moved over my change of the columns.
+    #[test]
+    fn a_table_range_of_the_wrong_form_does_not_panic_the_transform() {
+        let bad = serde_json::json!({"range": {"start": 1, "end": 1}});
+        let mine = serde_json::json!({"range": {"start": {"row": 0, "col": 0}, "end": {"row": 4, "col": 2}}, "columns": ["a", "b", "c"]});
+        let (range, columns) = (vec!["range".to_string()], vec!["columns".to_string()]);
+        let got = super::table_put_over((&bad, &range, &Vec::new()), (&mine, &columns, &Vec::new()), true);
+        assert!(got.is_some());
+    }
 
     /// Two changes of one table at once that write its rows, its columns or both: in either order
     /// of the server, both clients end with the same table, and its column list fits its span
