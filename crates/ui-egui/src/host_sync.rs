@@ -599,11 +599,12 @@ impl SheetApp {
                 v
             });
             let ops = ops.and_then(|v| serde_json::from_value::<Vec<Op>>(v).ok());
-            let (Some(rev), Some(ops)) = (rev, ops) else {
+            // (Without its base a change would be moved over every one before it.)
+            let base = c.get("baseRev").and_then(Json::as_u64);
+            let (Some(rev), Some(ops), Some(base)) = (rev, ops, base) else {
                 self.resync("a change from the host could not be read");
                 return true;
             };
-            let base = c.get("baseRev").and_then(Json::as_u64).unwrap_or(0);
             entries.push(Entry { rev, base, own: c.get("own").and_then(Json::as_bool) == Some(true), ops });
         }
         let own = entries.iter().any(|e| e.own);
