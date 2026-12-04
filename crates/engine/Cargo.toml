@@ -23,7 +23,7 @@ gridcraft-xlsx = { workspace = true }
 gridcraft-chart = { workspace = true }
 gridcraft-pdf = { workspace = true }
 # Shared with the other crafts: the ordered-stream client and the transform contract (git, pinned to a commit).
-craft-collab-ot = { git = "https://github.com/DTS-Development/craft-collab-ot.git", rev = "f045ec66084716e0f80e25ddc7ce9f662e4cf69a" }
+craft-collab-ot = { git = "https://github.com/DTS-Development/craft-collab-ot.git", rev = "3205d82ea74c8757dcdb96b0968fccf37ec2ef78" }
 image = { workspace = true }
 
 [dev-dependencies]
