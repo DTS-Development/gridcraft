@@ -1994,8 +1994,47 @@ fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64
                     step.inv.push(Op::Cells { s, items: vec![it] });
                 }
             }
+            // So with the other registers (row, column, sheet and workbook settings, names, cell
+            // styles): their write is what my undo puts back. (Objects are not: their properties
+            // are written one by one, a known limit.)
+            let mut theirs: HashMap<Reg, &Op> = HashMap::new();
+            for op in conf {
+                if let Some(r) = reg_of(op) {
+                    theirs.insert(r, op);
+                }
+            }
+            if !theirs.is_empty() {
+                for op in &mut step.inv {
+                    if let Some(t) = reg_of(op).and_then(|r| theirs.get(&r)) {
+                        *op = (*t).clone();
+                    }
+                }
+            }
         }
     }
+}
+
+/// A register an op writes whole (the last write wins).
+#[derive(PartialEq, Eq, Hash)]
+enum Reg {
+    Row(SheetId, u32),
+    Col(SheetId, u32),
+    Prop(SheetId, u8),
+    Name(SheetId, String),
+    Book(u8),
+    CellStyle(String),
+}
+
+fn reg_of(op: &Op) -> Option<Reg> {
+    Some(match op {
+        Op::Row { s, i, .. } => Reg::Row(*s, *i),
+        Op::Col { s, i, .. } => Reg::Col(*s, *i),
+        Op::Prop { s, p } => Reg::Prop(*s, p.slot()),
+        Op::Name { scope, key, .. } => Reg::Name(*scope, key.clone()),
+        Op::Book { p } => Reg::Book(p.slot()),
+        Op::CellStyle { key, .. } => Reg::CellStyle(key.clone()),
+        _ => return None,
+    })
 }
 
 fn cells_of(op: &Op) -> Vec<(SheetId, u32, u32)> {

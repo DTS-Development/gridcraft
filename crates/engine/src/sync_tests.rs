@@ -4325,3 +4325,29 @@ fn a_command_that_failed_part_way_leaves_no_step_behind() {
     assert_eq!(undo_names, vec!["Set Values".to_string()]);
     assert!(redo_names.is_empty(), "{redo_names:?}");
 }
+
+/// Their row height and name, ordered before my unconfirmed writes of the same: my undo leaves
+/// theirs, as it does a cell (review 12-04 core A W1).
+#[test]
+fn undo_after_their_setting_ordered_before_mine_leaves_theirs() {
+    let mut room = Room::new(2);
+    let define = |room: &mut Room, i: usize, f: &str| {
+        room.clients[i].s.execute("formulas.defineName", json!({"name": "Rate", "refersTo": f})).expect("name");
+    };
+    room.clients[0].s.execute("home.rowHeight", json!({"rows": "3:3", "height": 40})).expect("height");
+    define(&mut room, 0, "=1");
+    room.clients[1].s.execute("home.rowHeight", json!({"rows": "3:3", "height": 60})).expect("height");
+    define(&mut room, 1, "=2");
+    room.flush(1);
+    room.flush(0);
+    room.settle();
+    undo(&mut room, 0);
+    undo(&mut room, 0);
+    room.settle();
+    for i in 0..2 {
+        let wb = &room.clients[i].doc().wb;
+        assert!((wb.sheets[0].row_height(2) - 60.0).abs() < 0.5, "client {i}: their height stays");
+        assert_eq!(wb.names.iter().find(|n| n.name == "Rate").map(|n| n.formula.as_str()), Some("2"), "client {i}: their name stays");
+    }
+    assert_converged(&mut room, 0);
+}
