@@ -4351,3 +4351,18 @@ fn undo_after_their_setting_ordered_before_mine_leaves_theirs() {
     }
     assert_converged(&mut room, 0);
 }
+
+/// Ids leased past what the others take are turned down: an edit made with them would be dropped
+/// by everyone (review 12-04 core A S4).
+#[test]
+fn a_lease_past_the_largest_id_is_turned_down() {
+    let max = crate::sync_check::MAX_ID;
+    let mut room = Room::new(1);
+    let d = room.clients[0].doc();
+    assert!(!d.sync_lease(max - 10, 100));
+    assert!(d.sync_lease(max - 100, 100));
+    let mut s = Session::new();
+    s.add_document(DocState::new(Workbook::new(), None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    assert!(d.sync_enable(&[7], (max, 1), 0, 0).is_err());
+}

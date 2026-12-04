@@ -782,6 +782,12 @@ impl Lease {
     }
 }
 
+/// Whether a leased range stays below [`crate::sync_check::MAX_ID`]: the others drop an op naming an id
+/// past it, so an edit made with one would be lost to everyone.
+fn lease_fits(from: u64, count: u64) -> bool {
+    from.checked_add(count).is_some_and(|end| end <= crate::sync_check::MAX_ID)
+}
+
 // ------------------------------------------------------------------ wire conversion
 
 /// Sheet names (lower case) to room ids.
@@ -2495,6 +2501,9 @@ impl DocState {
         if ids.len() != self.wb.sheets.len() || ids.contains(&0) {
             return Err(format!("sheet id count mismatch: {} ids for {} sheets", ids.len(), self.wb.sheets.len()));
         }
+        if !lease_fits(lease.0, lease.1) {
+            return Err(format!("sync: ids leased past {}", crate::sync_check::MAX_ID));
+        }
         let clean = !self.is_dirty();
         let wb = Arc::make_mut(&mut self.wb);
         for (sh, id) in wb.sheets.iter_mut().zip(ids) {
@@ -2746,7 +2755,7 @@ impl DocState {
     /// Ids leased by the host (`collabIdLease` → `ids(from, count)`) for after the ones in use.
     /// Turned down (false) when the range starts at or below the ids already handed out or leased.
     pub fn sync_lease(&mut self, from: u64, count: u64) -> bool {
-        self.sync.as_mut().is_some_and(|st| st.next_id.add(from, count))
+        lease_fits(from, count) && self.sync.as_mut().is_some_and(|st| st.next_id.add(from, count))
     }
 
     /// How many leased ids are left: the host asks for more before they run out.
