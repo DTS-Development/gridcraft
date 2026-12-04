@@ -3093,6 +3093,14 @@ impl DocState {
         st.hist.pop();
     }
 
+    /// The workbook as the cell and setting ops of an undo step would leave it (what its
+    /// protection check looks at, see [`crate::cmd::sync_run_inverse`]).
+    pub(crate) fn sync_inverse_preview(&self, ops: &[Op]) -> Workbook {
+        let mut wb = (*self.wb).clone();
+        apply_registers(&mut wb, ops, &mut Touched::default());
+        wb
+    }
+
     /// Applies ops of an undo step that are not line edits (see [`Self::sync_undo_take`]).
     pub(crate) fn sync_apply_inverse(&mut self, ops: &[Op]) {
         let Some(st) = self.sync.take() else { return };

@@ -401,6 +401,12 @@ pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Resu
     while i < ops.len() {
         let Op::Lines { s: sid, rows, at, count, insert, holes, .. } = &ops[i] else {
             let end = ops[i..].iter().position(|o| matches!(o, Op::Lines { .. })).map_or(ops.len(), |n| i + n);
+            // (Not a commit either: a sheet someone protected since keeps its cells as the cell
+            // commands would.)
+            let d = s.doc()?;
+            let after = d.sync_inverse_preview(&ops[i..end]);
+            check_protection(&d.wb, &after, &d.unlocked_ranges)?;
+            check_format_protection(&d.wb, &after)?;
             s.doc_mut()?.sync_apply_inverse(&ops[i..end]);
             i = end;
             continue;
@@ -429,6 +435,24 @@ pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Resu
         }
         // What follows is in the places after these lines.
         s.doc_mut()?.sync_collect();
+    }
+    Ok(())
+}
+
+/// Whether formats changed on a sheet protected against formatting cells (before and after the
+/// change); [`check_protection`] covers the content.
+fn check_format_protection(old: &gridcraft_model::Workbook, new: &gridcraft_model::Workbook) -> Result<()> {
+    for sh in &old.sheets {
+        if sh.protection.as_ref().is_none_or(|pr| pr.format_cells) {
+            continue;
+        }
+        let Some(after) = new.sheet_index(&sh.name).and_then(|i| new.sheets.get(i)) else { continue };
+        if Arc::ptr_eq(sh, after) || after.protection.as_ref().is_none_or(|pr| pr.format_cells) {
+            continue;
+        }
+        if sh.cells.diff(&after.cells).into_iter().any(|c| old.styles.get(sh.style_id(c)) != new.styles.get(after.style_id(c))) {
+            return Err(EngineError::Other(PROTECTED.into()));
+        }
     }
     Ok(())
 }
