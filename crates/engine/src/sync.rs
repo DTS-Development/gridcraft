@@ -435,6 +435,9 @@ pub struct SyncState {
     pub(crate) canchors: Anchors,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
+    /// The (limit, revision, my edit count) the held-back check last looked at (see
+    /// [`DocState::sync_take_local`]); `None` when a batch was taken back.
+    pub(crate) old_looked: Option<(u64, u64, u64)>,
     /// Since the last idle moment, sheets were added, moved or renamed or names changed: the
     /// values are worked out again at the next one.
     names_moved: bool,
@@ -964,6 +967,45 @@ fn cell_same(a_wb: &Workbook, a_ids: &Ids, a: &Cell, b_wb: &Workbook, b_ids: &Id
     };
     // Style ids mean something only inside their own table: compare what they resolve to.
     content && a_wb.styles.get(a.style) == b_wb.styles.get(b.style)
+}
+
+/// The two models take each op apart, so a band one edit touched stays a copy of its own on each
+/// side (and the local one has values): the heal's diff then compares it on every entry, and after
+/// a line edit that is every band below it (100k rows: tens of ms an entry). Where a confirmed band
+/// holds the same cells as the local one it takes the local one (values and all: the confirmed
+/// model's values are worked out again whenever they are read), so the next diff skips it.
+/// Same here is stricter than `cell_same`: the same style id and formula text, not only the same
+/// meaning, so the confirmed model keeps what its own table and names say.
+fn share_same_bands(confirmed: &mut Arc<Workbook>, local: &Arc<Workbook>) {
+    for si in 0..confirmed.sheets.len() {
+        let id = confirmed.sheets[si].sync_id;
+        if id == FALLBACK {
+            continue;
+        }
+        let Some(lsh) = local.sheets.iter().find(|x| x.sync_id == id) else { continue };
+        let csh = &confirmed.sheets[si];
+        if Arc::ptr_eq(csh, lsh) || !csh.cells.differs_by_pointer(&lsh.cells) {
+            continue;
+        }
+        let (cstyles, lstyles) = (&confirmed.styles, &local.styles);
+        let same = |a: &Cell, b: &Cell| {
+            a.style == b.style
+                && cstyles.get(a.style) == lstyles.get(b.style)
+                && match (&a.formula, &b.formula) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y) || (x.text == y.text && x.array == y.array),
+                    (None, None) => a.value == b.value,
+                    _ => false,
+                }
+        };
+        // (Checked before the copy-on-write: nothing to take leaves the sheet as it is.)
+        let mut probe = csh.cells.clone();
+        if probe.adopt_same(&lsh.cells, &same) == 0 {
+            continue;
+        }
+        if let Some(sh) = Arc::make_mut(confirmed).sheet_mut(si) {
+            sh.cells = probe;
+        }
+    }
 }
 
 /// The tables of each sheet and their ranges (what structured references point at).
@@ -1690,13 +1732,21 @@ fn replay_positions(d: &mut DocState, st: &mut SyncState, incoming: &[Op], moved
         }
     }
     if formulas {
-        // Only the text of a formula both have (the rest of a cell is no position).
+        // Only the text of a formula both have (the rest of a cell is no position). Bands the
+        // copy shares with the local model (the heal shares the same ones with the confirmed
+        // model) are passed over without a look.
+        let moved_text = |a: &gridcraft_model::Cell, b: &gridcraft_model::Cell| match (&a.formula, &b.formula) {
+            (Some(x), Some(y)) => !(x.text != y.text && x.array == y.array),
+            _ => true,
+        };
         for si in 0..d.wb.sheets.len() {
             let id = d.wb.sheets[si].sync_id;
             let Some(sc) = scratch.wb.sheets.iter().find(|x| x.sync_id == id && id != FALLBACK) else { continue };
-            let fix: Vec<(CellRef, Arc<gridcraft_model::Formula>)> = d.wb.sheets[si]
-                .cells
-                .iter()
+            let here = &d.wb.sheets[si].cells;
+            let fix: Vec<(CellRef, Arc<gridcraft_model::Formula>)> = here
+                .diff_with(&sc.cells, &moved_text)
+                .into_iter()
+                .filter_map(|c| here.get(c).map(|x| (c, x)))
                 .filter_map(|(c, x)| {
                     let (a, b) = (x.formula.as_ref()?, sc.cells.get(c)?.formula.as_ref()?);
                     (a.text != b.text && a.array == b.array).then(|| (c, b.clone()))
@@ -2041,10 +2091,26 @@ fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
 /// (`confirmed`, the edit as ordered; none when my unconfirmed edits move lines).
 fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64) {
     let mut cur = local.to_vec();
+    // The cells `cur` writes when it writes cells only (else `None`): a step of cell writes none of
+    // which is on them is left as it is, and so is `cur` (the transform would copy both whole,
+    // for every step, on every entry received).
+    let cells_only = |cur: &[Op]| -> Option<HashSet<(SheetId, u32, u32)>> {
+        cur.iter().all(|o| matches!(o, Op::Cells { .. })).then(|| cur.iter().flat_map(cells_of).collect())
+    };
+    let mut written = cells_only(&cur);
     for step in stack.iter_mut().rev() {
-        let (inv, next) = craft_collab_ot::core::transform_seq(&step.inv, &cur, true);
-        step.inv = inv;
-        cur = next;
+        let apart = written.as_ref().is_some_and(|w| {
+            step.inv.iter().all(|o| match o {
+                Op::Cells { s, items } => items.iter().all(|(r, c, _)| !w.contains(&(*s, *r, *c))),
+                _ => false,
+            })
+        });
+        if !apart {
+            let (inv, next) = craft_collab_ot::core::transform_seq(&step.inv, &cur, true);
+            step.inv = inv;
+            cur = next;
+            written = cells_only(&cur);
+        }
         if step.edit > acked
             && let Some(conf) = confirmed
         {
@@ -2336,12 +2402,12 @@ pub(crate) fn apply_to_doc(
                     // Not the tables' columns after a delete with holes: the command put the
                     // standing columns in again as new ones, while they keep their own names.
                     let columns = held > 0 && !*rows && kind == ObjKind::Table;
-                    if (columns || tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() != kept.len()))
+                    if (columns || tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.count(sh) != kept.len()))
                         && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si)
                     {
                         kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
                     }
-                    if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
+                    if d.wb.sheets.get(si).is_some_and(|sh| kind.count(sh) == kept.len()) {
                         keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
                     }
                 }
@@ -2556,9 +2622,13 @@ fn heal_object_keys(kind: ObjKind, why: &[String]) -> Vec<String> {
     out
 }
 
-fn note_heal(list: &mut Vec<String>, why: impl Into<String>) {
+/// Counts a heal; its text (made only in tests: an op list or an object with pictures can be large,
+/// and nothing reads it in use) is kept for the assertions.
+fn note_heal(list: &mut Vec<String>, why: impl FnOnce() -> String) {
     HEALS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    list.push(why.into());
+    if cfg!(test) {
+        list.push(why());
+    }
 }
 
 impl DocState {
@@ -2615,6 +2685,7 @@ impl DocState {
             canchors,
             keys,
             healed: Vec::new(),
+            old_looked: None,
             hist: Vec::new(),
             hist_redo: Vec::new(),
             last_inv: None,
@@ -2793,7 +2864,7 @@ impl DocState {
         let an = Anchors { recs, order: order.into_iter().collect() };
         // Every list has its keys, and the anchors put the objects where the file has them.
         let mut fits = self.wb.sheets.iter().all(|sh| {
-            sync_obj::ALL.into_iter().all(|kind| kind.items(sh).len() == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
+            sync_obj::ALL.into_iter().all(|kind| kind.count(sh) == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
         });
         let mut probe = self.wb.clone();
         let (mut pk, mut pa) = (keys.clone(), an.clone());
@@ -2885,10 +2956,16 @@ impl DocState {
         }
         // What goes out next is based at my revision now: held back so long that a line it names
         // may be gone from the others' lists, it can only go by a resync (which lays it again).
+        // (Looked at again only when the revision or my edits changed, or my batch was taken
+        // back: this runs every frame, and the unconfirmed edits are copied to be looked at.)
         let limit = st.client.rev().saturating_sub(st.gc_window);
-        if limit > 0 && st.client.resend().is_none() && st.client.pending().iter().any(|op| too_old(op, &st.lids, limit)) {
-            st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
-            return Vec::new();
+        let looked = (limit, st.client.rev(), st.edits);
+        if limit > 0 && st.old_looked != Some(looked) {
+            st.old_looked = Some(looked);
+            if st.client.resend().is_none() && st.client.pending().iter().any(|op| too_old(op, &st.lids, limit)) {
+                st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
+                return Vec::new();
+            }
         }
         let (most, bytes) = st.send_cap;
         if most == 0 {
@@ -3006,7 +3083,7 @@ impl DocState {
                     st.keys.insert((s, kind), done.into_iter().map(|(k, _)| k).collect());
                     continue;
                 }
-                let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
+                let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.count(sh));
                 if now == v.len() {
                     st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
                 }
@@ -3398,10 +3475,11 @@ impl DocState {
         let mut changed = false;
         let mut list_touched = false;
         for entry in incoming {
+            // My unconfirmed edits before the entry and after (copied once each: a large paste
+            // waiting to be confirmed is many cells).
+            let before = st.client.pending();
             // My unconfirmed merges: the server may turn one down when it orders it.
-            let mine: Vec<(SheetId, u64)> = st
-                .client
-                .pending()
+            let mine: Vec<(SheetId, u64)> = before
                 .iter()
                 .filter_map(|o| {
                     if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = o { Some((*s, *key)) } else { None }
@@ -3421,7 +3499,8 @@ impl DocState {
             };
             // The sheets my unconfirmed edits move floating objects or the print area on (before
             // the entry is transformed over them: one it drops still moved them here).
-            let mut moved: Vec<(SheetId, u8)> = st.client.pending().iter().filter_map(position_sheet).collect();
+            let mut moved: Vec<(SheetId, u8)> = before.iter().filter_map(position_sheet).collect();
+            drop(before);
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {
@@ -3432,13 +3511,14 @@ impl DocState {
             if got.old {
                 continue;
             }
+            let pend = st.client.pending();
             if got.own {
                 // A batch that left part of my edits behind confirms them only with the last part.
                 if !st.split {
                     st.acked = st.sent;
                 }
             } else {
-                let lines = st.client.pending().iter().any(|o| matches!(o, Op::Lines { .. }));
+                let lines = pend.iter().any(|o| matches!(o, Op::Lines { .. }));
                 for redo in [false, true] {
                     let stack = if redo { &mut st.hist_redo } else { &mut st.hist };
                     rebase(stack, &got.local, (!lines).then_some(&got.confirmed[..]), st.acked);
@@ -3447,9 +3527,7 @@ impl DocState {
             let none = std::collections::HashSet::new();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
             apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.canchors), &mut gate, false, entry.rev);
-            let own: std::collections::HashSet<u64> = st
-                .client
-                .pending()
+            let own: std::collections::HashSet<u64> = pend
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
@@ -3474,7 +3552,7 @@ impl DocState {
                     let ck: Vec<u64> = match st.ckeys.get(&(s, kind)) {
                         Some(k) => k.clone(),
                         None => {
-                            let n = st.confirmed.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |c| kind.items(c).len());
+                            let n = st.confirmed.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |c| kind.count(c));
                             sync_obj::keys_for(&mut st.ckeys, s, kind, n).clone()
                         }
                     };
@@ -3504,7 +3582,6 @@ impl DocState {
             // The local id lists are the confirmed ones with my unconfirmed line edits put on them
             // (nothing else): the order of the dead lines is then the same on every client, and
             // the objects stand where the ids put them.
-            let pend = st.client.pending();
             // (With no line edit of mine on its way the replayed lists are the confirmed ones.)
             let replays = pend.iter().any(|o| matches!(o, Op::Lines { .. } | Op::SheetDelete { .. }));
             let differ = if replays {
@@ -3551,7 +3628,6 @@ impl DocState {
             // from its far corner) and the print area (a range of positions) come out of crossed
             // edits by the order they are applied in. Locally they are the confirmed ones with my
             // unconfirmed edits replayed on them (as the server will order them).
-            let pend = st.client.pending();
             moved.extend(pend.iter().filter_map(position_sheet));
             if replay_positions(self, &mut st, &got.confirmed, moved, stepped) {
                 changed = true;
@@ -3624,7 +3700,7 @@ impl DocState {
                         other => format!("ops {}", format!("{other:?}").split(' ').next().unwrap_or("?")),
                     });
                 }
-                note_heal(&mut st.healed, format!("ops {ops:?}"));
+                note_heal(&mut st.healed, || format!("ops {ops:?}"));
             }
             // The objects too: the ops alone make each list the server's. One that is not is
             // reported (the tests assert there is none) and left as it is: the person's view does
@@ -3651,16 +3727,19 @@ impl DocState {
                             let ck = st.ckeys.get(&(csh.sync_id, kind));
                             let pairs: Vec<(String, Option<&Json>, Option<&Json>)> = match (&local_keys, ck) {
                                 (Some(lk), Some(ck)) if lk.len() == l.len() && ck.len() == r.len() => {
+                                    // (Places by key: a list of many objects is not searched once per key.)
+                                    let place = |keys: &[u64]| -> HashMap<u64, usize> {
+                                        let mut m = HashMap::with_capacity(keys.len());
+                                        for (i, k) in keys.iter().enumerate() {
+                                            m.entry(*k).or_insert(i);
+                                        }
+                                        m
+                                    };
+                                    let (lp, cp) = (place(lk), place(ck));
                                     let mut all: Vec<u64> = lk.clone();
-                                    all.extend(ck.iter().filter(|k| !lk.contains(k)));
+                                    all.extend(ck.iter().filter(|k| !lp.contains_key(k)));
                                     all.iter()
-                                        .map(|k| {
-                                            (
-                                                format!("key{k}"),
-                                                lk.iter().position(|x| x == k).and_then(|i| l.get(i)),
-                                                ck.iter().position(|x| x == k).and_then(|i| r.get(i)),
-                                            )
-                                        })
+                                        .map(|k| (format!("key{k}"), lp.get(k).and_then(|i| l.get(*i)), cp.get(k).and_then(|i| r.get(*i))))
                                         .collect()
                                 }
                                 _ => (0..l.len().max(r.len())).map(|i| (i.to_string(), l.get(i), r.get(i))).collect(),
@@ -3709,16 +3788,15 @@ impl DocState {
                                 for k in heal_object_keys(kind, &why) {
                                     count_heal_kind(k);
                                 }
-                                note_heal(
-                                    &mut st.healed,
+                                note_heal(&mut st.healed, || {
                                     format!(
                                         "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
                                         csh.sync_id,
                                         self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
                                         st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
                                         why.join(" | ")
-                                    ),
-                                );
+                                    )
+                                });
                                 align = kind == ObjKind::Table && local_keys.is_some() && local_keys.as_ref() == st.ckeys.get(&(csh.sync_id, kind));
                             }
                         }
@@ -3744,10 +3822,11 @@ impl DocState {
                 crate::cmd::recalc_all(&mut self.calc, Arc::make_mut(&mut self.wb));
                 if before.is_some_and(|b| b != values(&self.wb)) {
                     count_heal_kind("values".into());
-                    note_heal(&mut st.healed, "values");
+                    note_heal(&mut st.healed, || "values".into());
                 }
                 changed = true;
             }
+            share_same_bands(&mut st.confirmed.wb, &self.wb);
         }
         if changed {
             // The workbook now has the remote content: the next diff starts from here.

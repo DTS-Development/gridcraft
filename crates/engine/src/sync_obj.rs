@@ -265,7 +265,7 @@ pub fn initial_key(sheet: SheetId, kind: ObjKind, index: usize) -> u64 {
 /// Gives the objects of `sh` their starting keys.
 pub fn assign_initial(keys: &mut Keys, sh: &Sheet) {
     for kind in ALL {
-        let n = kind.items(sh).len();
+        let n = kind.count(sh);
         if n > 0 {
             keys.insert((sh.sync_id, kind), (0..n).map(|i| initial_key(sh.sync_id, kind, i)).collect());
         }

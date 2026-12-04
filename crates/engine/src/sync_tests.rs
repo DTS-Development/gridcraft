@@ -1546,6 +1546,43 @@ fn big_sheet_timing() {
     room.deliver(0, usize::MAX);
     let confirm = t.elapsed();
     eprintln!("100k rows, 1000 merges: local insert {local:?}, remote insert {remote:?}, confirm round {confirm:?}");
+    // One who only watches, after the insert: the other's one-cell edits arrive one by one (and
+    // the sender's own come back confirmed), then 50 waiting ones in 50 calls (one a message, as
+    // the host takes them) and 50 in one call.
+    let (mut each, mut acks) = (Vec::new(), Vec::new());
+    for k in 0..50 {
+        room.clients[0].s.execute("range.setValues", json!({"range": format!("A{}", 1000 + 7 * k), "values": [[k]]})).expect("edit");
+        room.flush(0);
+        let from = t.elapsed();
+        room.deliver(1, usize::MAX);
+        each.push(t.elapsed() - from);
+        let from = t.elapsed();
+        room.deliver(0, usize::MAX);
+        acks.push(t.elapsed() - from);
+    }
+    each.sort();
+    acks.sort();
+    let waiting = |room: &mut Room, at: usize| {
+        for k in 0..50 {
+            room.clients[0].s.execute("range.setValues", json!({"range": format!("A{}", at + 7 * k), "values": [[k]]})).expect("edit");
+            room.flush(0);
+            room.deliver(0, usize::MAX);
+        }
+    };
+    waiting(&mut room, 2000);
+    let from = t.elapsed();
+    for _ in 0..50 {
+        room.deliver(1, 1);
+    }
+    let one_by_one = (t.elapsed() - from) / 50;
+    waiting(&mut room, 3000);
+    let from = t.elapsed();
+    room.deliver(1, usize::MAX);
+    let at_once = (t.elapsed() - from) / 50;
+    eprintln!(
+        "watching: a one-cell edit received {:?} (median) {:?} (most), own confirmed {:?} (median); 50 waiting: {one_by_one:?} each one a call, {at_once:?} each in one call",
+        each[25], each[49], acks[25]
+    );
     // Crossed inserts on the same sheet: the replay of my unconfirmed insert on the confirmed
     // model (positions, names and formulas) runs when the other one's arrives.
     room.clients[1].s.execute("home.insertRows", json!({"rows": "60:60"})).expect("insert");
@@ -1560,6 +1597,9 @@ fn big_sheet_timing() {
     room.deliver(1, usize::MAX);
     let crossed_back = t.elapsed() - from;
     eprintln!("crossed inserts: the other one's arriving {crossed:?}, both ordered back {crossed_back:?}");
+    if std::env::var("BIG_ONLY").is_ok() {
+        return;
+    }
     // A rename with 100 defined names: the names and every formula cell are compared as they travel.
     for k in 0..100 {
         room.clients[0].s.execute("formulas.defineName", json!({"name": format!("Name_{k}"), "refersTo": format!("=Sheet1!$A${}:$B${}", k + 1, k + 9)})).expect("name");

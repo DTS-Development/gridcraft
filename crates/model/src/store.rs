@@ -129,6 +129,30 @@ impl CellStore {
         }
         out
     }
+    /// Whether some band both stores hold is not shared by pointer (what [`Self::adopt_same`] may take).
+    pub fn differs_by_pointer(&self, other: &CellStore) -> bool {
+        other.bands.iter().any(|(k, b)| self.bands.get(k).is_some_and(|a| !Arc::ptr_eq(a, b)))
+    }
+    /// Takes `from`'s band wherever the two bands hold the same cells by `same` (and are not
+    /// shared yet), so the next [`Self::diff_with`] skips them by pointer. Returns how many bands
+    /// it took. Bands already shared cost nothing, so the cost follows what has drifted apart.
+    pub fn adopt_same(&mut self, from: &CellStore, same: &dyn Fn(&Cell, &Cell) -> bool) -> usize {
+        let mut took = 0;
+        for (k, theirs) in &from.bands {
+            let Some(mine) = self.bands.get_mut(k) else { continue };
+            if Arc::ptr_eq(mine, theirs) || mine.rows.len() != theirs.rows.len() {
+                continue;
+            }
+            let equal = mine.rows.iter().zip(&theirs.rows).all(|((ra, ca), (rb, cb))| {
+                ra == rb && ca.len() == cb.len() && ca.iter().zip(cb).all(|((ka, a), (kb, b))| ka == kb && same(a, b))
+            });
+            if equal {
+                *mine = theirs.clone();
+                took += 1;
+            }
+        }
+        took
+    }
     /// Smallest range containing every stored cell, `None` when empty.
     pub fn used_range(&self) -> Option<RangeRef> {
         let first_band = self.bands.values().next()?;
