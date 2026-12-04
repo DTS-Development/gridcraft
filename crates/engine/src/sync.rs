@@ -434,6 +434,9 @@ pub struct SyncState {
     pub(crate) canchors: Anchors,
     /// What the idle resync had to change (it should find nothing: tests check it).
     healed: Vec<String>,
+    /// The (limit, revision, my edit count) the held-back check last looked at (see
+    /// [`DocState::sync_take_local`]); `None` when a batch was taken back.
+    pub(crate) old_looked: Option<(u64, u64, u64)>,
     /// Since the last idle moment, sheets were added, moved or renamed or names changed: the
     /// values are worked out again at the next one.
     names_moved: bool,
@@ -2537,6 +2540,7 @@ impl DocState {
             canchors,
             keys,
             healed: Vec::new(),
+            old_looked: None,
             hist: Vec::new(),
             hist_redo: Vec::new(),
             last_inv: None,
@@ -2775,10 +2779,16 @@ impl DocState {
         }
         // What goes out next is based at my revision now: held back so long that a line it names
         // may be gone from the others' lists, it can only go by a resync (which lays it again).
+        // (Looked at again only when the revision or my edits changed, or my batch was taken
+        // back: this runs every frame, and the unconfirmed edits are copied to be looked at.)
         let limit = st.client.rev().saturating_sub(st.gc_window);
-        if limit > 0 && st.client.resend().is_none() && st.client.pending().iter().any(|op| too_old(op, &st.lids, limit)) {
-            st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
-            return Vec::new();
+        let looked = (limit, st.client.rev(), st.edits);
+        if limit > 0 && st.old_looked != Some(looked) {
+            st.old_looked = Some(looked);
+            if st.client.resend().is_none() && st.client.pending().iter().any(|op| too_old(op, &st.lids, limit)) {
+                st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
+                return Vec::new();
+            }
         }
         let b = st.client.next_send();
         if b.is_some() {
@@ -3249,10 +3259,11 @@ impl DocState {
         let mut changed = false;
         let mut list_touched = false;
         for entry in incoming {
+            // My unconfirmed edits before the entry and after (copied once each: a large paste
+            // waiting to be confirmed is many cells).
+            let before = st.client.pending();
             // My unconfirmed merges: the server may turn one down when it orders it.
-            let mine: Vec<(SheetId, u64)> = st
-                .client
-                .pending()
+            let mine: Vec<(SheetId, u64)> = before
                 .iter()
                 .filter_map(|o| {
                     if let Op::Obj { s, kind: ObjKind::Merge, key, edit: ObjEdit::Put { props: None, .. } } = o { Some((*s, *key)) } else { None }
@@ -3272,7 +3283,8 @@ impl DocState {
             };
             // The sheets my unconfirmed edits move floating objects or the print area on (before
             // the entry is transformed over them: one it drops still moved them here).
-            let mut moved: Vec<(SheetId, u8)> = st.client.pending().iter().filter_map(position_sheet).collect();
+            let mut moved: Vec<(SheetId, u8)> = before.iter().filter_map(position_sheet).collect();
+            drop(before);
             let got = match st.client.receive(entry) {
                 Ok(g) => g,
                 Err(e) => {
@@ -3283,10 +3295,11 @@ impl DocState {
             if got.old {
                 continue;
             }
+            let pend = st.client.pending();
             if got.own {
                 st.acked = st.sent;
             } else {
-                let lines = st.client.pending().iter().any(|o| matches!(o, Op::Lines { .. }));
+                let lines = pend.iter().any(|o| matches!(o, Op::Lines { .. }));
                 for redo in [false, true] {
                     let stack = if redo { &mut st.hist_redo } else { &mut st.hist };
                     rebase(stack, &got.local, (!lines).then_some(&got.confirmed[..]), st.acked);
@@ -3295,9 +3308,7 @@ impl DocState {
             let none = std::collections::HashSet::new();
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Confirmed, &none, None);
             apply_to_doc(&mut st.confirmed, &got.confirmed, &mut st.ckeys, Some(&mut st.clids), Some(&mut st.canchors), &mut gate, false, entry.rev);
-            let own: std::collections::HashSet<u64> = st
-                .client
-                .pending()
+            let own: std::collections::HashSet<u64> = pend
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
@@ -3352,7 +3363,6 @@ impl DocState {
             // The local id lists are the confirmed ones with my unconfirmed line edits put on them
             // (nothing else): the order of the dead lines is then the same on every client, and
             // the objects stand where the ids put them.
-            let pend = st.client.pending();
             // (With no line edit of mine on its way the replayed lists are the confirmed ones.)
             let replays = pend.iter().any(|o| matches!(o, Op::Lines { .. } | Op::SheetDelete { .. }));
             let differ = if replays {
@@ -3399,7 +3409,6 @@ impl DocState {
             // from its far corner) and the print area (a range of positions) come out of crossed
             // edits by the order they are applied in. Locally they are the confirmed ones with my
             // unconfirmed edits replayed on them (as the server will order them).
-            let pend = st.client.pending();
             moved.extend(pend.iter().filter_map(position_sheet));
             if replay_positions(self, &mut st, &got.confirmed, moved, stepped) {
                 changed = true;

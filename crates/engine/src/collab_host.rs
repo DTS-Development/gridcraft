@@ -25,7 +25,10 @@ impl DocState {
     /// waiting ones and go out again, as a new batch on the revision the page has now, with the
     /// transform log kept. `false` when no batch was on its way.
     pub fn sync_requeue(&mut self) -> bool {
-        self.sync.as_mut().is_some_and(|st| st.client.requeue())
+        self.sync.as_mut().is_some_and(|st| {
+            st.old_looked = None;
+            st.client.requeue()
+        })
     }
 
     /// My batch on its way was turned down for good (not `stale`): it is taken off the client and
@@ -35,6 +38,8 @@ impl DocState {
     pub fn sync_abandon(&mut self) -> Option<Unconfirmed> {
         let st = self.sync.as_mut()?;
         let ops = st.client.abandon();
+        // (Nothing on its way now: the waiting edits are looked at again.)
+        st.old_looked = None;
         (!ops.is_empty()).then(|| Unconfirmed { turned_down: ops.len(), ops, clids: st.clids.clone() })
     }
 
@@ -152,6 +157,7 @@ impl DocState {
             st.lids = replay_lids(&st.clids, &kept);
             st.last = self.wb.clone();
             st.client.local_edit(kept);
+            st.old_looked = None;
         }
         self.sync = Some(st);
         self.sync_gc();
