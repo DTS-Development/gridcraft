@@ -1163,9 +1163,12 @@ mod tests {
     #[test]
     fn a_change_that_cannot_be_read_is_taken_with_no_ops() {
         let mut a = joined(1000);
-        for (rev, ops) in
-            [(1, json!([{ "k": "Cells", "s": 1, "items": [[4_294_967_296u64, 0, null]] }])), (2, json!([{ "k": "Nothing" }])), (3, json!("no list"))]
-        {
+        for (rev, ops) in [
+            (1, json!([{ "k": "Cells", "s": 1, "items": [[4_294_967_296u64, 0, null]] }])),
+            (2, json!([{ "k": "Nothing" }])),
+            (3, json!("no list")),
+            (4, Json::Null),
+        ] {
             a.host_sync
                 .inbox
                 .push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": rev, "baseRev": rev - 1, "data": { "ops": ops } }] }));
@@ -1176,11 +1179,11 @@ mod tests {
         let mut b = joined(100_000);
         set(&mut b, "B1", "theirs");
         let theirs = sent(&mut b, "collab-changed").remove(0);
-        let mut next = apply(4, &theirs, false);
-        next["changes"][0]["baseRev"] = json!(3);
+        let mut next = apply(5, &theirs, false);
+        next["changes"][0]["baseRev"] = json!(4);
         a.host_sync.inbox.push_back(next);
         a.pump_sync();
-        assert_eq!(rev_of(&a), 4);
+        assert_eq!(rev_of(&a), 5);
         assert_eq!(shown(&a, "B1"), "theirs");
         assert!(sent(&mut a, "collab-resync").is_empty());
     }

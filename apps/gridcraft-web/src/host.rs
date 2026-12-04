@@ -503,8 +503,15 @@ impl Bridge {
                     | "gridcraft:collab-blob-missing",
                 ) => {
                     // Plain JSON by the wire contract; anything else is dropped.
-                    match js_to_json(&data, 0) {
-                        Some(m) => {
+                    let mut deep = false;
+                    match js_to_json(&data, 0, &mut deep) {
+                        Some(mut m) => {
+                            // (Not dropped: a gap in the revisions would be caught up on with the
+                            // same message again and again.)
+                            if deep {
+                                log::warn!("sync: a message nested too deep; its changes with such parts are taken in with no ops");
+                                crate::gate::turn_down_too_deep(&mut m);
+                            }
                             sync_in.borrow_mut().push(m);
                             ctx.request_repaint();
                         }
@@ -711,12 +718,14 @@ fn json_to_js(v: &serde_json::Value) -> JsValue {
 }
 
 /// A plain JS value (what `JSON.stringify` would write) as JSON, read directly; `None` for anything
-/// else (a function, a symbol, a cycle past the depth). Whole numbers come back as integers, as
-/// parsed text gives them, so `as_u64` reads them.
-fn js_to_json(v: &JsValue, depth: u32) -> Option<serde_json::Value> {
+/// else (a function, a symbol). Whole numbers come back as integers, as parsed text gives them, so
+/// `as_u64` reads them. What is nested past [`crate::gate::MAX_JSON_DEPTH`] (a cycle too) reads as
+/// [`crate::gate::TOO_DEEP`], and `deep` is set.
+fn js_to_json(v: &JsValue, depth: u32, deep: &mut bool) -> Option<serde_json::Value> {
     use serde_json::Value as J;
-    if depth > 64 {
-        return None;
+    if depth > crate::gate::MAX_JSON_DEPTH {
+        *deep = true;
+        return Some(J::String(crate::gate::TOO_DEEP.into()));
     }
     if v.is_null() || v.is_undefined() {
         return Some(J::Null);
@@ -739,7 +748,7 @@ fn js_to_json(v: &JsValue, depth: u32) -> Option<serde_json::Value> {
     }
     if js_sys::Array::is_array(v) {
         let a: &js_sys::Array = v.unchecked_ref();
-        return a.iter().map(|x| js_to_json(&x, depth + 1)).collect::<Option<Vec<_>>>().map(J::Array);
+        return a.iter().map(|x| js_to_json(&x, depth + 1, deep)).collect::<Option<Vec<_>>>().map(J::Array);
     }
     if v.is_object() && !v.is_function() {
         let mut o = serde_json::Map::new();
@@ -750,7 +759,7 @@ fn js_to_json(v: &JsValue, depth: u32) -> Option<serde_json::Value> {
             if x.is_undefined() || x.is_function() || x.is_symbol() {
                 continue;
             }
-            o.insert(k, js_to_json(&x, depth + 1)?);
+            o.insert(k, js_to_json(&x, depth + 1, deep)?);
         }
         return Some(J::Object(o));
     }
