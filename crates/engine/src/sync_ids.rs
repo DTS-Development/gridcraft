@@ -19,6 +19,21 @@ pub fn initial_id(sheet: u64, rows: bool, pos: u32) -> u64 {
     (1 << 62) | (sheet << 22) | (u64::from(!rows) << 21) | u64::from(pos)
 }
 
+/// The first id of the lines a delete leaves at the end of the list that starts at `first`: the
+/// starting id with the top bit too (`3 << 62 | …`), a space no starting line (`1 << 62 | …`) nor
+/// leased one (`1 << 63 | id << 22 | …`, `id` below 2^40) has, in the starting ids' order. Room
+/// for 2^21 such lines per list: past it they run into the next list's (as before they ran into the
+/// columns'). (The stand-in sheet's ids have the top bits already: they wrap, as they did.)
+fn tail_of(first: u64) -> u64 {
+    if first >> 62 == 1 { first | 1 << 63 } else { first.wrapping_add(u64::from(AXIS_LEN)) }
+}
+
+/// Whether `id` is a line a sheet starts with or one a delete left at the end: their ids follow
+/// their order (see [`tail_of`]).
+pub(crate) fn in_id_order(id: u64) -> bool {
+    id >> 62 == 1 || id >> 62 == 3
+}
+
 /// The order of the edits that are not confirmed yet: above every server order (`rev`).
 pub const PENDING: u64 = 1 << 62;
 
@@ -114,8 +129,7 @@ impl LineIds {
     pub fn new(first: u64) -> Self {
         let mut l = LineIds {
             runs: vec![Run { id: first, len: AXIS_LEN, alive: true, ins: Stamp::default(), death: Stamp::default(), also: Vec::new() }],
-            // (The stand-in sheet's ids sit at the top of the range: they wrap.)
-            tail: first.wrapping_add(u64::from(AXIS_LEN)),
+            tail: tail_of(first),
             idx: Index::default(),
         };
         l.reindex();
@@ -247,7 +261,7 @@ impl LineIds {
     pub fn top_leased(&self) -> u64 {
         let mut top = 0;
         for r in &self.runs {
-            if r.id >> 63 == 1 {
+            if r.id >> 62 == 2 {
                 top = top.max((r.id & !(1 << 63)) >> 22);
             }
             for st in [&r.ins, &r.death].into_iter().chain(&r.also) {
@@ -300,7 +314,7 @@ impl LineIds {
     pub fn debug_runs(&self) -> Vec<(i64, u32, bool)> {
         self.runs
             .iter()
-            .map(|r| (if r.id >> 63 == 1 { -((r.id >> 22) as i64 & 0xfff) } else { (r.id & 0x1f_ffff) as i64 }, r.len.min(99), r.alive))
+            .map(|r| (if r.id >> 62 == 2 { -((r.id >> 22) as i64 & 0xfff) } else { (r.id & 0x1f_ffff) as i64 }, r.len.min(99), r.alive))
             .collect()
     }
 
@@ -703,6 +717,26 @@ mod tests {
         assert_eq!(l.run_count(), 1);
         assert_eq!(l.id_at(5), Some(id(5)));
         assert_eq!(l.rank(id(7)), Some((7, true)));
+    }
+
+    /// The lines a delete leaves at the end take ids no other list of any sheet has (a row's
+    /// were the same sheet's columns'), that still follow the starting lines' order.
+    #[test]
+    fn the_lines_left_at_the_end_have_ids_of_their_own() {
+        let mut rows = ids();
+        let cols = LineIds::new(initial_id(1, false, 0));
+        let mut last_cols = LineIds::new(initial_id(1, false, 0));
+        last_cols.delete_ids(&last_cols.ids_at(0, 2), ST);
+        rows.delete_ids(&rows.ids_at(0, 2), ST);
+        let end = AXIS_LEN - 2;
+        for (l, others) in [(&rows, [&cols, &LineIds::new(initial_id(2, true, 0))]), (&last_cols, [&ids(), &LineIds::new(initial_id(2, true, 0))])] {
+            for at in [end, end + 1] {
+                let tail = l.id_at(at).expect("a line at the end");
+                assert!(others.iter().all(|o| o.rank(tail).is_none()), "{tail:#x}");
+                assert!(crate::sync_xform::le_ids(l.id_at(at - 1).expect("before"), tail), "{tail:#x}");
+                assert_eq!(l.top_leased(), 0, "{tail:#x} is no leased id");
+            }
+        }
     }
 
     #[test]

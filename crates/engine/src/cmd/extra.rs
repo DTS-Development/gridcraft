@@ -504,18 +504,18 @@ fn move_chart(s: &mut Session, p: &Json) -> Result<Json> {
     let at = cell_param_on(s, p, "at", target.unwrap_or(si))?;
     edit(s, |cx| {
         let dest = target.unwrap_or(si);
-        // On its own sheet it moves where it is in the stacking order (as the others move it).
-        if dest == si {
-            if let (Some(a), Some(chart)) = (at, cx.sheet_mut(si)?.charts.get_mut(ci)) {
-                chart.anchor.cell = a;
-            }
-            return Ok(Json::Null);
-        }
         let mut chart = cx.sheet_mut(si)?.charts.remove(ci);
         if let Some(a) = at {
             chart.anchor.cell = a;
         }
-        cx.sheet_mut(dest)?.charts.push(chart);
+        // A moved chart comes to the front.
+        let sh = cx.sheet_mut(dest)?;
+        sh.charts.push(chart);
+        if dest == si {
+            // In a room, on its own sheet, as Bring to Front: only its stacking key changes.
+            let top = sh.charts.len() - 1;
+            crate::sync_obj::z_moved(sh, crate::sync_obj::ObjKind::Chart, top);
+        }
         Ok(Json::Null)
     })
 }

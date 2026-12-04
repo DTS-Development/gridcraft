@@ -95,7 +95,9 @@ impl Room {
     }
     fn submit(&mut self, from: usize, out: Vec<Batch<Op>>) {
         for o in out {
-            self.server.log.push((from, o.seq, o.base, o.ops));
+            // (As the page and the server pass them on: through JavaScript.)
+            let ops = o.ops.iter().map(crate::sync_wire::trip_js).collect();
+            self.server.log.push((from, o.seq, o.base, ops));
         }
     }
     /// Gives client `i` up to `max` of the entries it has not seen.
@@ -709,21 +711,40 @@ fn a_sparkline_put_again_on_its_cell_keeps_its_place() {
     }
 }
 
+/// A chart moved on its sheet comes to the front (as it did before rooms), by its stacking key
+/// only; with someone bringing another chart to the front at the same time, both end the same.
 #[test]
-fn a_chart_moved_on_its_sheet_keeps_its_place_in_the_stack() {
-    use crate::sync_obj::ObjKind;
-    let mut room = Room::new(2);
-    for r in ["H1:I2", "H4:I5"] {
-        room.clients[0].s.execute("insert.chart", json!({"range": r})).expect("chart");
-    }
-    room.settle();
-    let ids = |room: &mut Room, i| kind_list(room, i, ObjKind::Chart).iter().map(|c| c["id"].as_u64()).collect::<Vec<_>>();
-    let before = ids(&mut room, 0);
-    room.clients[0].s.execute("chart.move", json!({"chart": before[0], "at": "K10"})).expect("move");
+fn a_chart_moved_on_its_sheet_comes_to_the_front_for_everyone() {
+    let (mut room, ids) = three_charts();
+    let keys = |room: &mut Room, i: usize| room.clients[i].doc().wb.active().expect("sheet").obj_z.clone();
+    let before = keys(&mut room, 0);
+    room.clients[0].s.execute("chart.move", json!({"chart": ids[0], "at": "K10"})).expect("move");
+    let ops = room.clients[0].doc().sync_take_local();
+    assert_eq!(ops.iter().map(|b| b.ops.len()).sum::<usize>(), 1, "one put: {:?}", ops);
+    room.submit(0, ops);
     room.settle();
     assert_converged(&mut room, 0);
     for i in 0..2 {
-        assert_eq!(ids(&mut room, i), before, "c{i}");
+        assert_eq!(chart_ids(&mut room, i), vec![ids[1], ids[2], ids[0]], "c{i}");
+    }
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(chart_ids(&mut room, i), ids, "undone c{i}");
+        assert_eq!(keys(&mut room, i), before, "undone c{i}");
+    }
+    for first in [0usize, 1] {
+        let (mut room, ids) = three_charts();
+        room.clients[0].s.execute("chart.move", json!({"chart": ids[0], "at": "K10"})).expect("move");
+        room.clients[1].s.execute("arrange.bringForward", json!({"kind": "chart", "id": ids[1], "toFront": true})).expect("front");
+        room.flush(first);
+        room.flush(1 - first);
+        room.settle();
+        assert_converged(&mut room, 0);
+        let order = chart_ids(&mut room, 0);
+        assert_eq!(chart_ids(&mut room, 1), order, "first c{first}");
+        assert_eq!(order[0], ids[2], "first c{first}");
     }
 }
 
@@ -3999,6 +4020,7 @@ fn rejoin_client(room: &mut Room, i: usize, from: usize) {
     let u = room.clients[i].doc().sync_take_unconfirmed().expect("unconfirmed");
     // (The fuzz puts in pictures a file can not hold: the workbook goes as it is.)
     let (mut wb, meta, rev) = room.clients[from].doc().sync_snapshot().expect("snapshot");
+    let meta = crate::sync_wire::through_js(serde_json::from_str(&meta).expect("meta")).to_string();
     // The stacking keys come back from the meta (a file has none).
     for sh in &mut wb.sheets {
         Arc::make_mut(sh).obj_z.clear();
@@ -4406,6 +4428,37 @@ fn undoing_two_steps_at_once_keeps_both_for_redo() {
     assert_converged(&mut room, 0);
 }
 
+/// Two steps taken back at once, one of them deleting a chart: the chart comes back under the
+/// key the other step names, so the redo of both deletes it again (review 12-04 core 2 S6).
+#[test]
+fn undoing_two_steps_with_a_deleted_chart_keeps_both_for_redo() {
+    let (mut room, ids) = three_charts();
+    room.clients[0].s.execute("object.delete", json!({"kind": "chart", "id": ids[1]})).expect("delete");
+    room.clients[0].s.execute("chart.move", json!({"chart": ids[2], "at": "K10"})).expect("move");
+    set(&mut room, 0, "J2", 2.0);
+    room.settle();
+    let (undo_names, _) = room.clients[0].doc().sync_history_labels().expect("labels");
+    room.clients[0].s.execute("edit.undo", json!({"steps": 3})).expect("undo");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(chart_ids(&mut room, i).len(), 3, "c{i}: the chart is back");
+        assert_eq!(value_at(&mut room, i, "J2"), "-", "c{i}");
+    }
+    let (left, redo_names) = room.clients[0].doc().sync_history_labels().expect("labels");
+    assert_eq!(left, undo_names[3..].to_vec());
+    assert_eq!(redo_names, undo_names[..3].iter().rev().cloned().collect::<Vec<_>>());
+    room.clients[0].s.execute("edit.redo", json!({"steps": 3})).expect("redo");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let order = chart_ids(&mut room, i);
+        assert_eq!((order.len(), order.last()), (2, Some(&ids[2])), "c{i}: deleted again, the moved one on top");
+        assert_eq!(value_at(&mut room, i, "J2"), "2", "c{i}");
+    }
+    assert_eq!(room.clients[0].doc().sync_history_labels().expect("labels"), (undo_names, Vec::new()));
+}
+
 /// A command that panicked while taking a step back leaves no half-taken step for the next
 /// command to record, and the room is read again (review 12-04 core A W2).
 #[test]
@@ -4538,4 +4591,50 @@ fn undoing_my_line_edit_on_a_sheet_protected_since_is_refused() {
             assert_eq!((value_at(&mut room, i, "J2"), value_at(&mut room, i, "J5")), before, "insert {insert} c{i}");
         }
     }
+}
+
+/// A command that takes more ids than my leases have left (a merge across 1,000 rows with 300
+/// left) does not go out with the ids another client was leased: the page resyncs and counts it
+/// lost; the other client's merges stay, and everyone ends the same.
+#[test]
+fn a_command_past_my_lease_does_not_go_out_with_ids_others_have() {
+    let mut room = Room::new(2);
+    let k = room.clients[0].doc().sync_ids_left() - 300;
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("A1:B{k}")})).expect("merge");
+    room.settle();
+    assert_eq!(room.clients[0].doc().sync_ids_left(), 300);
+    // The next client's lease follows mine: its merges take the ids just past it.
+    room.clients[1].s.execute("home.mergeAcross", json!({"range": "D1:E400"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("A{}:B{}", k + 1, k + 1000)})).expect("merge");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let merges = merge_list(&mut room, i);
+        assert_eq!(merges.len() as u64, k + 400, "c{i}");
+        assert!(merges.iter().any(|m| m == "D400:E400") && !merges.iter().any(|m| m == &format!("A{}:B{}", k + 1, k + 1)), "c{i}");
+    }
+}
+
+/// A meta turned down once the workbook was being touched (here: no stacking keys, after the
+/// object ids were written) leaves the workbook as it was, and not edited.
+#[test]
+fn a_meta_turned_down_leaves_the_workbook_as_it_was() {
+    let (mut room, _) = three_charts();
+    let (mut wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    for sh in &mut wb.sheets {
+        let sh = Arc::make_mut(sh);
+        sh.obj_z.clear();
+        for (i, c) in sh.charts.iter_mut().enumerate() {
+            c.id = 1000 + i as u32;
+        }
+    }
+    let mut m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    m["zs"] = json!([]);
+    let mut s = Session::new();
+    s.add_document(DocState::new(wb, None, "t".into()));
+    let d = s.active_mut().expect("doc");
+    assert!(d.sync_join(&m.to_string(), (900_000, 1000), rev, 0).is_err());
+    assert_eq!(d.wb.sheets[0].charts.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1000, 1001, 1002]);
+    assert!(!d.is_dirty() && !d.sync_active());
 }

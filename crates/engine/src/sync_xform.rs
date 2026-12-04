@@ -641,9 +641,9 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
 }
 
 /// Whether line `a` is known to stand at or before line `b`: they are the same line, or both
-/// lines the sheet started with (their ids follow their order).
-fn le_ids(a: u64, b: u64) -> bool {
-    let first = |i: u64| i >> 62 == 1;
+/// lines the sheet started with or a delete left at the end (their ids follow their order).
+pub(crate) fn le_ids(a: u64, b: u64) -> bool {
+    use crate::sync_ids::in_id_order as first;
     a == b || (a != 0 && b != 0 && first(a) && first(b) && a < b)
 }
 
@@ -653,7 +653,7 @@ fn cmp_after(a: u64, b: u64) -> Option<std::cmp::Ordering> {
     let rank = |i: u64| {
         if i == 0 {
             Some(0)
-        } else if i >> 62 == 1 && i >> 63 == 0 {
+        } else if crate::sync_ids::in_id_order(i) {
             Some(i)
         } else {
             None
