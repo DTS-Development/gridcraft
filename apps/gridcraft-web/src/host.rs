@@ -212,7 +212,7 @@ impl Bridge {
         // before a save request is answered (it saves what the server has confirmed by now).
         app.pump_sync();
         for m in std::mem::take(&mut app.host_sync.outbox) {
-            let sent = js_sys::JSON::parse(&m.to_string()).is_ok_and(|m| self.parent.post_message(&m, &self.origin).is_ok());
+            let sent = self.parent.post_message(&json_to_js(&m), &self.origin).is_ok();
             if !sent {
                 log::error!("couldn't send {} to the page", m["type"]);
             }
@@ -500,7 +500,7 @@ impl Bridge {
                     | "gridcraft:collab-blob-missing",
                 ) => {
                     // Plain JSON by the wire contract; anything else is dropped.
-                    match js_sys::JSON::stringify(&data).ok().and_then(|s| s.as_string()).and_then(|s| serde_json::from_str(&s).ok()) {
+                    match js_to_json(&data, 0) {
                         Some(m) => {
                             sync_in.borrow_mut().push(m);
                             ctx.request_repaint();
@@ -685,4 +685,71 @@ fn bytes(data: &JsValue) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// A JSON value as a JS one, built directly: the sync messages (a picture's base64 can be megabytes)
+/// are not written out as text and parsed again.
+fn json_to_js(v: &serde_json::Value) -> JsValue {
+    use serde_json::Value as J;
+    match v {
+        J::Null => JsValue::NULL,
+        J::Bool(b) => JsValue::from_bool(*b),
+        J::Number(n) => n.as_f64().map_or(JsValue::NULL, JsValue::from_f64),
+        J::String(s) => JsValue::from_str(s),
+        J::Array(a) => a.iter().map(json_to_js).collect::<js_sys::Array>().into(),
+        J::Object(o) => {
+            let m = js_sys::Object::new();
+            for (k, x) in o {
+                let _ = js_sys::Reflect::set(&m, &JsValue::from_str(k), &json_to_js(x));
+            }
+            m.into()
+        }
+    }
+}
+
+/// A plain JS value (what `JSON.stringify` would write) as JSON, read directly; `None` for anything
+/// else (a function, a symbol, a cycle past the depth). Whole numbers come back as integers, as
+/// parsed text gives them, so `as_u64` reads them.
+fn js_to_json(v: &JsValue, depth: u32) -> Option<serde_json::Value> {
+    use serde_json::Value as J;
+    if depth > 64 {
+        return None;
+    }
+    if v.is_null() || v.is_undefined() {
+        return Some(J::Null);
+    }
+    if let Some(b) = v.as_bool() {
+        return Some(J::Bool(b));
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() {
+            return Some(J::Null);
+        }
+        // (Integers up to 2^53 are exact in a JS number.)
+        if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+            return Some(if f >= 0.0 { J::from(f as u64) } else { J::from(f as i64) });
+        }
+        return serde_json::Number::from_f64(f).map(J::Number);
+    }
+    if let Some(s) = v.as_string() {
+        return Some(J::String(s));
+    }
+    if js_sys::Array::is_array(v) {
+        let a: &js_sys::Array = v.unchecked_ref();
+        return a.iter().map(|x| js_to_json(&x, depth + 1)).collect::<Option<Vec<_>>>().map(J::Array);
+    }
+    if v.is_object() && !v.is_function() {
+        let mut o = serde_json::Map::new();
+        for e in js_sys::Object::entries(v.unchecked_ref()).iter() {
+            let pair: &js_sys::Array = e.unchecked_ref();
+            let (Some(k), x) = (pair.get(0).as_string(), pair.get(1)) else { return None };
+            // (`JSON.stringify` leaves out what has no JSON form.)
+            if x.is_undefined() || x.is_function() || x.is_symbol() {
+                continue;
+            }
+            o.insert(k, js_to_json(&x, depth + 1)?);
+        }
+        return Some(J::Object(o));
+    }
+    None
 }
