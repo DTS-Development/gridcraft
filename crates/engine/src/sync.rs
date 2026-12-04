@@ -2004,10 +2004,26 @@ fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
 /// (`confirmed`, the edit as ordered; none when my unconfirmed edits move lines).
 fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64) {
     let mut cur = local.to_vec();
+    // The cells `cur` writes when it writes cells only (else `None`): a step of cell writes none of
+    // which is on them is left as it is, and so is `cur` (the transform would copy both whole,
+    // for every step, on every entry received).
+    let cells_only = |cur: &[Op]| -> Option<HashSet<(SheetId, u32, u32)>> {
+        cur.iter().all(|o| matches!(o, Op::Cells { .. })).then(|| cur.iter().flat_map(cells_of).collect())
+    };
+    let mut written = cells_only(&cur);
     for step in stack.iter_mut().rev() {
-        let (inv, next) = craft_collab_ot::core::transform_seq(&step.inv, &cur, true);
-        step.inv = inv;
-        cur = next;
+        let apart = written.as_ref().is_some_and(|w| {
+            step.inv.iter().all(|o| match o {
+                Op::Cells { s, items } => items.iter().all(|(r, c, _)| !w.contains(&(*s, *r, *c))),
+                _ => false,
+            })
+        });
+        if !apart {
+            let (inv, next) = craft_collab_ot::core::transform_seq(&step.inv, &cur, true);
+            step.inv = inv;
+            cur = next;
+            written = cells_only(&cur);
+        }
         if step.edit > acked
             && let Some(conf) = confirmed
         {
