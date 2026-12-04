@@ -735,6 +735,28 @@ fn check_meta(m: &Meta, lists: &[&[((SheetId, ObjKind), Vec<u64>)]], recs: &[(Sh
     m.zs.iter().try_for_each(|(s, _, _)| sheet(*s))
 }
 
+/// The largest leased id a saved copy's meta uses (see [`DocState::sync_max_id`]), read through
+/// [`Meta`] so a change of its form is a change here too; `None` when it is not a meta this reads.
+/// Ids past the ones leases give are left out (the meta is turned down when joined, and a lease
+/// asked for above them would be refused again and again); keys with the top bit are worked out
+/// from the sheet, not leased.
+pub(crate) fn meta_top_id(meta: &str) -> Option<u64> {
+    use crate::sync_check::MAX_ID;
+    let m: Meta = serde_json::from_str(meta).ok().filter(|m: &Meta| u64::from(m.v) == META_VERSION)?;
+    let mut top = m.sheets.iter().copied().filter(|s| *s < MAX_ID).max().unwrap_or(0);
+    for (s, kind, t) in m.keys.iter().chain(&m.order) {
+        if let Ok(ids) = pack::Ids::unpack(t, Some(&pack::Start::new(*s, *kind, 0))) {
+            top = ids.0.into_iter().filter(|k| k >> 63 == 0 && *k < MAX_ID).fold(top, u64::max);
+        }
+    }
+    // A leased insert's line ids are `1 << 63 | id << 22 | i`, and each run records who put it in
+    // and deleted it with their own count.
+    for (_, _, l) in &m.lids {
+        top = Some(l.top_leased()).filter(|v| *v < MAX_ID).map_or(top, |v| top.max(v));
+    }
+    Some(top)
+}
+
 /// The meta's form: 2 has the line ids, object ids and anchors packed ([`LineIds::pack`],
 /// [`pack`]).
 const META_VERSION: u64 = 2;
