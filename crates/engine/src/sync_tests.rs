@@ -4593,11 +4593,11 @@ fn undoing_my_line_edit_on_a_sheet_protected_since_is_refused() {
     }
 }
 
-/// A command that takes more ids than my leases have left (a merge across 1,000 rows with 300
-/// left) does not go out with the ids another client was leased: the page resyncs and counts it
-/// lost; the other client's merges stay, and everyone ends the same.
+/// A command that needs more edit ids than are left (the next ones are another client's) is not
+/// done: the workbook and my edits waiting to go out stay as they were, and it goes once more ids
+/// came (review 12-04 core 2 W2).
 #[test]
-fn a_command_past_my_lease_does_not_go_out_with_ids_others_have() {
+fn a_command_past_my_lease_is_not_done_and_my_edits_stay() {
     let mut room = Room::new(2);
     let k = room.clients[0].doc().sync_ids_left() - 300;
     room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("A1:B{k}")})).expect("merge");
@@ -4606,13 +4606,30 @@ fn a_command_past_my_lease_does_not_go_out_with_ids_others_have() {
     // The next client's lease follows mine: its merges take the ids just past it.
     room.clients[1].s.execute("home.mergeAcross", json!({"range": "D1:E400"})).expect("merge");
     room.settle();
-    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("A{}:B{}", k + 1, k + 1000)})).expect("merge");
+    // An edit of mine waits to go out (not settled) when the big command comes.
+    set(&mut room, 0, "J1", 7.0);
+    let wb = room.clients[0].doc().wb.clone();
+    let big = format!("A{}:B{}", k + 1, k + 1000);
+    let r = room.clients[0].s.execute("home.mergeAcross", json!({"range": big}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb), "the workbook is as it was");
+    assert_eq!(room.clients[0].doc().sync_ids_left(), 300, "no id taken");
+    assert_eq!(room.clients[0].doc().sync_take_notices(), vec![crate::sync::IDS_SHORT.to_string()]);
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(merge_list(&mut room, i).len() as u64, k + 400, "c{i}");
+        assert_eq!(value_at(&mut room, i, "J1"), "7", "c{i}: my waiting edit went out");
+    }
+    // More ids came: now it goes.
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": big})).expect("merge");
     room.settle();
     assert_converged(&mut room, 0);
     for i in 0..2 {
         let merges = merge_list(&mut room, i);
-        assert_eq!(merges.len() as u64, k + 400, "c{i}");
-        assert!(merges.iter().any(|m| m == "D400:E400") && !merges.iter().any(|m| m == &format!("A{}:B{}", k + 1, k + 1)), "c{i}");
+        assert_eq!(merges.len() as u64, k + 1400, "c{i}");
+        assert!(merges.iter().any(|m| m == "D400:E400") && merges.iter().any(|m| m == &format!("A{}:B{}", k + 1, k + 1)), "c{i}");
     }
 }
 

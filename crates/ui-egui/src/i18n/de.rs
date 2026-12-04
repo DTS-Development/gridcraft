@@ -415,6 +415,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not undone: someone else has already changed that edit." => "Nicht rückgängig gemacht: Jemand anderes hat diese Bearbeitung bereits geändert.",
         "Not merged: it overlaps an area someone else merged first." => "Nicht verbunden: Der Bereich überschneidet sich mit einem Bereich, den jemand anderes zuerst verbunden hat.",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Jemand anderes hat gleichzeitig Zeilen oder Spalten eingefügt: Werte am Ende des Blatts wurden aus dem Blatt verschoben.",
+        "Not done: more edit numbers are still coming. Try again in a moment." => "Nicht ausgeführt: Weitere Bearbeitungsnummern werden noch abgerufen. Versuchen Sie es gleich noch einmal.",
         _ => return None,
     })
 }

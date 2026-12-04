@@ -783,6 +783,13 @@ pub const MERGE_DROPPED: &str = "다른 사람이 먼저 병합한 영역과 겹
 /// it at the same time.
 pub const PUSHED_OFF: &str = "다른 사람이 동시에 줄을 넣어 시트 끝의 값이 시트 밖으로 밀려 빠졌습니다";
 
+/// Told to the person whose command needed more edit ids than were left: it was not done (the
+/// host is asking for more).
+pub const IDS_SHORT: &str = "편집 번호를 더 받는 중이라 하지 않았습니다. 잠시 뒤 다시 해 주세요";
+
+/// My side of the sync state before a command (see [`DocState::sync_point`]).
+pub(crate) struct SyncPoint(Box<SyncState>);
+
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
 pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
@@ -3297,6 +3304,38 @@ impl DocState {
     /// A command panicked (its workbook was put back as it was before it): what it logged of
     /// itself (line edits, a step being taken back) goes, and the room is read again, since the
     /// line ids may have moved with lines the workbook no longer has.
+    /// My side of the sync state as it is before a command, to put back if the command takes more
+    /// ids than are leased (see [`Self::sync_back`]). Not the confirmed copy nor the steps: a
+    /// command leaves them alone until it is recorded.
+    pub(crate) fn sync_point(&mut self) -> Option<SyncPoint> {
+        let st = self.sync.as_mut()?;
+        if st.next_id.over {
+            return None;
+        }
+        let stand_in = Box::new(DocState::new(gridcraft_model::Workbook::new(), None, String::new()));
+        let confirmed = std::mem::replace(&mut st.confirmed, stand_in);
+        let (hist, redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
+        let point = SyncPoint(st.clone());
+        (st.confirmed, st.hist, st.hist_redo) = (confirmed, hist, redo);
+        Some(point)
+    }
+
+    /// Whether the command since `point` took ids past my leases.
+    pub(crate) fn sync_overran(&self, point: &SyncPoint) -> bool {
+        self.sync.as_ref().is_some_and(|st| st.next_id.over && !point.0.next_id.over)
+    }
+
+    /// Puts my side of the sync state back as it was at `point` (the command is not done: what it
+    /// made has not gone out), and tells the person to try again once more ids came.
+    pub(crate) fn sync_back(&mut self, point: SyncPoint) {
+        let Some(st) = self.sync.as_mut() else { return };
+        let mut back = point.0;
+        std::mem::swap(&mut back.confirmed, &mut st.confirmed);
+        (back.hist, back.hist_redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
+        back.notices.push(IDS_SHORT.into());
+        *st = back;
+    }
+
     pub(crate) fn sync_command_failed(&mut self) {
         let Some(st) = self.sync.as_mut() else { return };
         st.struct_log.clear();
