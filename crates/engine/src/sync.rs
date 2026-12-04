@@ -2276,12 +2276,12 @@ pub(crate) fn apply_to_doc(
                     // Not the tables' columns after a delete with holes: the command put the
                     // standing columns in again as new ones, while they keep their own names.
                     let columns = held > 0 && !*rows && kind == ObjKind::Table;
-                    if (columns || tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() != kept.len()))
+                    if (columns || tracked && d.wb.sheets.get(si).is_some_and(|sh| kind.count(sh) != kept.len()))
                         && let Some(sh) = Arc::make_mut(&mut d.wb).sheet_mut(si)
                     {
                         kind.set_items(sh, kept.iter().map(|x| x.1.clone()).collect());
                     }
-                    if d.wb.sheets.get(si).is_some_and(|sh| kind.items(sh).len() == kept.len()) {
+                    if d.wb.sheets.get(si).is_some_and(|sh| kind.count(sh) == kept.len()) {
                         keys.insert((*s, kind), kept.into_iter().map(|(k, _)| k).collect());
                     }
                 }
@@ -2703,7 +2703,7 @@ impl DocState {
         };
         // Every list has its keys, and the anchors put the objects where the file has them.
         let mut fits = self.wb.sheets.iter().all(|sh| {
-            sync_obj::ALL.into_iter().all(|kind| kind.items(sh).len() == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
+            sync_obj::ALL.into_iter().all(|kind| kind.count(sh) == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
         });
         let mut probe = self.wb.clone();
         let (mut pk, mut pa) = (keys.clone(), an.clone());
@@ -2899,7 +2899,7 @@ impl DocState {
                     st.keys.insert((s, kind), done.into_iter().map(|(k, _)| k).collect());
                     continue;
                 }
-                let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.items(sh).len());
+                let now = self.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |sh| kind.count(sh));
                 if now == v.len() {
                     st.keys.insert((s, kind), v.into_iter().map(|(k, _)| k).collect());
                 }
@@ -3349,7 +3349,7 @@ impl DocState {
                     let ck: Vec<u64> = match st.ckeys.get(&(s, kind)) {
                         Some(k) => k.clone(),
                         None => {
-                            let n = st.confirmed.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |c| kind.items(c).len());
+                            let n = st.confirmed.wb.sheets.iter().find(|x| x.sync_id == s).map_or(0, |c| kind.count(c));
                             sync_obj::keys_for(&mut st.ckeys, s, kind, n).clone()
                         }
                     };
@@ -3524,16 +3524,19 @@ impl DocState {
                             let ck = st.ckeys.get(&(csh.sync_id, kind));
                             let pairs: Vec<(String, Option<&Json>, Option<&Json>)> = match (&local_keys, ck) {
                                 (Some(lk), Some(ck)) if lk.len() == l.len() && ck.len() == r.len() => {
+                                    // (Places by key: a list of many objects is not searched once per key.)
+                                    let place = |keys: &[u64]| -> HashMap<u64, usize> {
+                                        let mut m = HashMap::with_capacity(keys.len());
+                                        for (i, k) in keys.iter().enumerate() {
+                                            m.entry(*k).or_insert(i);
+                                        }
+                                        m
+                                    };
+                                    let (lp, cp) = (place(lk), place(ck));
                                     let mut all: Vec<u64> = lk.clone();
-                                    all.extend(ck.iter().filter(|k| !lk.contains(k)));
+                                    all.extend(ck.iter().filter(|k| !lp.contains_key(k)));
                                     all.iter()
-                                        .map(|k| {
-                                            (
-                                                format!("key{k}"),
-                                                lk.iter().position(|x| x == k).and_then(|i| l.get(i)),
-                                                ck.iter().position(|x| x == k).and_then(|i| r.get(i)),
-                                            )
-                                        })
+                                        .map(|k| (format!("key{k}"), lp.get(k).and_then(|i| l.get(*i)), cp.get(k).and_then(|i| r.get(*i))))
                                         .collect()
                                 }
                                 _ => (0..l.len().max(r.len())).map(|i| (i.to_string(), l.get(i), r.get(i))).collect(),
