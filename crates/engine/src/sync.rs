@@ -1276,6 +1276,12 @@ fn apply_registers<'a>(wb: &mut Workbook, ops: impl IntoIterator<Item = &'a Op>,
     }
 }
 
+/// `wb` with the cell and setting ops among `ops` applied (what the protection check of an undo
+/// step looks at, see [`crate::cmd::sync_run_inverse`]).
+pub(crate) fn preview_registers(wb: &mut Workbook, ops: &[Op]) {
+    apply_registers(wb, ops, &mut Touched::default());
+}
+
 /// Runs `f`, which adds, removes or reorders the sheets of `wb`, keeping each sheet-level name on
 /// its sheet (names hold a sheet index). The names of a sheet that goes go with it, as when the
 /// sheet is deleted by hand.
@@ -3091,14 +3097,6 @@ impl DocState {
         prev.edit = last.edit;
         prev.quiet &= last.quiet;
         st.hist.pop();
-    }
-
-    /// The workbook as the cell and setting ops of an undo step would leave it (what its
-    /// protection check looks at, see [`crate::cmd::sync_run_inverse`]).
-    pub(crate) fn sync_inverse_preview(&self, ops: &[Op]) -> Workbook {
-        let mut wb = (*self.wb).clone();
-        apply_registers(&mut wb, ops, &mut Touched::default());
-        wb
     }
 
     /// Applies ops of an undo step that are not line edits (see [`Self::sync_undo_take`]).
