@@ -267,6 +267,16 @@ impl LineIds {
         if !rd.0.is_empty() {
             return Err("line ids: more after the list".into());
         }
+        // Each id names one line: no two runs share one (a lookup by id would find either).
+        let mut spans: Vec<(u64, u32)> = runs.iter().map(|r| (r.id, r.len)).collect();
+        spans.sort_unstable();
+        let mut end = 0u64;
+        for (i, &(id, len)) in spans.iter().enumerate() {
+            if i > 0 && id < end {
+                return Err("line ids: two runs share ids".into());
+            }
+            end = id.checked_add(u64::from(len)).ok_or("line ids: a run past the last id")?;
+        }
         let mut l = LineIds { runs, tail, idx: Index::default() };
         l.reindex();
         Ok(l)
@@ -978,6 +988,19 @@ mod tests {
         let mut other = bytes;
         other[0] = 9;
         assert!(LineIds::unpack(&crate::io::base64_encode(&other)).is_err());
+    }
+
+    /// A saved list whose runs share ids, or run past the last id, is turned down (a lookup by id
+    /// would find either run; the sums past the end would wrap).
+    #[test]
+    fn a_list_whose_runs_share_ids_is_turned_down() {
+        let run = |id: u64, len: u32| Run { id, len, alive: true, ins: Stamp::default(), death: Stamp::default(), also: Vec::new() };
+        let packed = |runs: Vec<Run>| LineIds { runs, tail: 0, idx: Index::default() }.pack();
+        assert!(LineIds::unpack(&packed(vec![run(10, 5), run(20, 3)])).is_ok());
+        assert!(LineIds::unpack(&packed(vec![run(10, 5), run(12, 3)])).is_err());
+        assert!(LineIds::unpack(&packed(vec![run(20, 3), run(10, 11)])).is_err());
+        assert!(LineIds::unpack(&packed(vec![run(10, 5), run(10, 5)])).is_err());
+        assert!(LineIds::unpack(&packed(vec![run(u64::MAX - 1, 5)])).is_err());
     }
 
     /// The history the gc tests replay: who edited, having seen what, in server order.

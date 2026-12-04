@@ -6,11 +6,13 @@
 //! entry with an op that fails is taken in with no ops (see [`crate::DocState::sync_apply`]): its
 //! server order still counts, so the room goes on, and a saved copy never stops before it.
 
-use gridcraft_core::{MAX_COLS, MAX_ROWS};
+use gridcraft_core::{MAX_COLS, MAX_ROWS, RangeRef};
+use serde::Deserialize as _;
+use serde_json::Value as Json;
 
 use crate::sync::{BookProp, FALLBACK, LineRef, Op, SheetId, SheetProp, WireLine};
 use crate::sync_anchor;
-use crate::sync_obj::ObjEdit;
+use crate::sync_obj::{ObjEdit, ObjKind};
 
 /// Sheet ids, keys and leases stay below this (a line id holds a sheet id in 40 bits, see
 /// [`crate::sync_ids::initial_id`]; the server hands ids out below 2^53).
@@ -20,6 +22,9 @@ pub const MAX_ID: u64 = 1 << 40;
 /// edits can stand past its end (the grid drops it when applied); far below `u32::MAX`, so the
 /// sums the transform makes do not wrap.
 pub const MAX_WIRE: u32 = 1 << 24;
+
+/// The most ranges one object (a conditional format, a validation, an edit range) may have.
+pub const MAX_RANGES: usize = 1 << 16;
 
 /// Whether every op of an entry may be taken in.
 pub fn check_ops(ops: &[Op]) -> Result<(), String> {
@@ -52,7 +57,13 @@ pub fn check_op(op: &Op) -> Result<(), String> {
                 sheet(*a)?;
             }
             let name = shell.get("name").and_then(|v| v.as_str()).ok_or("a new sheet has no name")?;
-            sheet_name(name)
+            sheet_name(name)?;
+            // Its settings keep the rules a change of them keeps (read as the receiver reads the
+            // shell: one that does not read is not added).
+            match serde_json::from_value::<gridcraft_model::Sheet>(shell.clone()) {
+                Ok(sh) => SheetProp::read(&sh).iter().try_for_each(prop),
+                Err(_) => Ok(()),
+            }
         }
         Op::SheetDelete { id } => sheet(*id),
         Op::SheetMove { id, after } => {
@@ -83,6 +94,9 @@ pub fn check_op(op: &Op) -> Result<(), String> {
         }
         Op::Obj { s, kind, edit, .. } => {
             sheet(*s)?;
+            if let ObjEdit::Put { item, .. } = edit {
+                obj_item(*kind, item)?;
+            }
             if let ObjEdit::Put { sizes, .. } = edit
                 && !sizes.is_empty()
             {
@@ -105,6 +119,73 @@ pub fn check_op(op: &Op) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Where an object stands: its ranges inside the grid and the right way round (the screen walks
+/// a filter's columns, and a range's size is `end - start`), its cells and float anchor on the
+/// wire's scale (an anchor moved over line edits may stand past the grid). A field the item
+/// leaves out (a change of other properties) is not looked for.
+fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
+    match kind {
+        ObjKind::Merge if item.get("start").is_some() || item.get("end").is_some() => range(item)?,
+        ObjKind::CondFormat | ObjKind::Validation | ObjKind::EditRange => {
+            if let Some(rs) = item.get("ranges") {
+                let rs = rs.as_array().ok_or("object ranges that are no list")?;
+                if rs.len() > MAX_RANGES {
+                    return Err("an object with too many ranges".into());
+                }
+                rs.iter().try_for_each(range)?;
+            }
+        }
+        ObjKind::Table | ObjKind::Filter => item.get("range").map_or(Ok(()), range)?,
+        _ => {}
+    }
+    if sync_anchor::is_float_kind(kind) {
+        if let Some(a) = item.get("anchor") {
+            wire_cell(a.get("cell").ok_or("an anchor without a cell")?)?;
+            numbers(a, &["dx", "dy", "width", "height"])?;
+        }
+        if let Some(f) = item.get("far") {
+            wire_cell(f)?;
+            numbers(f, &["dx", "dy"])?;
+        }
+    }
+    if kind.at_keyed()
+        && let Some(at) = item.get("at")
+    {
+        wire_cell(at)?;
+    }
+    Ok(())
+}
+
+fn range(v: &Json) -> Result<(), String> {
+    let r = RangeRef::deserialize(v).map_err(|_| "an object range of the wrong form")?;
+    if r.start.row > r.end.row || r.start.col > r.end.col {
+        return Err("an object range the wrong way round".into());
+    }
+    if r.end.row >= MAX_ROWS || r.end.col >= MAX_COLS {
+        return Err(format!("an object range past the grid: {r:?}"));
+    }
+    Ok(())
+}
+
+fn wire_cell(v: &Json) -> Result<(), String> {
+    let line = |k: &str| match v.get(k) {
+        None => Ok(()),
+        Some(n) => n.as_u64().filter(|n| *n < u64::from(MAX_WIRE)).map(|_| ()).ok_or_else(|| format!("an object {k} past the grid: {n}")),
+    };
+    line("row").and(line("col"))
+}
+
+fn numbers(v: &Json, keys: &[&str]) -> Result<(), String> {
+    for k in keys {
+        if let Some(n) = v.get(*k)
+            && !n.as_f64().is_some_and(f64::is_finite)
+        {
+            return Err(format!("an object {k} that is not a number"));
+        }
+    }
+    Ok(())
 }
 
 fn book(p: &BookProp) -> Result<(), String> {
@@ -301,5 +382,71 @@ mod tests {
         assert!(!put(crate::sync_obj::ObjKind::Chart, vec![(7, f32::NAN.to_bits())]));
         assert!(!put(crate::sync_obj::ObjKind::Chart, vec![(7, (-1f32).to_bits())]));
         assert!(!put(crate::sync_obj::ObjKind::Merge, vec![(7, 20f32.to_bits())]));
+    }
+
+    fn put(kind: ObjKind, item: serde_json::Value) -> Result<(), String> {
+        check_op(&Op::Obj { s: 1, kind, key: 5, edit: ObjEdit::Put { item, props: None, ends: vec![], sizes: vec![] } })
+    }
+    fn span(r0: u64, c0: u64, r1: u64, c1: u64) -> serde_json::Value {
+        json!({"start": {"row": r0, "col": c0}, "end": {"row": r1, "col": c1}})
+    }
+
+    /// A filter whose columns run to `u32::MAX` would have every screen walk four billion
+    /// buttons a frame; a range the wrong way round or of the wrong form is no range either.
+    #[test]
+    fn object_ranges_stay_in_the_grid() {
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 0, 9, 3)})).is_ok());
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 0, 0, u64::from(u32::MAX))})).is_err());
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 0, 0, 10_000_000)})).is_err());
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 0, 0, 1 << 32)})).is_err(), "not cut to u32");
+        assert!(put(ObjKind::Table, json!({"range": span(5, 0, 2, 3), "filter_button": true})).is_err());
+        assert!(put(ObjKind::Table, json!({"range": {"start": 1, "end": 1}})).is_err());
+        assert!(put(ObjKind::Table, json!({"name": "T"})).is_ok(), "a change without its range");
+        let last = u64::from(MAX_ROWS - 1);
+        assert!(put(ObjKind::Merge, span(last - 1, 0, last, u64::from(MAX_COLS - 1))).is_ok());
+        assert!(put(ObjKind::Merge, span(0, 0, u64::from(MAX_ROWS), 1)).is_err());
+        assert!(put(ObjKind::CondFormat, json!({"ranges": [span(0, 0, 1, 1), span(0, 0, 0, u64::from(MAX_COLS))]})).is_err());
+        assert!(put(ObjKind::Validation, json!({"ranges": vec![span(0, 0, 0, 0); MAX_RANGES + 1]})).is_err());
+        assert!(put(ObjKind::EditRange, json!({"ranges": 3})).is_err());
+        // A floating object and a cell's own: on the wire's scale (a move over line edits may
+        // put them past the grid), numbers where numbers go.
+        let anchor =
+            |row: u64, w: serde_json::Value| json!({"anchor": {"cell": {"row": row, "col": 2}, "dx": 0.0, "dy": 0.0, "width": w, "height": 10.0}});
+        assert!(put(ObjKind::Chart, anchor(u64::from(MAX_ROWS) + 5, json!(50.0))).is_ok());
+        assert!(put(ObjKind::Chart, anchor(u64::from(MAX_WIRE), json!(50.0))).is_err());
+        assert!(put(ObjKind::Image, anchor(3, json!("wide"))).is_err());
+        assert!(put(ObjKind::Shape, json!({"far": {"row": 1, "col": 1u64 << 32, "dx": 0, "dy": 0}})).is_err());
+        assert!(put(ObjKind::Comment, json!({"at": {"row": u64::from(u32::MAX), "col": 0}})).is_err());
+        assert!(put(ObjKind::Comment, json!({"at": {"row": 4, "col": 0}})).is_ok());
+    }
+
+    /// What a range object becomes when lines go in before it at the grid's edge stays inside it
+    /// (the edit that moved it is checked as any other).
+    #[test]
+    fn a_range_moved_over_line_edits_keeps_the_checks() {
+        let last = u64::from(MAX_COLS - 1);
+        let item = json!({"range": span(0, last - 2, 4, last), "criteria": []});
+        assert!(put(ObjKind::Filter, item.clone()).is_ok());
+        for (rows, insert) in [(false, true), (true, true), (false, false)] {
+            if let Some(moved) = crate::sync_obj::shift_item(ObjKind::Filter, &item, rows, 0, 7, insert) {
+                assert!(put(ObjKind::Filter, moved.clone()).is_ok(), "{moved}");
+            }
+        }
+    }
+
+    /// A new sheet's settings keep the rules a change of them keeps.
+    #[test]
+    fn a_new_sheet_keeps_the_rules_of_its_settings() {
+        let mut sh = gridcraft_model::Sheet::new("New");
+        let add = |sh: &gridcraft_model::Sheet| check_op(&Op::SheetAdd { id: 3, after: None, shell: serde_json::to_value(sh).expect("shell") });
+        assert!(add(&sh).is_ok());
+        sh.default_col_width = -1.0;
+        assert!(add(&sh).is_err(), "a width below 0");
+        sh.default_col_width = 8.0;
+        sh.freeze = Some((MAX_ROWS + 5, 0));
+        assert!(add(&sh).is_err(), "a freeze past the grid");
+        sh.freeze = None;
+        sh.print.row_breaks = vec![u32::MAX];
+        assert!(add(&sh).is_err(), "a page break past the grid");
     }
 }

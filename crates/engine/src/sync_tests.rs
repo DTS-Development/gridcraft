@@ -976,6 +976,38 @@ fn a_meta_without_stacking_keys_or_with_wrong_ones_is_turned_down() {
     }
 }
 
+/// A meta comes from whoever saved: a chart series field past the four a series has, ids past
+/// the leases or a sheet twice are turned down with an error (not a panic), and the lease asked
+/// for does not climb past what the server gives.
+#[test]
+fn a_meta_with_values_out_of_range_is_turned_down() {
+    let (mut room, _) = three_charts();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let join = |m: &serde_json::Value| {
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb.clone(), None, "t".into()));
+        s.active_mut().expect("doc").sync_join(&m.to_string(), (900_000, 1000), rev, 0)
+    };
+    let m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    assert!(join(&m).is_ok());
+    let chart = m["recs"].as_array().expect("recs").iter().position(|r| r[1] == "Chart").expect("a chart's anchor");
+    let mut x = m.clone();
+    x["recs"][chart][3]["series"] = json!([{"series": 0, "field": 99, "part": [[0, 0], [0, 0]], "meta": 0}]);
+    assert!(join(&x).is_err(), "a series field past the four");
+    let mut x = m.clone();
+    x["recs"][chart][3]["float"] = json!([1e39, 0.0, true]);
+    assert!(join(&x).is_err(), "an offset past f32");
+    let mut x = m.clone();
+    x["sheets"][0] = json!(i64::MAX);
+    assert!(join(&x).is_err(), "a sheet id past the leases");
+    let top = DocState::sync_max_id(Some(&x.to_string()), 1);
+    assert!(top < crate::sync_check::MAX_ID, "the lease asked for: {top}");
+    let mut x = m.clone();
+    x["keys"][0][2][0] = json!(1u64 << 50);
+    assert!(join(&x).is_err(), "a key past the leases");
+    assert!(DocState::sync_max_id(Some(&x.to_string()), 1) < crate::sync_check::MAX_ID);
+}
+
 #[test]
 fn the_same_area_merged_twice_is_one_merge_and_nobody_is_told() {
     let mut room = Room::new(2);

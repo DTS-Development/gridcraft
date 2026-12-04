@@ -678,7 +678,7 @@ pub fn settle_floats(
         let Some(rec) = an.recs.get(&(s, kind, *k)) else { continue };
         for slot in &rec.series {
             if let Some(text) = slot_text(slot, s, lids, names)
-                && let Some(v) = it.get_mut("series").and_then(|x| x.get_mut(slot.series)).and_then(|x| x.get_mut(SERIES_FIELDS[slot.field]))
+                && let Some(v) = it.get_mut("series").and_then(|x| x.get_mut(slot.series)).and_then(|x| x.get_mut(SERIES_FIELDS.get(slot.field)?))
             {
                 *v = Json::String(text);
             }
