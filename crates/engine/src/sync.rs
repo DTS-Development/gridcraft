@@ -2438,9 +2438,13 @@ fn heal_object_keys(kind: ObjKind, why: &[String]) -> Vec<String> {
     out
 }
 
-fn note_heal(list: &mut Vec<String>, why: impl Into<String>) {
+/// Counts a heal; its text (made only in tests: an op list or an object with pictures can be large,
+/// and nothing reads it in use) is kept for the assertions.
+fn note_heal(list: &mut Vec<String>, why: impl FnOnce() -> String) {
     HEALS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    list.push(why.into());
+    if cfg!(test) {
+        list.push(why());
+    }
 }
 
 impl DocState {
@@ -3429,7 +3433,7 @@ impl DocState {
                         other => format!("ops {}", format!("{other:?}").split(' ').next().unwrap_or("?")),
                     });
                 }
-                note_heal(&mut st.healed, format!("ops {ops:?}"));
+                note_heal(&mut st.healed, || format!("ops {ops:?}"));
             }
             // The objects too: the ops alone make each list the server's. One that is not is
             // reported (the tests assert there is none) and left as it is: the person's view does
@@ -3514,16 +3518,15 @@ impl DocState {
                                 for k in heal_object_keys(kind, &why) {
                                     count_heal_kind(k);
                                 }
-                                note_heal(
-                                    &mut st.healed,
+                                note_heal(&mut st.healed, || {
                                     format!(
                                         "{kind:?} of sheet {} [local sheets {:?} / server sheets {:?}]: {}",
                                         csh.sync_id,
                                         self.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
                                         st.confirmed.wb.sheets.iter().map(|x| format!("{}={}", x.sync_id, x.name)).collect::<Vec<_>>(),
                                         why.join(" | ")
-                                    ),
-                                );
+                                    )
+                                });
                                 align = kind == ObjKind::Table && local_keys.is_some() && local_keys.as_ref() == st.ckeys.get(&(csh.sync_id, kind));
                             }
                         }
@@ -3549,7 +3552,7 @@ impl DocState {
                 crate::cmd::recalc_all(&mut self.calc, Arc::make_mut(&mut self.wb));
                 if before.is_some_and(|b| b != values(&self.wb)) {
                     count_heal_kind("values".into());
-                    note_heal(&mut st.healed, "values");
+                    note_heal(&mut st.healed, || "values".into());
                 }
                 changed = true;
             }

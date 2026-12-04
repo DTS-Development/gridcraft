@@ -1510,7 +1510,7 @@ fn big_sheet_timing() {
     }
     each.sort();
     acks.sort();
-    let mut waiting = |room: &mut Room, at: usize| {
+    let waiting = |room: &mut Room, at: usize| {
         for k in 0..50 {
             room.clients[0].s.execute("range.setValues", json!({"range": format!("A{}", at + 7 * k), "values": [[k]]})).expect("edit");
             room.flush(0);
