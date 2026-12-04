@@ -887,6 +887,45 @@ fn cell_same(a_wb: &Workbook, a_ids: &Ids, a: &Cell, b_wb: &Workbook, b_ids: &Id
     content && a_wb.styles.get(a.style) == b_wb.styles.get(b.style)
 }
 
+/// The two models take each op apart, so a band one edit touched stays a copy of its own on each
+/// side (and the local one has values): the heal's diff then compares it on every entry, and after
+/// a line edit that is every band below it (100k rows: tens of ms an entry). Where a confirmed band
+/// holds the same cells as the local one it takes the local one (values and all: the confirmed
+/// model's values are worked out again whenever they are read), so the next diff skips it.
+/// Same here is stricter than `cell_same`: the same style id and formula text, not only the same
+/// meaning, so the confirmed model keeps what its own table and names say.
+fn share_same_bands(confirmed: &mut Arc<Workbook>, local: &Arc<Workbook>) {
+    for si in 0..confirmed.sheets.len() {
+        let id = confirmed.sheets[si].sync_id;
+        if id == FALLBACK {
+            continue;
+        }
+        let Some(lsh) = local.sheets.iter().find(|x| x.sync_id == id) else { continue };
+        let csh = &confirmed.sheets[si];
+        if Arc::ptr_eq(csh, lsh) || !csh.cells.differs_by_pointer(&lsh.cells) {
+            continue;
+        }
+        let (cstyles, lstyles) = (&confirmed.styles, &local.styles);
+        let same = |a: &Cell, b: &Cell| {
+            a.style == b.style
+                && cstyles.get(a.style) == lstyles.get(b.style)
+                && match (&a.formula, &b.formula) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y) || (x.text == y.text && x.array == y.array),
+                    (None, None) => a.value == b.value,
+                    _ => false,
+                }
+        };
+        // (Checked before the copy-on-write: nothing to take leaves the sheet as it is.)
+        let mut probe = csh.cells.clone();
+        if probe.adopt_same(&lsh.cells, &same) == 0 {
+            continue;
+        }
+        if let Some(sh) = Arc::make_mut(confirmed).sheet_mut(si) {
+            sh.cells = probe;
+        }
+    }
+}
+
 /// The tables of each sheet and their ranges (what structured references point at).
 fn table_ranges(wb: &Workbook) -> Vec<Vec<(String, RangeRef)>> {
     wb.sheets.iter().map(|s| s.tables.iter().map(|t| (t.name.clone(), t.range)).collect()).collect()
@@ -3556,6 +3595,7 @@ impl DocState {
                 }
                 changed = true;
             }
+            share_same_bands(&mut st.confirmed.wb, &self.wb);
         }
         if changed {
             // The workbook now has the remote content: the next diff starts from here.
