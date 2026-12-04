@@ -264,6 +264,10 @@ fn lines(at: u32, count: u32, insert: bool, holes: &[(u32, u32)], ids: &LineRef)
     if ids.base != 0 && (ids.base >> 63 != 1 || ids.base & ((1 << 22) - 1) != 0 || (ids.base >> 22) & ((1 << 41) - 1) >= MAX_ID) {
         return Err("a line id lease of the wrong form".into());
     }
+    // An insert's ids are `base + i`: past the lease's 2^22 they would be the author's next lease.
+    if insert && ids.base != 0 && count > 1 << 22 {
+        return Err(format!("an insert past its id lease: {count}"));
+    }
     if insert && !ids.del.is_empty() {
         return Err("an insert that deletes ids".into());
     }
@@ -355,6 +359,10 @@ mod tests {
         assert!(!base(u64::MAX));
         assert!(!base(5 << 22));
         assert!(!base((1 << 63) | (5 << 22) | 1));
+        // (The ids of an insert stay in its lease.)
+        let lease = LineRef { base: (1 << 63) | (5 << 22), ..LineRef::default() };
+        assert!(check_op(&lines(0, 1 << 22, true, vec![], lease.clone())).is_ok());
+        assert!(check_op(&lines(0, (1 << 22) + 1, true, vec![], lease)).is_err());
     }
 
     #[test]

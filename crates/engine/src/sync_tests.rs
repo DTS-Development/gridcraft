@@ -4306,3 +4306,28 @@ fn table_rows_taken_back_while_renamed_and_emptied_agree() {
         assert_converged(&mut room, 0);
     }
 }
+
+/// Taking back my line edit on a sheet someone protected since is refused as the line commands
+/// are (core review S8): the lines and cells stay as they are for everyone.
+#[test]
+fn undoing_my_line_edit_on_a_sheet_protected_since_is_refused() {
+    for insert in [true, false] {
+        let mut room = Room::new(2);
+        set(&mut room, 0, "J2", 1.0);
+        set(&mut room, 0, "J5", 2.0);
+        room.settle();
+        let cmd = if insert { "home.insertRows" } else { "home.deleteRows" };
+        room.clients[0].s.execute(cmd, json!({"rows": "2:3"})).expect("lines");
+        room.settle();
+        room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+        room.settle();
+        let before = (value_at(&mut room, 0, "J2"), value_at(&mut room, 0, "J5"));
+        let r = room.clients[0].s.execute("edit.undo", json!({}));
+        assert!(r.is_err(), "insert {insert}: the undo went through");
+        room.settle();
+        assert_converged(&mut room, 0);
+        for i in 0..2 {
+            assert_eq!((value_at(&mut room, i, "J2"), value_at(&mut room, i, "J5")), before, "insert {insert} c{i}");
+        }
+    }
+}

@@ -421,6 +421,9 @@ pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Resu
             spans.push((at + from, count - from));
         }
         for &(a, n) in spans.iter().rev() {
+            // (The line edit skips the protection check of a commit: a sheet someone else
+            // protected since keeps its lines as the commands would.)
+            lines_protection(&s.doc()?.wb, sheet, axis, a, n, *insert)?;
             edit(s, |cx| if *insert { insert_lines_core(cx, sheet, axis, a, n) } else { delete_lines_core(cx, sheet, axis, a, n) })?;
             s.sync_log_lines(sheet, axis, a, n, *insert);
         }
@@ -754,7 +757,11 @@ fn edit_doc<R>(d: &mut crate::DocState, f: impl FnOnce(&mut Ctx) -> Result<R>) -
 /// deleted lines must not hold locked cells.
 fn check_lines_protection(s: &Session, p: &Json, axis: Axis, at: u32, count: u32, insert: bool) -> Result<()> {
     let sheet = target_sheet(s, p)?;
-    let wb = &s.doc()?.wb;
+    lines_protection(&s.doc()?.wb, sheet, axis, at, count, insert)
+}
+
+/// Whether the sheet's protection lets these lines go in (or out).
+fn lines_protection(wb: &gridcraft_model::Workbook, sheet: usize, axis: Axis, at: u32, count: u32, insert: bool) -> Result<()> {
     let Some(sh) = wb.sheet(sheet) else { return Ok(()) };
     let Some(pr) = &sh.protection else { return Ok(()) };
     let allowed = match (axis, insert) {
