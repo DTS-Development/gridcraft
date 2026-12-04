@@ -602,7 +602,8 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Save .xlsx workbooks automatically after every change", "変更のたびに .xlsx ブックを自動的に保存する"),
     ("Workbook calculation", "ブックの計算"),
     ("Enable iterative calculation", "反復計算を行う"),
-    ("Calculation settings are saved with the workbook.", "計算の設定はブックと共に保存されます。"),    // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
+    ("Calculation settings are saved with the workbook.", "計算の設定はブックと共に保存されます。"),
+    // The engine's notices about an edit of mine (`gridcraft_engine::sync`).
     ("Not undone: someone else has already changed that edit.", "元に戻しませんでした: 他のユーザーがその編集を既に変更しています。"),
     ("Not merged: it overlaps an area someone else merged first.", "結合しませんでした: 他のユーザーが先に結合した範囲と重なっています。"),
     ("Someone else inserted lines at the same time: values at the end of the sheet were pushed off it.", "他のユーザーが同時に行または列を挿入したため、シートの端の値がシートの外に押し出されました。"),

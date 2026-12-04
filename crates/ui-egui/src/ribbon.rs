@@ -279,10 +279,6 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         });
 }
 
-/// The File tab opens the Backstage view (New, Open, Info, Save As, Print, Export, Options…), like
-/// Excel's; the ribbon's tab and collapsed state are left as they were for when it closes.
-/// Whether Undo and Redo would do something: the engine's own test, so while editing with others
-/// it is my own edits (the workbook's history is not what they take back).
 /// The undo list, newest first (at most 20): while editing with others my own steps (the sync
 /// history), else the workbook's history.
 pub(crate) fn undo_labels(s: &gridcraft_engine::Session, lang: crate::i18n::Language) -> Vec<String> {
@@ -295,10 +291,14 @@ pub(crate) fn undo_labels(s: &gridcraft_engine::Session, lang: crate::i18n::Lang
         .unwrap_or_default()
 }
 
+/// Whether Undo and Redo would do something: the engine's own test, so while editing with others
+/// it is my own edits (the workbook's history is not what they take back).
 pub(crate) fn undo_redo_enabled(s: &gridcraft_engine::Session) -> (bool, bool) {
     (gridcraft_engine::cmd::can_undo(s).is_ok(), gridcraft_engine::cmd::can_redo(s).is_ok())
 }
 
+/// The File tab opens the Backstage view (New, Open, Info, Save As, Print, Export, Options…), like
+/// Excel's; the ribbon's tab and collapsed state are left as they were for when it closes.
 fn file_menu(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let label = egui::RichText::new(app.ui.language.tr("File")).font(theme::ui_font(13.5)).color(t.accent);
