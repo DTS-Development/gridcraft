@@ -168,7 +168,10 @@ impl DocState {
         let mut top = list("sheets").iter().map(|v| num(Some(v))).max().unwrap_or(0).max(sheets as u64);
         // Object keys: the ones with the top bit are worked out from the sheet, not leased.
         for e in list("keys").iter().chain(list("order").iter()) {
-            for k in e.get(2).and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_u64) {
+            // (Any sheet and kind read the leased keys right: the starting ones come out with the top bit.)
+            let start = crate::sync_pack::Start::new(0, crate::sync_obj::ObjKind::Merge, 0);
+            let ids = e.get(2).and_then(Json::as_str).and_then(|t| crate::sync_pack::Ids::unpack(t, Some(&start)).ok()).unwrap_or_default();
+            for k in ids.0 {
                 if k >> 63 == 0 {
                     top = top.max(k);
                 }

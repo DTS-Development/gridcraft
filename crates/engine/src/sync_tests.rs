@@ -981,11 +981,16 @@ fn big_sheet_timing() {
             let d = room.clients[0].doc();
             let runs = d.sync_line_ids().expect("ids").0.get(&(1, true)).map_or(0, |l| l.run_count());
             // What one who comes in now receives besides the file, and one working out of the merges.
-            let meta = d.sync_snapshot().map_or(0, |x| x.1.len());
+            let text = d.sync_snapshot().map(|x| x.1).unwrap_or_default();
+            let meta = text.len();
+            // How much of it each part takes (KB).
+            let parts: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let part = |k: &str| parts.get(k).map_or(0, |v| v.to_string().len() / 1024);
+            let parts = format!("lids {} recs {} keys {} order {}", part("lids"), part("recs"), part("keys"), part("order"));
             let from = t.elapsed();
             d.sync_settle_merges();
             let settle = t.elapsed() - from;
-            laps.push(format!("{}: {lap:?} ({runs} runs, meta {} KB, settle {settle:?})", k - 99, meta / 1024));
+            laps.push(format!("{}: {lap:?} ({runs} runs, meta {} KB [{parts}], settle {settle:?})", k - 99, meta / 1024));
             lap = std::time::Duration::ZERO;
         }
     }
