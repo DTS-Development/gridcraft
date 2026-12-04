@@ -3082,6 +3082,11 @@ impl DocState {
     /// After a command ran (and its edit was collected): an undoable one (`label`: its name) is a
     /// step of the undo history, an undo's or redo's edit a step of the other one; other edits are
     /// not recorded.
+    ///
+    /// Invariant: an edit left out of the history moves no line (the recorded steps are moved over
+    /// the others' ops only, in the rebase, not over mine). Every command that inserts or deletes
+    /// rows or columns is undoable; one that is not, and moved lines, would leave the steps before
+    /// it pointing at the wrong places.
     pub(crate) fn sync_record(&mut self, label: Option<&str>) {
         let Some(st) = self.sync.as_mut() else { return };
         let inv = st.last_inv.take();
