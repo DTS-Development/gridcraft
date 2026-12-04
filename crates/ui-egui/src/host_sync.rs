@@ -133,7 +133,8 @@ impl SheetApp {
     /// Handle the host's sync messages, then queue what goes out. Cheap when sync is not in use.
     pub fn pump_sync(&mut self) {
         self.take_blobs();
-        while let Some(m) = self.host_sync.inbox.pop_front() {
+        while let Some(mut m) = self.host_sync.inbox.pop_front() {
+            self.join_applies(&mut m);
             if !self.handle_sync(&m) {
                 self.host_sync.inbox.push_front(m);
                 break;
@@ -482,18 +483,49 @@ impl SheetApp {
         seq.is_none_or(|s| s == out)
     }
 
-    /// Takes in a `collab-apply`; `false` when it waits for picture bytes (asked for).
-    fn apply_changes(&mut self, m: &Json) -> bool {
-        let Some(changes) = m.get("changes").and_then(Json::as_array) else { return true };
-        // Pictures this page has not seen: asked for, and the message waits for them.
-        let missing: Vec<String> = changes
-            .iter()
+    /// The pictures of a `collab-apply` this page has not seen.
+    fn missing_blobs(&self, m: &Json) -> Vec<String> {
+        m.get("changes")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(|c| c.pointer("/data/blobs").and_then(Json::as_array))
             .flatten()
             .filter_map(Json::as_str)
             .filter(|h| !self.host_sync.blobs.contains_key(*h))
             .map(str::to_string)
-            .collect();
+            .collect()
+    }
+
+    /// `collab-apply` messages waiting one after another are taken in as one (their changes in
+    /// order, the last floor): the work after the entries (places, the resync check, the sheet
+    /// order) is done once, not once a message, which matters when a tab comes back with many.
+    /// Only ones that need no picture bytes join, so none holds up another.
+    fn join_applies(&mut self, m: &mut Json) {
+        let apply = |x: &Json| x.get("type").and_then(Json::as_str) == Some("gridcraft:collab-apply") && x.get("changes").is_some_and(Json::is_array);
+        if !apply(m) || !self.host_sync.on() || self.host_sync.resyncing || !self.missing_blobs(m).is_empty() {
+            return;
+        }
+        while let Some(next) = self.host_sync.inbox.front() {
+            if !apply(next) || !self.missing_blobs(next).is_empty() {
+                break;
+            }
+            let Some(mut next) = self.host_sync.inbox.pop_front() else { break };
+            if let (Some(all), Some(more)) = (m.get_mut("changes").and_then(Json::as_array_mut), next.get_mut("changes").and_then(Json::as_array_mut)) {
+                all.append(more);
+            }
+            let floor = [m.get("floor"), next.get("floor")].into_iter().flatten().filter_map(Json::as_u64).max();
+            if let (Some(f), Some(o)) = (floor, m.as_object_mut()) {
+                o.insert("floor".into(), json!(f));
+            }
+        }
+    }
+
+    /// Takes in a `collab-apply`; `false` when it waits for picture bytes (asked for).
+    fn apply_changes(&mut self, m: &Json) -> bool {
+        let Some(changes) = m.get("changes").and_then(Json::as_array) else { return true };
+        // Pictures this page has not seen: asked for, and the message waits for them.
+        let missing = self.missing_blobs(m);
         if !missing.is_empty() {
             for h in missing {
                 if self.host_sync.asked.insert(h.clone()) {
@@ -934,6 +966,38 @@ mod tests {
         b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
         b.pump_sync();
         assert_eq!(sent(&mut b, "collab-resync").len(), 1);
+    }
+
+    /// `collab-apply` messages waiting together are taken in with one engine call (their changes in
+    /// order, the last floor); one waiting for picture bytes stays a message of its own.
+    #[test]
+    fn waiting_changes_are_taken_in_together() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        let mut msgs = Vec::new();
+        for (k, cell) in ["A1", "A2", "A3"].into_iter().enumerate() {
+            set(&mut a, cell, &format!("{k}"));
+            let m = sent(&mut a, "collab-changed").remove(0);
+            a.host_sync.inbox.push_back(apply(k as u64 + 1, &m, true));
+            a.pump_sync();
+            let mut x = apply(k as u64 + 1, &m, false);
+            x["floor"] = json!(k);
+            msgs.push(x);
+        }
+        let mut blob = msgs[2].clone();
+        blob["changes"][0]["data"]["blobs"] = json!(["0".repeat(64)]);
+        b.host_sync.inbox.extend([msgs[1].clone(), msgs[2].clone(), blob]);
+        let mut first = msgs[0].clone();
+        b.join_applies(&mut first);
+        assert_eq!(first["changes"].as_array().map(Vec::len), Some(3), "the next two joined");
+        assert_eq!(first["floor"], 2, "the last floor");
+        assert_eq!(b.host_sync.inbox.len(), 1, "the one waiting for bytes did not join");
+        b.host_sync.inbox.clear();
+        b.host_sync.inbox.extend(msgs);
+        b.pump_sync();
+        assert_eq!((shown(&b, "A1"), shown(&b, "A2"), shown(&b, "A3")), ("0".into(), "1".into(), "2".into()));
+        assert_eq!(rev_of(&b), 3);
+        assert!(b.host_sync.inbox.is_empty());
     }
 
     /// Messages after an open wait for that file; an open without `sync` turns syncing off.
