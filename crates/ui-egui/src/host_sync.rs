@@ -38,6 +38,16 @@ const STARVED: u64 = 256;
 /// Wait before asking again after a temporary refusal (`rate`, `store`).
 const LEASE_RETRY_MS: f64 = 3000.0;
 
+/// Ops in one batch at most (the server takes 2,000; as wordcraft).
+const MAX_BATCH_OPS: usize = 1_000;
+
+/// A batch's ops in JSON at most (the server refuses a change over 1 MiB; pictures are counted
+/// whole, though big ones travel on the blob channel).
+const MAX_BATCH_BYTES: usize = 960 * 1024;
+
+/// Wait before sending again after an `invalid`/`limit` refusal.
+const REFUSED_RETRY_MS: f64 = 5000.0;
+
 /// Asks again this many times when a grant starts at or below the ids the workbook uses.
 const LOW_GRANT_RETRIES: u8 = 2;
 
@@ -102,6 +112,11 @@ pub struct HostSync {
     resyncing: bool,
     /// The revision a `stale` refusal was last answered at; again at the same one, the page resyncs.
     stale_at: Option<u64>,
+    /// Ops per batch after `invalid`/`limit` refusals (half the refused batch each time); `None` is
+    /// [`MAX_BATCH_OPS`]. Back to it when my batch is ordered.
+    ops_cap: Option<usize>,
+    /// After such a refusal nothing goes out until this time (ms).
+    hold_until: Option<f64>,
     /// Picture bytes by hash (base64), sent or received.
     blobs: HashMap<String, String>,
     /// Hashes sent with `collab-blob-out` (the host keeps them uploaded).
@@ -122,7 +137,7 @@ impl HostSync {
     /// picture bytes. The page repaints then, so an idle page does not wait for good.
     pub fn wake_in(&self) -> Option<std::time::Duration> {
         let blob_end = self.blob_wait_since.map(|t| t + BLOB_WAIT_MS);
-        let at = [self.lease_retry_at, blob_end].into_iter().flatten().reduce(f64::min)?;
+        let at = [self.lease_retry_at, self.hold_until, blob_end].into_iter().flatten().reduce(f64::min)?;
         Some(std::time::Duration::from_millis((at - crate::now_ms()).max(0.0) as u64))
     }
 
@@ -238,15 +253,10 @@ impl SheetApp {
                 match reason {
                     "stale" => self.on_stale(num("seq")),
                     "missing-blob" => self.on_missing_blob(num("seq"), m.get("hashes")),
+                    "invalid" | "limit" => self.on_refused(num("seq"), reason),
                     // Any other refused change will never be confirmed: it is taken off (laid again
                     // after the reset it would be turned down again) and the page catches up.
-                    _ => {
-                        if self.refused_is_inflight(num("seq")) {
-                            let t = self.sync_doc_mut().and_then(|d| d.sync_abandon());
-                            self.host_sync.turned_down = self.host_sync.turned_down.take().or(t);
-                        }
-                        self.resync(&format!("the server refused a change ({reason})"))
-                    }
+                    _ => self.turned_down(num("seq"), &format!("the server refused a change ({reason})")),
                 }
             }
             Some("gridcraft:collab-ids") if on => self.on_ids(m),
@@ -465,6 +475,65 @@ impl SheetApp {
         log::info!("sync: a change was sent too late and is sent again");
     }
 
+    /// A refused batch will never be confirmed: it is taken off (laid again after the reset it
+    /// would be turned down again) and the page catches up.
+    fn turned_down(&mut self, seq: Option<u64>, why: &str) {
+        if self.refused_is_inflight(seq) {
+            let t = self.sync_doc_mut().and_then(|d| d.sync_abandon());
+            self.host_sync.turned_down = self.host_sync.turned_down.take().or(t);
+        }
+        self.resync(why)
+    }
+
+    /// My batch was refused as `invalid` (too many ops) or `limit` (too large): the same batch
+    /// would be refused again, so after a pause the edits go out in batches half the size. A
+    /// single op refused again is turned down (see [`Self::turned_down`]). A refusal naming a
+    /// batch no longer on its way is ignored.
+    fn on_refused(&mut self, seq: Option<u64>, reason: &str) {
+        if self.host_sync.resyncing || !self.refused_is_inflight(seq) {
+            return;
+        }
+        let Some(n) = self.sync_doc().and_then(|d| d.sync_inflight_len()) else { return };
+        // Halved from the refused batch's size (it may be far below the most allowed), so one op
+        // alone is reached soon.
+        let cap = self.host_sync.ops_cap.unwrap_or(MAX_BATCH_OPS).min(n);
+        let lang = self.ui.language;
+        let text = if reason == "limit" { "A change was too large to share; it is tried again shortly." } else { "A change couldn't be shared; it is tried again shortly." };
+        if cap <= 1 {
+            return self.turned_down(seq, &format!("the server refused a change whatever its size ({reason})"));
+        }
+        if let Some(d) = self.sync_doc_mut() {
+            d.sync_requeue();
+        }
+        self.host_sync.ops_cap = Some(cap / 2);
+        self.host_sync.hold_until = Some(crate::now_ms() + REFUSED_RETRY_MS);
+        self.toast = Some((lang.tr(text).to_string(), crate::now_ms()));
+    }
+
+    /// A message to the host could not be handed over. A lost change would keep the batch on its
+    /// way waiting for good (and every edit after it): the page catches up instead.
+    pub fn sync_not_sent(&mut self, m: &Json) {
+        if self.host_sync.on() && m["type"] == "gridcraft:collab-changed" {
+            self.resync("a change could not be handed to the page");
+        }
+    }
+
+    /// Tells the engine how large my next batch may be: nothing while a refusal is waited out.
+    fn set_send_cap(&mut self) {
+        let hs = &mut self.host_sync;
+        if hs.hold_until.is_some_and(|t| crate::now_ms() < t) {
+            if let Some(d) = self.sync_doc_mut() {
+                d.sync_set_send_cap(0, MAX_BATCH_BYTES);
+            }
+            return;
+        }
+        hs.hold_until = None;
+        let ops = hs.ops_cap.unwrap_or(MAX_BATCH_OPS);
+        if let Some(d) = self.sync_doc_mut() {
+            d.sync_set_send_cap(ops, MAX_BATCH_BYTES);
+        }
+    }
+
     /// My batch names pictures the server does not have (cleaned up meanwhile): they go up again,
     /// then the batch.
     fn on_missing_blob(&mut self, seq: Option<u64>, hashes: Option<&Json>) {
@@ -547,6 +616,8 @@ impl SheetApp {
         let n = mine.len();
         places.splice(0..0, mine);
         let held = d.sync_hold_places(&places);
+        self.set_send_cap();
+        let Some(d) = self.sync_doc_mut() else { return true };
         let applied = d.sync_apply(&entries);
         if let Some(held) = held {
             let mut now = d.sync_find_places(held).into_iter();
@@ -576,6 +647,7 @@ impl SheetApp {
                 }
                 if own {
                     self.host_sync.stale_at = None;
+                    self.host_sync.ops_cap = None;
                 }
                 self.send_batches(next);
             }
@@ -669,6 +741,7 @@ impl SheetApp {
                 let top = hs.granted_top.saturating_sub(1);
                 self.ask_lease(top);
             }
+            self.set_send_cap();
             let batches = self.sync_doc_mut().map(|d| d.sync_take_local()).unwrap_or_default();
             self.send_batches(batches);
             // My edits waited so long that the lines they name may be gone from the others' lists.
@@ -950,8 +1023,8 @@ mod tests {
         a.pump_sync();
         assert_eq!(a.session.active().unwrap().sync_pending(), 0, "a's change is confirmed");
         assert_eq!(rev_of(&a), 1);
-        // A refused change (other than stale) asks for a resync.
-        b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "invalid" }));
+        // A refused change (other than stale, missing-blob, invalid, limit) asks for a resync.
+        b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "forbidden" }));
         b.pump_sync();
         assert_eq!(sent(&mut b, "collab-resync").len(), 1);
     }
@@ -1197,6 +1270,61 @@ mod tests {
         a.host_sync.inbox.push_back(ids(900_000));
         a.pump_sync();
         assert!(!a.session.read_only());
+    }
+
+    /// An edit larger than a batch goes in several, each within the cap; a batch refused as
+    /// `invalid`/`limit` goes again after a pause in batches half its size, a single op refused
+    /// again is turned down and the page resyncs (no loop); my batch ordered lets batches grow
+    /// back (review 12-04 core B C2).
+    #[test]
+    fn a_refused_batch_goes_again_in_smaller_batches() {
+        let reject = |m: &Json, reason: &str| json!({ "type": "gridcraft:collab-reject", "seq": m["seq"], "region": "doc", "reason": reason });
+        let mut a = joined(1000);
+        a.run("home.rowHeight", json!({ "rows": "1:1500", "height": 30 })).unwrap();
+        a.pump_sync();
+        let first = sent(&mut a, "collab-changed").remove(0);
+        assert_eq!(first["data"]["ops"].as_array().unwrap().len(), MAX_BATCH_OPS, "one command, cut at the cap");
+        a.host_sync.inbox.push_back(apply(1, &first, true));
+        a.pump_sync();
+        let rest = sent(&mut a, "collab-changed").remove(0);
+        assert_eq!(rest["data"]["ops"].as_array().unwrap().len(), 500, "the rest once the first is ordered");
+        a.host_sync.inbox.push_back(apply(2, &rest, true));
+        a.pump_sync();
+        a.run("home.rowHeight", json!({ "rows": "1:6", "height": 50 })).unwrap();
+        a.pump_sync();
+        let mut m = sent(&mut a, "collab-changed").remove(0);
+        let total = m["data"]["ops"].as_array().unwrap().len();
+        let mut sizes = vec![];
+        for round in 0.. {
+            assert!(round <= 4, "never turned down: {sizes:?}");
+            a.host_sync.inbox.push_back(reject(&m, if round % 2 == 0 { "limit" } else { "invalid" }));
+            a.pump_sync();
+            if !sent(&mut a, "collab-resync").is_empty() {
+                break;
+            }
+            assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("too large") || t.0.contains("shared")), "{:?}", a.toast);
+            assert!(sent(&mut a, "collab-changed").is_empty(), "not at once");
+            a.host_sync.inbox.push_back(reject(&m, "invalid"));
+            a.host_sync.hold_until = Some(0.0);
+            a.pump_sync();
+            m = sent(&mut a, "collab-changed").pop().expect("sent again after the pause");
+            sizes.push(m["data"]["ops"].as_array().unwrap().len());
+        }
+        assert!(sizes[0] <= total / 2 && sizes.last() == Some(&1), "{total} -> {sizes:?}");
+        assert!(a.host_sync.turned_down.is_some(), "the single op is not laid again after the reset");
+        let mut b = joined(5000);
+        b.run("home.rowHeight", json!({ "rows": "1:4", "height": 50 })).unwrap();
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        b.host_sync.inbox.push_back(reject(&m, "limit"));
+        b.pump_sync();
+        assert_eq!(b.host_sync.ops_cap, Some(m["data"]["ops"].as_array().unwrap().len() / 2));
+        b.host_sync.hold_until = Some(0.0);
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        b.host_sync.inbox.push_back(apply(1, &m, true));
+        b.pump_sync();
+        assert_eq!(b.host_sync.ops_cap, None);
     }
 
     /// A view-only page joins without ids (the server gives it none) and takes the others' edits.

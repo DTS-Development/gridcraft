@@ -215,6 +215,7 @@ impl Bridge {
             let sent = js_sys::JSON::parse(&m.to_string()).is_ok_and(|m| self.parent.post_message(&m, &self.origin).is_ok());
             if !sent {
                 log::error!("couldn't send {} to the page", m["type"]);
+                app.sync_not_sent(&m);
             }
         }
         // First, so a `save` request counts as saved in this very pass.

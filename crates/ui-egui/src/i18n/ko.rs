@@ -1433,6 +1433,8 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "{n} edit(s) not yet confirmed by the server could not be kept." => "서버가 아직 확정하지 않은 편집 {n}개를 살리지 못했습니다.",
         "Editing is paused: {why}." => "편집을 멈췄습니다: {why}.",
         "A picture could not be fetched from the server." => "서버에서 그림을 받아 오지 못했습니다.",
+        "A change was too large to share; it is tried again shortly." => "변경이 너무 커서 공유하지 못했습니다. 잠시 뒤 다시 보냅니다.",
+        "A change couldn't be shared; it is tried again shortly." => "변경을 공유하지 못했습니다. 잠시 뒤 다시 보냅니다.",
         "the document has no more ids to give out" => "문서에서 더 내줄 번호가 없습니다",
         "you have used up your share of ids in this document" => "이 문서에서 내게 배정된 번호를 모두 썼습니다",
         "this page is view-only" => "이 페이지는 보기 전용입니다",

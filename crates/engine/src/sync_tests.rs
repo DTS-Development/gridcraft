@@ -87,6 +87,7 @@ impl Room {
                 if let Some(w) = gc_window() {
                     d.sync_set_gc_window(w);
                 }
+                send_cap(d);
                 Client { s, seen: 0 }
             })
             .collect();
@@ -3755,6 +3756,13 @@ fn undoing_deletes_at_once_gives_out_ids_that_do_not_meet() {
     assert_converged(&mut room, 0);
 }
 
+/// `SYNC_CAP=n`: a batch holds `n` ops at most, so a command's edit often goes in several.
+fn send_cap(d: &mut DocState) {
+    if let Some(n) = std::env::var("SYNC_CAP").ok().and_then(|x| x.parse().ok()) {
+        d.sync_set_send_cap(n, usize::MAX);
+    }
+}
+
 /// `SYNC_GC=w`: the id lists drop lines dead more than `w` orders below the server's floor, which
 /// the test server sends (the fuzz runs with a small window, so that it happens often).
 /// (A test of its own sets it with [`GC_TEST`].)
@@ -3912,6 +3920,7 @@ fn rejoin_client(room: &mut Room, i: usize, from: usize) {
     let d = s.active_mut().expect("doc");
     let lease = NEXT_LEASE.with(|c| c.replace(c.get() + 1000));
     d.sync_join(&meta, (lease, 1000), rev, 0).expect("join");
+    send_cap(d);
     if let Some(w) = gc_window() {
         d.sync_set_gc_window(w);
     }
@@ -4366,3 +4375,31 @@ fn a_lease_past_the_largest_id_is_turned_down() {
     let d = s.active_mut().expect("doc");
     assert!(d.sync_enable(&[7], (max, 1), 0, 0).is_err());
 }
+
+/// One command with more ops than a batch holds goes out in several batches, in order, each
+/// within the cap; the others end with all of it, and its undo takes all of it back (review
+/// 12-04 core B C2).
+#[test]
+fn an_edit_larger_than_a_batch_goes_in_several() {
+    let mut room = Room::new(2);
+    room.clients[0].doc().sync_set_send_cap(3, usize::MAX);
+    room.clients[0].s.execute("home.rowHeight", json!({"rows": "1:20", "height": 40})).expect("height");
+    room.settle();
+    let mine: Vec<usize> = room.server.log.iter().filter(|e| e.0 == 0).map(|e| e.3.len()).collect();
+    assert!(mine.len() >= 7 && mine.iter().all(|&n| n <= 3), "{mine:?}");
+    let tall = |room: &mut Room, i: usize| (0..20).filter(|&r| (room.clients[i].doc().wb.sheets[0].row_height(r) - 40.0).abs() < 0.5).count();
+    assert_eq!(tall(&mut room, 1), 20);
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+    room.settle();
+    assert_eq!(tall(&mut room, 1), 0, "taken back everywhere");
+    assert_converged(&mut room, 0);
+    // No ops: nothing goes out until a cap is set again.
+    room.clients[0].doc().sync_set_send_cap(0, usize::MAX);
+    set(&mut room, 0, "A1", 1.0);
+    room.flush(0);
+    assert_eq!(room.clients[0].doc().sync_inflight_seq(), None, "held back");
+    room.clients[0].doc().sync_set_send_cap(usize::MAX, usize::MAX);
+    room.settle();
+    assert_eq!(value_at(&mut room, 1, "A1"), "1");
+}
+

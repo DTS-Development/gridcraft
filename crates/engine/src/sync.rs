@@ -454,9 +454,15 @@ pub struct SyncState {
     /// others).
     applied: Option<Keys>,
     /// My edits are counted (`edits`); `sent` were in the batch on its way, `acked` are ordered.
+    /// `split`: the batch on its way left some of them behind (see [`DocState::sync_set_send_cap`]),
+    /// so its order confirms none for sure.
     edits: u64,
     sent: u64,
     acked: u64,
+    split: bool,
+    /// The most ops and JSON bytes in one batch (the server turns a larger one down); no ops holds
+    /// my edits back.
+    send_cap: (usize, usize),
     /// The server's floor as last told, how far behind it the id lists keep dead lines (see
     /// [`DocState::sync_gc`]), and the order they were last cleared up to.
     pub(crate) floor: u64,
@@ -2554,6 +2560,8 @@ impl DocState {
             edits: 0,
             sent: 0,
             acked: 0,
+            split: false,
+            send_cap: (usize::MAX, usize::MAX),
             names_moved: false,
             notices: Vec::new(),
             rejected: Vec::new(),
@@ -2808,11 +2816,34 @@ impl DocState {
             st.resync = Some("an edit held back too long names lines the others may have dropped".to_string());
             return Vec::new();
         }
-        let b = st.client.next_send();
+        let (most, bytes) = st.send_cap;
+        if most == 0 {
+            return Vec::new();
+        }
+        // As many ops from the front as fit (one at least): the rest go in the next batch.
+        let mut n = 0;
+        let mut size = 0;
+        for op in st.client.buffered().iter().take(most) {
+            size += serde_json::to_vec(op).map_or(0, |v| v.len()) + 1;
+            if n > 0 && size > bytes {
+                break;
+            }
+            n += 1;
+        }
+        let b = st.client.next_send_upto(n);
         if b.is_some() {
             st.sent = st.edits;
+            st.split = !st.client.buffered().is_empty();
         }
         b.into_iter().collect()
+    }
+
+    /// The most ops and JSON bytes (pictures counted whole) a batch of mine holds; `ops` 0 holds
+    /// my edits back until it is set again. An edit larger than that goes in several batches.
+    pub fn sync_set_send_cap(&mut self, ops: usize, bytes: usize) {
+        if let Some(st) = self.sync.as_mut() {
+            st.send_cap = (ops, bytes);
+        }
     }
 
     /// Sets how far behind the floor the id lists keep dead lines (tests make it small).
@@ -3323,7 +3354,10 @@ impl DocState {
                 continue;
             }
             if got.own {
-                st.acked = st.sent;
+                // A batch that left part of my edits behind confirms them only with the last part.
+                if !st.split {
+                    st.acked = st.sent;
+                }
             } else {
                 let lines = st.client.pending().iter().any(|o| matches!(o, Op::Lines { .. }));
                 for redo in [false, true] {
