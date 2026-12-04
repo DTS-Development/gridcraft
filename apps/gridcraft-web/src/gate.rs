@@ -251,6 +251,23 @@ pub fn turn_down_too_deep(m: &mut serde_json::Value) {
     }
 }
 
+/// A JS number as JSON: a whole one in the range of `u64` (`i64` below zero) is an integer, as
+/// `JSON.parse` of the text gave before; ids above 2^53 come rounded either way (a JS number holds
+/// no more), but an op naming one still reads.
+pub fn json_number(f: f64) -> serde_json::Value {
+    if !f.is_finite() {
+        return serde_json::Value::Null;
+    }
+    // (2^64 is exact as a double; `as` would cap it to `u64::MAX`.)
+    if f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        return serde_json::Value::from(f as u64);
+    }
+    if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..0.0).contains(&f) {
+        return serde_json::Value::from(f as i64);
+    }
+    serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +604,28 @@ mod tests {
         let before = state.clone();
         turn_down_too_deep(&mut state);
         assert_eq!(state, before);
+    }
+
+    /// A whole number past 2^53 (the line ids a sheet starts with) comes in as an integer: an op
+    /// naming one reads (it was taken as a float, and the whole change in with no ops).
+    #[test]
+    fn a_large_whole_number_is_an_integer() {
+        use serde_json::json;
+        let id = ((1u64 << 62) | (7 << 22) | 5) as f64;
+        let ids = json!({"base": 0, "before": json_number(id), "after": 0, "del": [[json_number(id), 1]]});
+        let op = json!([{"k": "Lines", "s": 1, "rows": true, "at": 3, "count": 1, "insert": false, "holes": [], "ids": ids}]);
+        assert!(serde_json::from_value::<Vec<gridcraft_engine::sync::Op>>(op.clone()).is_ok());
+        // (As a float, as it came before, the op does not read.)
+        let float = serde_json::Value::Number(serde_json::Number::from_f64(id).unwrap());
+        let mut was = op;
+        was[0]["ids"]["before"] = float;
+        assert!(serde_json::from_value::<Vec<gridcraft_engine::sync::Op>>(was).is_err());
+        assert_eq!(json_number((1u64 << 63) as f64), json!(1u64 << 63));
+        assert_eq!(json_number(-((1u64 << 60) as f64)), json!(-(1i64 << 60)));
+        assert_eq!(json_number(3.0), json!(3));
+        assert_eq!(json_number(-2.0), json!(-2));
+        assert_eq!(json_number(0.5), json!(0.5));
+        assert_eq!(json_number(18_446_744_073_709_551_616.0), json!(18_446_744_073_709_551_616.0));
+        assert_eq!(json_number(f64::NAN), serde_json::Value::Null);
     }
 }

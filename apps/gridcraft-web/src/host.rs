@@ -734,14 +734,7 @@ fn js_to_json(v: &JsValue, depth: u32, deep: &mut bool) -> Option<serde_json::Va
         return Some(J::Bool(b));
     }
     if let Some(f) = v.as_f64() {
-        if !f.is_finite() {
-            return Some(J::Null);
-        }
-        // (Integers up to 2^53 are exact in a JS number.)
-        if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
-            return Some(if f >= 0.0 { J::from(f as u64) } else { J::from(f as i64) });
-        }
-        return serde_json::Number::from_f64(f).map(J::Number);
+        return Some(crate::gate::json_number(f));
     }
     if let Some(s) = v.as_string() {
         return Some(J::String(s));
