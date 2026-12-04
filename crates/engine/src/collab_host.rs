@@ -24,9 +24,9 @@ impl DocState {
         self.sync.as_ref()?.client.resend().map(|b| b.ops.len())
     }
 
-    /// My batch on its way was refused (`stale`, `missing-blob`): its edits go back in front of the
-    /// waiting ones and go out again, as a new batch on the revision the page has now, with the
-    /// transform log kept. `false` when no batch was on its way.
+    /// My batch on its way was refused (`stale`, `missing-blob`, `invalid`, `limit`): its edits go
+    /// back in front of the waiting ones and go out again, as a new batch on the revision the page
+    /// has now, with the transform log kept. `false` when no batch was on its way.
     pub fn sync_requeue(&mut self) -> bool {
         self.sync.as_mut().is_some_and(|st| {
             st.old_looked = None;
