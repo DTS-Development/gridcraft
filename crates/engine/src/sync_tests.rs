@@ -4282,3 +4282,46 @@ fn table_rows_taken_back_while_renamed_and_emptied_agree() {
         assert_converged(&mut room, 0);
     }
 }
+
+/// Two steps taken back at once (the undo list): each goes to the redo list under its own name, and
+/// making both again puts them back (review 12-04 core A C1).
+#[test]
+fn undoing_two_steps_at_once_keeps_both_for_redo() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J1", 1.0);
+    room.clients[0].s.execute("home.rowHeight", json!({"rows": "3:3", "height": 40})).expect("height");
+    set(&mut room, 0, "J2", 2.0);
+    room.settle();
+    let (undo_names, _) = room.clients[0].doc().sync_history_labels().expect("labels");
+    room.clients[0].s.execute("edit.undo", json!({"steps": 2})).expect("undo");
+    room.settle();
+    let (left, redo_names) = room.clients[0].doc().sync_history_labels().expect("labels");
+    assert_eq!(left, undo_names[2..].to_vec());
+    assert_eq!(redo_names, undo_names[..2].iter().rev().cloned().collect::<Vec<_>>(), "the redo list names the steps taken back");
+    assert_eq!((value_at(&mut room, 1, "J2"), value_at(&mut room, 1, "J1")), ("-".into(), "1".into()));
+    assert!((room.clients[1].doc().wb.sheets[0].row_height(2) - 40.0).abs() > 0.5, "the height is taken back");
+    room.clients[0].s.execute("edit.redo", json!({"steps": 2})).expect("redo");
+    room.settle();
+    assert_eq!(value_at(&mut room, 1, "J2"), "2");
+    assert!((room.clients[1].doc().wb.sheets[0].row_height(2) - 40.0).abs() < 0.5, "the height is back");
+    let (again, none) = room.clients[0].doc().sync_history_labels().expect("labels");
+    assert_eq!((again, none), (undo_names, Vec::new()));
+    assert_converged(&mut room, 0);
+}
+
+/// A command that panicked while taking a step back leaves no half-taken step for the next
+/// command to record, and the room is read again (review 12-04 core A W2).
+#[test]
+fn a_command_that_failed_part_way_leaves_no_step_behind() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J1", 1.0);
+    room.settle();
+    let d = room.clients[0].doc();
+    assert!(d.sync_undo_take(false).is_some());
+    d.sync_command_failed();
+    assert!(d.sync_take_resync().is_some(), "the room is read again");
+    set(&mut room, 0, "J2", 2.0);
+    let (undo_names, redo_names) = room.clients[0].doc().sync_history_labels().expect("labels");
+    assert_eq!(undo_names, vec!["Set Values".to_string()]);
+    assert!(redo_names.is_empty(), "{redo_names:?}");
+}

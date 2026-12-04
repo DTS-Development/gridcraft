@@ -3029,6 +3029,17 @@ impl DocState {
         }
     }
 
+    /// A command panicked (its workbook was put back as it was before it): what it logged of
+    /// itself (line edits, a step being taken back) goes, and the room is read again, since the
+    /// line ids may have moved with lines the workbook no longer has.
+    pub(crate) fn sync_command_failed(&mut self) {
+        let Some(st) = self.sync.as_mut() else { return };
+        st.struct_log.clear();
+        st.replaying = None;
+        st.last_inv = None;
+        st.resync.get_or_insert_with(|| "a command failed part way".to_string());
+    }
+
     /// Whether there is an edit of mine to take back (or to make again).
     pub fn sync_can_undo(&self, redo: bool) -> bool {
         self.sync.as_ref().is_some_and(|st| !if redo { &st.hist_redo } else { &st.hist }.is_empty())

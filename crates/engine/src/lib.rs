@@ -432,6 +432,7 @@ impl Session {
                     d.wb = wb.clone();
                     d.selection = sel.clone();
                     d.calc.rebuild(&d.wb);
+                    d.sync_command_failed();
                 }
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
