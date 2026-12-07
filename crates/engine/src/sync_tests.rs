@@ -4491,6 +4491,30 @@ fn an_edit_larger_than_a_batch_goes_in_several() {
     assert_eq!(value_at(&mut room, 1, "A1"), "1");
 }
 
+/// While a batch of mine is on its way the waiting edits are not sized for a next one (the host
+/// asks every frame): nothing is serialized until it is ordered back (review 12-04 performance W1).
+#[test]
+fn the_waiting_edits_are_not_sized_while_a_batch_is_out() {
+    let mut room = Room::new(2);
+    room.clients[0].doc().sync_set_send_cap(3, usize::MAX);
+    room.clients[0].s.execute("home.rowHeight", json!({"rows": "1:20", "height": 40})).expect("height");
+    room.flush(0);
+    let sent = room.server.log.len();
+    assert_eq!(sent, 1, "the first part went");
+    crate::sync::OPS_SIZED.with(|c| c.set(0));
+    for _ in 0..5 {
+        room.flush(0);
+    }
+    set(&mut room, 0, "A1", 1.0);
+    room.flush(0);
+    assert_eq!(crate::sync::OPS_SIZED.with(std::cell::Cell::get), 0, "nothing sized while one is out");
+    assert_eq!(room.server.log.len(), sent, "nothing more went");
+    room.settle();
+    assert!(crate::sync::OPS_SIZED.with(std::cell::Cell::get) > 0, "sized again once it came back");
+    assert_eq!(value_at(&mut room, 1, "A1"), "1");
+    assert_converged(&mut room, 0);
+}
+
 /// Sheet names that differ in a non-ASCII letter's case are two sheets to the workbook (it
 /// matches names by ASCII case) and so to the formulas that travel: each names its own sheet
 /// (review 12-04 core B S7).

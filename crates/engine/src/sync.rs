@@ -463,6 +463,9 @@ pub struct SyncState {
     sent: u64,
     acked: u64,
     split: bool,
+    /// A batch of mine is on its way (the client's own flag, kept here so the frame-by-frame
+    /// [`DocState::sync_take_local`] can tell without copying the batch).
+    pub(crate) out: bool,
     /// The most ops and JSON bytes in one batch (the server turns a larger one down); no ops holds
     /// my edits back.
     send_cap: (usize, usize),
@@ -784,6 +787,8 @@ thread_local! {
     pub(crate) static LINES_DROPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Runs the id lists dropped in [`DocState::sync_gc`].
     pub(crate) static GC_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Ops [`DocState::sync_take_local`] sized to make a batch.
+    pub(crate) static OPS_SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Totals for the tests to report: resync heals and id list alignments.
@@ -2701,6 +2706,7 @@ impl DocState {
             sent: 0,
             acked: 0,
             split: false,
+            out: false,
             send_cap: (usize::MAX, usize::MAX),
             names_moved: false,
             notices: Vec::new(),
@@ -2973,8 +2979,11 @@ impl DocState {
                 return Vec::new();
             }
         }
+        debug_assert_eq!(st.out, st.client.resend().is_some(), "sync: the batch-out flag went astray");
         let (most, bytes) = st.send_cap;
-        if most == 0 {
+        // (Nothing goes while a batch is on its way: the sizes below are not worked out for nothing
+        // every frame.)
+        if most == 0 || st.out {
             return Vec::new();
         }
         // As many ops from the front as fit (one at least): the rest go in the next batch.
@@ -2982,6 +2991,8 @@ impl DocState {
         let mut size = 0;
         for op in st.client.buffered().iter().take(most) {
             size += serde_json::to_vec(op).map_or(0, |v| v.len()) + 1;
+            #[cfg(test)]
+            OPS_SIZED.with(|c| c.set(c.get() + 1));
             if n > 0 && size > bytes {
                 break;
             }
@@ -2989,6 +3000,7 @@ impl DocState {
         }
         let b = st.client.next_send_upto(n);
         if b.is_some() {
+            st.out = true;
             st.sent = st.edits;
             st.split = !st.client.buffered().is_empty();
         }
@@ -3519,6 +3531,7 @@ impl DocState {
             }
             let pend = st.client.pending();
             if got.own {
+                st.out = false;
                 // A batch that left part of my edits behind confirms them only with the last part.
                 if !st.split {
                     st.acked = st.sent;

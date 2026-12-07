@@ -30,6 +30,7 @@ impl DocState {
     pub fn sync_requeue(&mut self) -> bool {
         self.sync.as_mut().is_some_and(|st| {
             st.old_looked = None;
+            st.out = false;
             st.client.requeue()
         })
     }
@@ -41,6 +42,7 @@ impl DocState {
     pub fn sync_abandon(&mut self) -> Option<Unconfirmed> {
         let st = self.sync.as_mut()?;
         let ops = st.client.abandon();
+        st.out = false;
         // (Nothing on its way now: the waiting edits are looked at again.)
         st.old_looked = None;
         (!ops.is_empty()).then(|| Unconfirmed { turned_down: ops.len(), ops, clids: st.clids.clone() })
