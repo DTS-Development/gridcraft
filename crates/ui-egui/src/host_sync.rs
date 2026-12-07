@@ -737,6 +737,9 @@ impl SheetApp {
                 let waiting = d.sync_pending() > 0;
                 if own {
                     self.host_sync.stale_at = None;
+                    // The others moved my place with my change (a row put in above it shifts it)
+                    // while my selection stayed: send it again, behind the change.
+                    self.remote.forget_sent();
                     // (Kept down while my edits wait: the rest of a command refused at the full
                     // size would be refused again, and waited out again.)
                     if !waiting {
@@ -1240,6 +1243,68 @@ mod tests {
         assert!(c.session.active().unwrap().sync_active() && !c.session.read_only());
         assert_eq!(shown(&c, "B2"), "saved");
         assert_eq!(rev_of(&c), rev);
+    }
+
+    /// The order the browser check recorded for a page joining a room with edits and no saved copy
+    /// (eval-grid-015): open, a reset to revision 0 (floor 1), the reopen of the same file, the
+    /// change since (rev 1), then the lease. The page syncs, shows the change and takes the next
+    /// one; nothing asks for a resync.
+    #[test]
+    fn a_late_page_reset_to_the_first_revision_takes_the_changes() {
+        let mut a = joined(1000);
+        set(&mut a, "D2", "Q");
+        let q = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &q, true));
+        a.pump_sync();
+        let mut b = page();
+        host_open(&mut b, &book(), true, false);
+        let mut reset = state(0, true, None);
+        reset["floor"] = json!(1);
+        b.host_sync.inbox.push_back(reset);
+        b.pump_sync();
+        host_open(&mut b, &book(), true, false);
+        b.host_sync.inbox.push_back(apply(1, &q, false));
+        b.pump_sync();
+        let ask = sent(&mut b, "collab-id-lease");
+        assert_eq!(ask.len(), 1);
+        b.host_sync.inbox.push_back(ids(100_000));
+        b.pump_sync();
+        assert!(sent(&mut b, "collab-resync").is_empty());
+        assert!(b.session.active().unwrap().sync_active() && !b.session.read_only());
+        assert_eq!(shown(&b, "D2"), "Q");
+        set(&mut a, "E3", "W");
+        let w = sent(&mut a, "collab-changed").remove(0);
+        b.host_sync.inbox.push_back(apply(2, &w, false));
+        b.pump_sync();
+        a.host_sync.inbox.push_back(apply(2, &w, true));
+        a.pump_sync();
+        assert_eq!(shown(&b, "E3"), "W");
+        set(&mut b, "F9", "Y");
+        let y = sent(&mut b, "collab-changed").remove(0);
+        assert_eq!(y["baseRev"], 2);
+        a.host_sync.inbox.push_back(apply(3, &y, false));
+        a.pump_sync();
+        assert_eq!(shown(&a, "F9"), "Y");
+        assert!(sent(&mut b, "collab-resync").is_empty());
+    }
+
+    /// The others move my place with my row insert when it reaches them, while my selection stays
+    /// on the row I put in: once my change is confirmed my place is sent again (it reaches them
+    /// after the change, on the same connection), so they draw it where it is.
+    #[test]
+    fn my_place_is_sent_again_once_my_change_is_confirmed() {
+        let mut a = joined(1000);
+        a.remote.opened(true);
+        assert!(a.cursor_message().is_some());
+        a.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        a.pump_sync();
+        assert!(a.cursor_message().is_none(), "my selection did not move");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        a.pump_sync();
+        let again = a.cursor_message().expect("sent again after the confirmation");
+        assert_eq!(again["pos"]["r1"], 0);
+        assert!(a.cursor_message().is_none());
     }
 
     /// The first lease turned down for good: syncing starts without ids (read-only), and the changes
