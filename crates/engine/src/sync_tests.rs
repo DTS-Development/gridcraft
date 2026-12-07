@@ -5075,3 +5075,25 @@ fn a_command_that_ran_short_and_then_failed_is_put_back_too() {
     room.settle();
     assert_converged(&mut room, 0);
 }
+
+/// A command's point does not keep the room's side of the sync state (the client, the confirmed
+/// copy and its ids, keys and anchors): touching it inside a command is caught in debug builds
+/// (review 12-07, the lead's condition on perf W1).
+#[test]
+#[should_panic(expected = "inside a command")]
+fn the_rooms_side_is_not_touched_inside_a_command() {
+    let mut room = Room::new(2);
+    let d = room.clients[0].doc();
+    let _point = d.sync_point().expect("point");
+    d.sync_take_local();
+}
+
+#[test]
+#[should_panic(expected = "a command changed the room's side")]
+fn a_change_to_the_rooms_side_inside_a_command_is_caught() {
+    let mut room = Room::new(2);
+    let d = room.clients[0].doc();
+    let point = d.sync_point().expect("point");
+    d.sync.as_mut().expect("sync").ckeys.insert((999, crate::sync_obj::ObjKind::Merge), vec![1]);
+    d.sync_overran(&point);
+}

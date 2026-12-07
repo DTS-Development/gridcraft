@@ -843,6 +843,19 @@ struct Point {
     gc_floor: u64,
     resync: Option<String>,
     wanted: u64,
+    /// What the room's side was (see [`room_mark`]).
+    #[cfg(debug_assertions)]
+    mark: RoomMark,
+}
+
+/// Signs that the room's side of the sync state changed (debug builds check a command left it).
+#[cfg(debug_assertions)]
+type RoomMark = (u64, usize, bool, usize, usize, usize, usize);
+
+#[cfg(debug_assertions)]
+fn room_mark(st: &SyncState) -> RoomMark {
+    let anchors = st.canchors.recs.len() + st.canchors.order.len();
+    (st.client.rev(), st.client.buffered().len(), st.client.has_pending(), st.ckeys.len(), st.clids.len(), anchors, Arc::as_ptr(&st.confirmed.wb) as usize)
 }
 
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
@@ -2005,6 +2018,7 @@ impl DocState {
     /// they stand ([`LineIds::gc`]). Every list resolves as before for the edits to come, whenever
     /// each client does this.
     pub(crate) fn sync_gc(&mut self) {
+        self.sync_outside_command();
         let Some(st) = self.sync.as_deref_mut() else { return };
         let floor = st.floor;
         // Lines put in by a command that is not collected yet are in the local lists only.
@@ -3063,6 +3077,7 @@ impl DocState {
     /// Finds what the local edits changed since the last call. The result is a batch to send when
     /// none is on its way (else it waits, and goes out when the one on its way is ordered back).
     pub fn sync_take_local(&mut self) -> Vec<Batch<Op>> {
+        self.sync_outside_command();
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return Vec::new() };
         if st.resync.is_some() {
@@ -3408,6 +3423,8 @@ impl DocState {
             return None;
         }
         st.held = Some(Vec::new());
+        #[cfg(debug_assertions)]
+        let mark = room_mark(st);
         // (Every field, so that a new one is thought about here: kept, or left out and why.)
         let SyncState {
             client: _,
@@ -3473,12 +3490,25 @@ impl DocState {
             gc_floor: *gc_floor,
             resync: resync.clone(),
             wanted: *wanted,
+            #[cfg(debug_assertions)]
+            mark,
         })))
     }
 
     /// Whether the command since `point` took ids past my leases.
     pub(crate) fn sync_overran(&self, point: &SyncPoint) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(st) = &self.sync {
+            debug_assert_eq!(room_mark(st), point.0.mark, "a command changed the room's side of the sync state, which its point does not keep");
+        }
         self.sync.as_ref().is_some_and(|st| st.next_id.over && !point.0.next_id.over)
+    }
+
+    /// The room's side of the sync state (the client, the confirmed copy and its ids, keys and
+    /// anchors) is changed only outside commands: a command's point does not keep it (see
+    /// [`Self::sync_point`]).
+    pub(crate) fn sync_outside_command(&self) {
+        debug_assert!(self.sync.as_ref().is_none_or(|st| st.held.is_none()), "the room's side of the sync state changed inside a command");
     }
 
     /// Puts my side of the sync state back as it was at `point` (the command is not done: what it
@@ -3515,6 +3545,7 @@ impl DocState {
             gc_floor,
             resync,
             wanted,
+            ..
         } = *point.0;
         (st.last, st.struct_log, st.next_id, st.keys, st.lids, st.anchors) = (last, struct_log, next_id, keys, lids, anchors);
         (st.healed, st.old_looked, st.names_moved, st.notices, st.rejected) = (healed, old_looked, names_moved, notices, rejected);
@@ -3776,6 +3807,7 @@ impl DocState {
     /// runs once per entry. A document that was unchanged stays unchanged. Returns the batch to
     /// send next, if any.
     pub fn sync_apply(&mut self, incoming: &[Entry<Op>]) -> Result<Vec<Batch<Op>>, String> {
+        self.sync_outside_command();
         self.sync_collect();
         let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
         let clean = !self.is_dirty();

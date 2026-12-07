@@ -28,6 +28,7 @@ impl DocState {
     /// back in front of the waiting ones and go out again, as a new batch on the revision the page
     /// has now, with the transform log kept. `false` when no batch was on its way.
     pub fn sync_requeue(&mut self) -> bool {
+        self.sync_outside_command();
         self.sync.as_mut().is_some_and(|st| {
             st.old_looked = None;
             st.out = false;
@@ -40,6 +41,7 @@ impl DocState {
     /// lay it again (the server would turn it down again, and the page would resync in a loop).
     /// `None` when no batch was on its way.
     pub fn sync_abandon(&mut self) -> Option<Unconfirmed> {
+        self.sync_outside_command();
         let st = self.sync.as_mut()?;
         let ops = st.client.abandon();
         st.out = false;
@@ -50,6 +52,7 @@ impl DocState {
 
     /// The floor a `collab-apply` names: transform material at or below it is dropped.
     pub fn sync_set_floor(&mut self, floor: u64) {
+        self.sync_outside_command();
         if let Some(st) = self.sync.as_mut() {
             st.client.set_floor(floor);
             st.floor = st.floor.max(floor);
@@ -59,6 +62,7 @@ impl DocState {
 
     /// The floor the server's welcome (`collab-sync-state`) names, taken as it is.
     pub fn sync_welcome_floor(&mut self, floor: u64) {
+        self.sync_outside_command();
         if let Some(st) = self.sync.as_mut() {
             st.client.welcome_floor(floor);
             // (The lists are cleared at the next floor or after my edits are laid again: they
@@ -128,6 +132,7 @@ impl DocState {
     /// batch the server turned down (only the places of the edits after it). Returns how many of the
     /// other edits could not be kept (their sheet or lines are gone).
     pub fn sync_reapply(&mut self, u: Unconfirmed) -> Result<usize, String> {
+        self.sync_outside_command();
         self.sync_collect();
         let Some(mut st) = self.sync.take() else { return Err("simultaneous editing is not on".into()) };
         let seen = st.client.rev();

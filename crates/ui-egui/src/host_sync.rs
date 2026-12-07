@@ -1415,19 +1415,39 @@ mod tests {
         a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 1000, "count": 300 }));
         a.pump_sync();
         assert_eq!(sent(&mut a, "collab-id-lease").len(), 2, "the first, then another (under a quarter left)");
+        let left = |a: &SheetApp| a.session.active().unwrap().sync_ids_left();
         let merge = json!({ "range": "A1:B12000" });
         assert!(a.run("home.mergeAcross", merge.clone()).is_err(), "more than are leased");
         let wanted = a.session.active().unwrap().sync_ids_wanted();
         assert!(wanted > 2 * LEASE, "{wanted}");
+        // Tried again before the ids come, and no answer for a while: the one ask stands, no other.
+        assert!(a.run("home.mergeAcross", merge.clone()).is_err());
+        assert_eq!(a.session.active().unwrap().sync_ids_wanted(), wanted, "the same shortfall, not twice");
+        for _ in 0..5 {
+            a.pump_sync();
+        }
+        assert!(sent(&mut a, "collab-id-lease").is_empty(), "waits for the answer");
         // The lease asked for before comes: a lease, fewer than wanted; the rest is asked for.
+        let before = left(&a);
         a.host_sync.inbox.push_back(ids(900_000));
         a.pump_sync();
+        assert_eq!(left(&a), before + LEASE, "the ranges add up");
         let ask = sent(&mut a, "collab-id-lease");
         assert_eq!(ask.len(), 1);
         assert_eq!(ask[0]["n"], wanted - LEASE + LEASE / 4);
-        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 1_000_000, "count": wanted - LEASE + LEASE / 4 }));
+        // The server gives fewer again (its cap): the rest is asked for once more.
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 1_000_000, "count": 5000 }));
+        a.pump_sync();
+        assert_eq!(left(&a), before + LEASE + 5000);
+        let ask = sent(&mut a, "collab-id-lease");
+        assert_eq!(ask.len(), 1);
+        // (A lease at least.)
+        let n = (wanted - LEASE - 5000 + LEASE / 4).max(LEASE);
+        assert_eq!(ask[0]["n"], n);
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 2_000_000, "count": n }));
         a.pump_sync();
         assert_eq!(a.session.active().unwrap().sync_ids_wanted(), 0);
+        assert!(left(&a) >= wanted + LEASE / 4);
         a.run("home.mergeAcross", merge).expect("enough ids now");
         assert!(sent(&mut a, "collab-id-lease").is_empty(), "a quarter of a lease is left over");
     }
