@@ -235,17 +235,14 @@ impl SheetApp {
                 let start = Start { rev, floor: num("floor"), meta };
                 let syncing = self.sync_doc().is_some_and(|d| d.sync.is_some());
                 if is_reset {
-                    // Asked for by this page, or the room's workbook already gone (the host's open
-                    // of the saved copy can be handled before this message).
-                    let reload = std::mem::take(&mut self.host_sync.resyncing) || (self.host_sync.doc.is_some() && self.sync_doc().is_none());
+                    // The host always reopens the saved copy after a reset (collab-client.ts: the
+                    // sync state, then `reload`, in one queue), and its open comes after this
+                    // message: the reset is for that workbook. Also on a first welcome that resets,
+                    // so no lease is asked for the workbook shown while the copy downloads.
+                    self.host_sync.resyncing = false;
                     self.host_sync.ready = false;
-                    if syncing || reload || self.host_sync.start.is_some() {
-                        // The host reopens the saved copy next: the reset is for that workbook.
-                        self.host_sync.start = None;
-                        self.host_sync.reset_pending = Some(start);
-                    } else {
-                        self.begin_sync(start);
-                    }
+                    self.host_sync.start = None;
+                    self.host_sync.reset_pending = Some(start);
                 } else if !syncing {
                     self.begin_sync(start);
                 } else if let (Some(f), Some(d)) = (start.floor, self.sync_doc_mut()) {
@@ -255,12 +252,18 @@ impl SheetApp {
             Some("gridcraft:collab-apply") if on => {
                 // The host forwards the changes since the opened revision right after the sync
                 // state, before the first lease starts syncing: they wait for it (the lease is taken
-                // past them, see take_blobs). One for a workbook a later open or reset replaces is
-                // dropped, so it never holds those up.
+                // past them, see take_blobs). One with an open or a reset sync state anywhere behind
+                // it (the reset alone too: its open is on the way) is for a workbook about to be
+                // replaced and is dropped, so it never holds those up. While held, later applies
+                // join it (join_applies), so the inbox does not grow by messages; each pass looks
+                // over the waiting ones once. The wait ends with the lease: a refusal that may pass
+                // is asked again (at most a minute apart), any other starts syncing without ids.
                 if self.host_sync.start.is_some() {
-                    let superseded = self.host_sync.inbox.iter().any(|x| {
-                        x["type"] == "open" || (x["type"] == "gridcraft:collab-sync-state" && x["reset"] == true)
-                    });
+                    let superseded = self
+                        .host_sync
+                        .inbox
+                        .iter()
+                        .any(|x| x["type"] == "open" || (x["type"] == "gridcraft:collab-sync-state" && x["reset"] == true));
                     return superseded;
                 }
                 if !self.host_sync.resyncing {
@@ -1152,24 +1155,91 @@ mod tests {
     }
 
     /// An apply waiting for the first lease does not hold up a reset and the reopen behind it: it
-    /// is dropped (the host forwards the changes since the saved copy again), and the reopened
-    /// workbook asks for its own lease and syncs.
+    /// is dropped, while the one the host forwards after the reopen (the changes since the saved
+    /// copy) is kept and waits for the reopened workbook's own lease.
     #[test]
     fn an_apply_waiting_for_the_lease_gives_way_to_a_reset() {
+        let mut a = joined(1000);
+        set(&mut a, "A1", "early");
+        let m = sent(&mut a, "collab-changed").remove(0);
         let mut b = page();
         host_open(&mut b, &book(), true, false);
         b.host_sync.inbox.push_back(state(0, false, None));
-        b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-apply", "changes": [], "floor": 0 }));
+        b.host_sync.inbox.push_back(apply(1, &m, false));
         b.pump_sync();
         assert_eq!(sent(&mut b, "collab-id-lease").len(), 1);
+        // The host's order: the reset, the reopen of the saved copy, then the changes since it.
         b.host_sync.inbox.push_back(state(0, true, None));
-        host_open(&mut b, &book(), true, false);
-        assert!(b.host_sync.inbox.is_empty(), "nothing left waiting");
+        b.open_queue.push_back(crate::HostOpen { sync: true, ..Default::default() });
+        b.services.inbox.as_ref().unwrap().lock().unwrap().push(("Book.xlsx".into(), book()));
+        b.host_sync.inbox.push_back(json!({ "type": "open", "sync": true }));
+        b.host_sync.inbox.push_back(apply(1, &m, false));
+        b.logic(&egui::Context::default());
+        b.pump_sync();
+        assert_eq!(b.host_sync.inbox.len(), 1, "only the new apply waits");
         assert!(sent(&mut b, "collab-resync").is_empty());
         assert_eq!(sent(&mut b, "collab-id-lease").len(), 1, "the reopened workbook asks for its lease");
         b.host_sync.inbox.push_back(ids(100_000));
         b.pump_sync();
         assert!(!b.session.read_only() && b.session.active().unwrap().sync_active());
+        assert_eq!(shown(&b, "A1"), "early");
+        assert_eq!(rev_of(&b), 1, "taken in once, on the saved copy");
+    }
+
+    /// A first lease refused for now (`rate`): the applies keep waiting while it is asked again,
+    /// and are taken in once it comes.
+    #[test]
+    fn an_apply_waits_through_a_lease_refused_for_now() {
+        let mut a = joined(1000);
+        set(&mut a, "A1", "early");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        let mut b = page();
+        host_open(&mut b, &book(), true, false);
+        b.host_sync.inbox.push_back(state(0, false, None));
+        b.host_sync.inbox.push_back(apply(1, &m, false));
+        b.pump_sync();
+        assert_eq!(sent(&mut b, "collab-id-lease").len(), 1);
+        b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 0, "count": 0, "error": "slow down", "code": "rate" }));
+        b.pump_sync();
+        assert_eq!(b.host_sync.inbox.len(), 1, "the apply still waits");
+        assert!(sent(&mut b, "collab-id-lease").is_empty(), "asked again only after the pause");
+        b.host_sync.lease_retry_at = Some(0.0);
+        b.pump_sync();
+        assert_eq!(sent(&mut b, "collab-id-lease").len(), 1, "asked again");
+        b.host_sync.inbox.push_back(ids(100_000));
+        b.pump_sync();
+        assert!(sent(&mut b, "collab-resync").is_empty());
+        assert!(!b.session.read_only() && b.session.active().unwrap().sync_active());
+        assert_eq!(shown(&b, "A1"), "early");
+    }
+
+    /// The first welcome is a reset (the room's log no longer reaches the opened revision): the
+    /// host sends the reset, fetches the saved copy, reopens it, then forwards the changes since.
+    /// The reset is for the reopened workbook, not the one shown while the copy downloads.
+    #[test]
+    fn a_first_welcome_that_resets_syncs_the_reopened_copy() {
+        let mut a = joined(1000);
+        set(&mut a, "B2", "saved");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        a.pump_sync();
+        let (_, bytes, meta, rev) = a.sync_save().unwrap().unwrap();
+        let mut c = page();
+        host_open(&mut c, &book(), true, false);
+        c.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
+        c.pump_sync();
+        assert!(sent(&mut c, "collab-id-lease").is_empty(), "no lease for the workbook about to go");
+        host_open(&mut c, &bytes, true, false);
+        c.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-apply", "changes": [], "floor": 0 }));
+        c.pump_sync();
+        let ask = sent(&mut c, "collab-id-lease");
+        assert_eq!(ask.len(), 1, "the reopened copy asks for its lease");
+        c.host_sync.inbox.push_back(ids(ask[0]["minFrom"].as_u64().unwrap() + 50_000));
+        c.pump_sync();
+        assert!(sent(&mut c, "collab-resync").is_empty());
+        assert!(c.session.active().unwrap().sync_active() && !c.session.read_only());
+        assert_eq!(shown(&c, "B2"), "saved");
+        assert_eq!(rev_of(&c), rev);
     }
 
     /// The first lease turned down for good: syncing starts without ids (read-only), and the changes
