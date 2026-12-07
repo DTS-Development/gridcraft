@@ -740,9 +740,14 @@ fn check_meta(m: &Meta, lists: &[&[((SheetId, ObjKind), Vec<u64>)]], recs: &[(Sh
         sheet(*s)?;
         list.iter().try_for_each(|k| key(*k))?;
     }
-    for (s, _, k, r) in recs {
+    for (s, kind, k, r) in recs {
         sheet(*s)?;
         key(*k)?;
+        // A hidden object comes back as it is held (its ranges are worked out again from the
+        // ids, its other fields are not): checked as an op's item is (security review 12-04 S4).
+        if let Some(h) = &r.hidden {
+            crate::sync_check::obj_item(*kind, h)?;
+        }
         if r.parts.len() > MAX_RANGES || r.series.len() > 4 * MAX_RANGES {
             return Err("an object anchor with too many ranges".into());
         }
@@ -3016,7 +3021,8 @@ impl DocState {
                 return Vec::new();
             }
         }
-        debug_assert_eq!(st.out, st.client.resend().is_some(), "sync: the batch-out flag went astray");
+        #[cfg(test)]
+        assert_eq!(st.out, st.client.resend().is_some(), "sync: the batch-out flag went astray");
         let (most, bytes) = st.send_cap;
         // (Nothing goes while a batch is on its way: the sizes below are not worked out for nothing
         // every frame.)

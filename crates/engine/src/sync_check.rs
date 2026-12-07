@@ -125,7 +125,7 @@ pub fn check_op(op: &Op) -> Result<(), String> {
 /// a filter's columns, and a range's size is `end - start`), its cells and float anchor on the
 /// wire's scale (an anchor moved over line edits may stand past the grid). A field the item
 /// leaves out (a change of other properties) is not looked for.
-fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
+pub(crate) fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
     match kind {
         ObjKind::Merge if item.get("start").is_some() || item.get("end").is_some() => range(item)?,
         ObjKind::CondFormat | ObjKind::Validation | ObjKind::EditRange => {

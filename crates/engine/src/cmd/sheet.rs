@@ -471,7 +471,7 @@ fn check_inverse_protection(d: &crate::DocState, ops: &[crate::sync::Op]) -> Res
             let end = ops[i..].iter().position(|o| matches!(o, Op::Lines { .. })).map_or(ops.len(), |n| i + n);
             let mut after = wb.clone();
             crate::sync::preview_registers(&mut after, &ops[i..end]);
-            check_protection(&wb, &after, &d.unlocked_ranges)?;
+            check_protection(&wb, &after, &d.unlocked_ranges, true)?;
             check_format_protection(&wb, &after)?;
             wb = after;
             i = end;
@@ -497,7 +497,7 @@ fn check_format_protection(old: &gridcraft_model::Workbook, new: &gridcraft_mode
         if sh.protection.as_ref().is_none_or(|pr| pr.format_cells) {
             continue;
         }
-        let Some(after) = super::same_sheet(new, sh) else { continue };
+        let Some(after) = super::same_sheet(new, sh, true) else { continue };
         if Arc::ptr_eq(sh, after) || after.protection.as_ref().is_none_or(|pr| pr.format_cells) {
             continue;
         }

@@ -4814,3 +4814,39 @@ fn a_meta_turned_down_leaves_the_workbook_as_it_was() {
     assert_eq!(d.wb.sheets[0].charts.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1000, 1001, 1002]);
     assert!(!d.is_dirty() && !d.sync_active());
 }
+
+/// A meta whose hidden object holds a place outside the grid is turned down as an op with it is
+/// (security review 12-04 S4).
+#[test]
+fn a_meta_with_a_hidden_object_out_of_the_grid_is_turned_down() {
+    let mut room = Room::new(1);
+    room.clients[0].s.execute("home.mergeCells", json!({"range": "D3:E4"})).expect("merge");
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "3:4"})).expect("delete");
+    room.settle();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let join = |meta: &str| {
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb.clone(), None, "t".into()));
+        let d = s.active_mut().expect("doc");
+        let r = d.sync_join(meta, (900_000, 1000), rev, 0);
+        (r, d.sync_active())
+    };
+    assert!(join(&meta).0.is_ok(), "the meta as it is joins");
+    let mut m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    let mut hidden = 0;
+    for rec in m["recs"].as_array_mut().expect("recs") {
+        let (s, kind) = (rec[0].as_u64().expect("sheet"), serde_json::from_value::<crate::sync_obj::ObjKind>(rec[1].clone()).expect("kind"));
+        let start = crate::sync_pack::Start::new(s, kind, 0);
+        let mut recs = crate::sync_pack::Recs::unpack(rec[2].as_str().expect("text"), Some(&start)).expect("unpack");
+        for (_, r) in &mut recs.0 {
+            if let Some(h) = &mut r.hidden {
+                h["start"]["row"] = json!(u64::from(u32::MAX));
+                hidden += 1;
+            }
+        }
+        rec[2] = json!(recs.pack(Some(&start)));
+    }
+    assert_eq!(hidden, 1, "the merge is held hidden");
+    let (r, active) = join(&m.to_string());
+    assert!(r.is_err() && !active, "{r:?}");
+}
