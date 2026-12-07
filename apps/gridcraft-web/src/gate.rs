@@ -220,6 +220,54 @@ pub fn blocks_page_default(ctrl: bool, meta: bool, alt: bool, key: &str, code: &
     by_key || by_code
 }
 
+/// How deep a simultaneous-editing message is read (as `serde_json` reads text).
+pub const MAX_JSON_DEPTH: u32 = 128;
+
+/// What stands in a message for a part nested past [`MAX_JSON_DEPTH`] (no op or meta field reads
+/// it as theirs).
+pub const TOO_DEEP: &str = "\u{0}too-deep";
+
+/// A `collab-apply` with parts nested too deep (see [`TOO_DEEP`]): the changes with such parts
+/// are taken in with no ops, as one that cannot be read is (every editor reads them the same, so
+/// the revisions stay in a row). Other messages are left: a meta with such a part fails to read
+/// where the part is read (the join is turned down), and is fine where it is not.
+pub fn turn_down_too_deep(m: &mut serde_json::Value) {
+    fn has(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => s == TOO_DEEP,
+            serde_json::Value::Array(a) => a.iter().any(has),
+            serde_json::Value::Object(o) => o.values().any(has),
+            _ => false,
+        }
+    }
+    if m.get("type").and_then(serde_json::Value::as_str) != Some("gridcraft:collab-apply") {
+        return;
+    }
+    let Some(changes) = m.get_mut("changes").and_then(serde_json::Value::as_array_mut) else { return };
+    for c in changes.iter_mut().filter(|c| has(c)) {
+        if let Some(data) = c.get_mut("data").and_then(serde_json::Value::as_object_mut) {
+            data.insert("ops".into(), serde_json::Value::Null);
+        }
+    }
+}
+
+/// A JS number as JSON: a whole one in the range of `u64` (`i64` below zero) is an integer, as
+/// `JSON.parse` of the text gave before; ids above 2^53 come rounded either way (a JS number holds
+/// no more), but an op naming one still reads.
+pub fn json_number(f: f64) -> serde_json::Value {
+    if !f.is_finite() {
+        return serde_json::Value::Null;
+    }
+    // (2^64 is exact as a double; `as` would cap it to `u64::MAX`.)
+    if f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        return serde_json::Value::from(f as u64);
+    }
+    if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..0.0).contains(&f) {
+        return serde_json::Value::from(f as i64);
+    }
+    serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +582,50 @@ mod tests {
             assert!(!blocks_page_default(true, false, false, k, c), "Ctrl+{k}");
             assert!(!blocks_page_default(false, true, false, k, c), "Cmd+{k}");
         }
+    }
+
+    /// A change nested too deep is taken in with no ops, the others of its message as they are
+    /// (security review C2: the message was dropped, and the gap was caught up on again and again).
+    #[test]
+    fn a_change_nested_too_deep_is_taken_in_with_no_ops() {
+        use serde_json::json;
+        let deep = json!([{"k": "Obj", "s": 1, "kind": "Chart", "key": 5, "edit": {"Put": {"item": {"x": [[TOO_DEEP]]}}}}]);
+        let fine = json!([{"k": "Cells", "s": 1, "items": [[0, 0, null]]}]);
+        let mut m = json!({"type": "gridcraft:collab-apply", "changes": [
+            {"rev": 2, "baseRev": 1, "data": {"v": 1, "ops": deep}},
+            {"rev": 3, "baseRev": 2, "data": {"v": 1, "ops": fine.clone()}},
+        ]});
+        turn_down_too_deep(&mut m);
+        assert_eq!(m["changes"][0]["data"]["ops"], serde_json::Value::Null);
+        assert_eq!((m["changes"][0]["rev"].as_u64(), m["changes"][0]["baseRev"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(m["changes"][1]["data"]["ops"], fine);
+        // Other messages stay as read.
+        let mut state = json!({"type": "gridcraft:collab-sync-state", "rev": 4, "meta": {"x": TOO_DEEP}});
+        let before = state.clone();
+        turn_down_too_deep(&mut state);
+        assert_eq!(state, before);
+    }
+
+    /// A whole number past 2^53 (the line ids a sheet starts with) comes in as an integer: an op
+    /// naming one reads (it was taken as a float, and the whole change in with no ops).
+    #[test]
+    fn a_large_whole_number_is_an_integer() {
+        use serde_json::json;
+        let id = ((1u64 << 62) | (7 << 22) | 5) as f64;
+        let ids = json!({"base": 0, "before": json_number(id), "after": 0, "del": [[json_number(id), 1]]});
+        let op = json!([{"k": "Lines", "s": 1, "rows": true, "at": 3, "count": 1, "insert": false, "holes": [], "ids": ids}]);
+        assert!(serde_json::from_value::<Vec<gridcraft_engine::sync::Op>>(op.clone()).is_ok());
+        // (As a float, as it came before, the op does not read.)
+        let float = serde_json::Value::Number(serde_json::Number::from_f64(id).unwrap());
+        let mut was = op;
+        was[0]["ids"]["before"] = float;
+        assert!(serde_json::from_value::<Vec<gridcraft_engine::sync::Op>>(was).is_err());
+        assert_eq!(json_number((1u64 << 63) as f64), json!(1u64 << 63));
+        assert_eq!(json_number(-((1u64 << 60) as f64)), json!(-(1i64 << 60)));
+        assert_eq!(json_number(3.0), json!(3));
+        assert_eq!(json_number(-2.0), json!(-2));
+        assert_eq!(json_number(0.5), json!(0.5));
+        assert_eq!(json_number(18_446_744_073_709_551_616.0), json!(18_446_744_073_709_551_616.0));
+        assert_eq!(json_number(f64::NAN), serde_json::Value::Null);
     }
 }

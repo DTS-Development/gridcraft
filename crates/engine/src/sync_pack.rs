@@ -231,6 +231,9 @@ fn read_text(rd: &mut Reader) -> Result<String, String> {
     std::str::from_utf8(rd.bytes(len)?).map(str::to_string).map_err(|_| "packed: a text not UTF-8".into())
 }
 
+/// The longest field name of a packed value (the fields of an object item are short words).
+const MAX_NAME: usize = 64;
+
 fn read_json(rd: &mut Reader, names: &mut Vec<String>, depth: u32) -> Result<Json, String> {
     if depth > 64 {
         return Err("packed: a value too deep".into());
@@ -262,6 +265,11 @@ fn read_json(rd: &mut Reader, names: &mut Vec<String>, depth: u32) -> Result<Jso
                 let i = rd.var()?;
                 let k = if i == names.len() as u64 {
                     let k = read_text(rd)?;
+                    // (A name is copied each time an object names it again: a long one would let a
+                    // short list fill memory.)
+                    if k.len() > MAX_NAME {
+                        return Err("packed: a field name too long".into());
+                    }
                     names.push(k.clone());
                     k
                 } else {
@@ -416,6 +424,11 @@ impl Texts {
             }
             last.truncate(same as usize);
             let len = rd.var()?;
+            // (The texts are stacking keys: each copies what it shares with the one before, so
+            // their length is what keeps a short list from filling memory.)
+            if same.saturating_add(len) > crate::sync_frac::MAX_LEN as u64 {
+                return Err("texts: one longer than a key".into());
+            }
             last.extend_from_slice(rd.bytes(len)?);
             v.push(String::from_utf8(last.clone()).map_err(|_| "texts: not UTF-8")?);
         }
@@ -491,5 +504,29 @@ mod tests {
         back.reverse();
         assert_eq!(Recs::unpack(&Recs(back).pack(Some(&st)), Some(&read)), Ok(recs.clone()), "packed in the same order");
         cuts(&recs.pack(Some(&st)), |t| Recs::unpack(t, Some(&read)).is_ok());
+    }
+
+    /// A short list does not unpack into a large one (security review C1): a long first text and
+    /// then texts that copy all of it, or a long field name named by many objects.
+    #[test]
+    fn a_short_list_does_not_unpack_into_a_large_one() {
+        let longest = "1".repeat(crate::sync_frac::MAX_LEN);
+        assert!(Texts::unpack(&Texts(vec![longest.clone(), longest.clone()]).pack()).is_ok());
+        let mut b = vec![FORM];
+        put_var(&mut b, 1001);
+        put_var(&mut b, 0);
+        put_var(&mut b, 1000);
+        b.extend(std::iter::repeat_n(b'1', 1000));
+        for _ in 0..1000 {
+            put_var(&mut b, 1000);
+            put_var(&mut b, 0);
+        }
+        assert!(Texts::unpack(&crate::io::base64_encode(&b)).is_err(), "texts longer than a key");
+
+        let read = Start::new(1, ObjKind::Merge, 0);
+        let rec = |name: &str| Rec { parts: vec![], hidden: Some(json!([{ name: null }, { name: null }])), float: None, series: vec![] };
+        let ok = |name: &str| Recs::unpack(&Recs(vec![(70_001, rec(name))]).pack(None), Some(&read)).is_ok();
+        assert!(ok(&"n".repeat(MAX_NAME)));
+        assert!(!ok(&"n".repeat(MAX_NAME + 1)), "a field name too long");
     }
 }

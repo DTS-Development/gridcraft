@@ -112,6 +112,9 @@ pub struct HostSync {
     resyncing: bool,
     /// The revision a `stale` refusal was last answered at; again at the same one, the page resyncs.
     stale_at: Option<u64>,
+    /// The change whose ops could not be read was last caught up from at this revision: read so
+    /// again after that, it is taken in with none (see [`SheetApp::apply_changes`]).
+    unread_at: Option<u64>,
     /// Ops per batch after `invalid`/`limit` refusals (half the refused batch each time); `None` is
     /// [`MAX_BATCH_OPS`]. Back to it when my batch is ordered.
     ops_cap: Option<usize>,
@@ -297,6 +300,7 @@ impl SheetApp {
             // Laid again only on the saved copy a reset reloads (another workbook has other lines).
             carry: if reset.is_some() { hs.carry } else { None },
             history: if reset.is_some() { hs.history } else { None },
+            unread_at: if reset.is_some() { hs.unread_at } else { None },
             ..HostSync::default()
         };
         if !sync {
@@ -652,17 +656,24 @@ impl SheetApp {
                 self.resync("a change from the host could not be read");
                 return true;
             };
-            // A change with an op this page cannot read is taken in with none, as one that fails
-            // the checks is (every editor reads it the same way, so the room stays in step):
-            // catching up would read the same change again and again.
-            let ops = match ops.map(serde_json::from_value::<Vec<Op>>) {
+            // Ops no editor sends (none, or nested too deep: see the web gate) are taken in as
+            // none, as ops that fail the checks are (every editor reads them the same way, so the
+            // room stays in step). Ops of the right form this page cannot read (a number of
+            // another type) may be its own fault: it catches up once from the saved copy; the
+            // same change unread again after that is taken in with none (no catching up for good).
+            let ops = match ops.filter(Json::is_array).map(serde_json::from_value::<Vec<Op>>) {
                 Some(Ok(ops)) => ops,
+                Some(Err(e)) if self.host_sync.unread_at != Some(rev) => {
+                    self.host_sync.unread_at = Some(rev);
+                    self.resync(&format!("an edit ordered {rev} could not be read: {e}"));
+                    return true;
+                }
                 Some(Err(e)) => {
-                    log::warn!("sync: an edit ordered {rev} could not be read and was turned down: {e}");
+                    log::warn!("sync: an edit ordered {rev} could not be read again and was turned down: {e}");
                     Vec::new()
                 }
                 None => {
-                    log::warn!("sync: an edit ordered {rev} came without its ops and was turned down");
+                    log::warn!("sync: an edit ordered {rev} came without a list of ops and was turned down");
                     Vec::new()
                 }
             };
@@ -1157,23 +1168,41 @@ mod tests {
         assert!(sent(&mut a, "collab-resync").is_empty());
     }
 
-    /// A change with an op this page cannot read (a number past u32, a kind it does not know) is
-    /// taken in with no ops, as one that fails the checks: no resync (which would read it again
-    /// and again), the revision moves on and the next change is taken in.
+    /// A change with an op this page cannot read (a number past u32, a kind it does not know)
+    /// catches up once from the saved copy; read so again after that, it is taken in with no ops,
+    /// as one that fails the checks (no catching up again and again). Ops that are no list or none
+    /// are taken in so at once. The revision moves on and the next change is taken in.
     #[test]
     fn a_change_that_cannot_be_read_is_taken_with_no_ops() {
         let mut a = joined(1000);
-        for (rev, ops) in
-            [(1, json!([{ "k": "Cells", "s": 1, "items": [[4_294_967_296u64, 0, null]] }])), (2, json!([{ "k": "Nothing" }])), (3, json!("no list"))]
-        {
-            a.host_sync
+        let mut b = joined(100_000);
+        let send = |x: &mut SheetApp, rev: u64, ops: Json| {
+            x.host_sync
                 .inbox
                 .push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": rev, "baseRev": rev - 1, "data": { "ops": ops } }] }));
-            a.pump_sync();
+            x.pump_sync();
+        };
+        // Ops of the right form that do not read: the page catches up once.
+        let unread = json!([{ "k": "Cells", "s": 1, "items": [[4_294_967_296u64, 0, null]] }]);
+        send(&mut a, 1, unread.clone());
+        assert_eq!(sent(&mut a, "collab-resync").len(), 1);
+        assert_eq!(rev_of(&a), 0);
+        let (_, bytes, meta, rev) = b.sync_save().unwrap().unwrap();
+        a.host_sync.inbox.push_back(state(rev, true, Some(&meta)));
+        a.pump_sync();
+        host_open(&mut a, &bytes, true, false);
+        a.host_sync.inbox.push_back(ids(200_000));
+        a.pump_sync();
+        assert!(a.session.active().unwrap().sync_active());
+        // The same change after that is taken in with none (no catching up again and again).
+        send(&mut a, 1, unread);
+        assert_eq!(rev_of(&a), 1);
+        // No list, or none (nested too deep: see the web gate): taken in with none at once.
+        for (rev, ops) in [(2, json!("no list")), (3, Json::Null)] {
+            send(&mut a, rev, ops);
             assert_eq!(rev_of(&a), rev);
         }
         assert!(sent(&mut a, "collab-resync").is_empty());
-        let mut b = joined(100_000);
         set(&mut b, "B1", "theirs");
         let theirs = sent(&mut b, "collab-changed").remove(0);
         let mut next = apply(4, &theirs, false);
@@ -1182,7 +1211,10 @@ mod tests {
         a.pump_sync();
         assert_eq!(rev_of(&a), 4);
         assert_eq!(shown(&a, "B1"), "theirs");
-        assert!(sent(&mut a, "collab-resync").is_empty());
+        // Another change that does not read catches up again.
+        send(&mut a, 5, json!([{ "k": "Nothing" }]));
+        assert_eq!(sent(&mut a, "collab-resync").len(), 1);
+        assert_eq!(rev_of(&a), 4);
     }
 
     /// Only what looks like a picture's hash is asked for: anything else names no bytes.

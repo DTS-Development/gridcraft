@@ -137,7 +137,22 @@ fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
                 rs.iter().try_for_each(range)?;
             }
         }
-        ObjKind::Table | ObjKind::Filter => item.get("range").map_or(Ok(()), range)?,
+        ObjKind::Table => item.get("range").map_or(Ok(()), range)?,
+        ObjKind::Filter => {
+            let Some(r) = item.get("range") else { return Ok(()) };
+            range(r)?;
+            // A criterion's column is an offset into the range.
+            let width = RangeRef::deserialize(r).map_or(0, |r| r.end.col - r.start.col);
+            if let Some(cs) = item.get("criteria") {
+                let cs = cs.as_array().ok_or("filter criteria that are no list")?;
+                if cs.iter().any(|c| c.get(0).and_then(Json::as_u64).is_none_or(|o| o > u64::from(width))) {
+                    return Err("a filter criterion past its range".into());
+                }
+            }
+        }
+        // (Where they stand: the cell a sparkline is in, the corner a pivot table starts at.)
+        ObjKind::Sparkline => item.get("cell").map_or(Ok(()), wire_cell)?,
+        ObjKind::Pivot => item.get("anchor").map_or(Ok(()), wire_cell)?,
         _ => {}
     }
     if sync_anchor::is_float_kind(kind) {
@@ -426,6 +441,15 @@ mod tests {
         assert!(put(ObjKind::Shape, json!({"far": {"row": 1, "col": 1u64 << 32, "dx": 0, "dy": 0}})).is_err());
         assert!(put(ObjKind::Comment, json!({"at": {"row": u64::from(u32::MAX), "col": 0}})).is_err());
         assert!(put(ObjKind::Comment, json!({"at": {"row": 4, "col": 0}})).is_ok());
+        // A filter's criteria stand on columns of its range; a sparkline's cell and a pivot
+        // table's corner on the wire's scale.
+        let crit = json!({"Values": ["a"]});
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 2, 9, 5), "criteria": [[3, crit]]})).is_ok());
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 2, 9, 5), "criteria": [[4, crit]]})).is_err());
+        assert!(put(ObjKind::Filter, json!({"range": span(0, 2, 9, 5), "criteria": 1})).is_err());
+        assert!(put(ObjKind::Sparkline, json!({"cell": {"row": 3, "col": 3}})).is_ok());
+        assert!(put(ObjKind::Sparkline, json!({"cell": {"row": u64::from(MAX_WIRE), "col": 3}})).is_err());
+        assert!(put(ObjKind::Pivot, json!({"anchor": {"row": 3, "col": 1u64 << 32}})).is_err());
     }
 
     /// What a range object becomes when lines go in before it at the grid's edge stays inside it
