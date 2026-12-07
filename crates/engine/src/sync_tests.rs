@@ -4925,6 +4925,13 @@ fn an_undo_past_my_lease_keeps_its_steps() {
     // A redo.
     let mut room = room_short_of_ids_for_an_undo();
     refused(&mut room, "edit.redo", json!({}));
+    // Two steps, the first of which takes more ids than are left and is recorded as an edit that
+    // cannot be taken back (the lists start again, and no second step is left to take): the
+    // lists are as they were all the same.
+    let mut room = room_short_of_ids_for_an_undo();
+    crate::sync::NO_INVERSE.with(|f| f.set(true));
+    refused(&mut room, "edit.undo", json!({"steps": 2}));
+    assert!(!crate::sync::NO_INVERSE.with(|f| f.replace(false)), "the lists were not cleared");
 }
 
 /// A meta turned down after simultaneous editing was being turned on (the object keys do not fit

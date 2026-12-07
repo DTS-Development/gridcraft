@@ -488,13 +488,15 @@ pub struct SyncState {
 
 /// What an undo (or redo) command took out of the history, to put back if the command is not done
 /// (more ids than are leased, [`DocState::sync_back`]): the lengths of the list it takes from
-/// (`redo`: the redo list) and of the other one before it began, and the steps it took, in order.
+/// (`redo`: the redo list) and of the other one before it began, the steps it took, in order, and
+/// the two lists as they were when an edit it recorded cleared them (an edit that cannot be taken back).
 #[derive(Clone, Debug)]
 struct Taken {
     redo: bool,
     from_len: usize,
     other_len: usize,
     steps: Vec<Step>,
+    cleared: Option<(Vec<Step>, Vec<Step>)>,
 }
 
 /// One undo (or redo) step: the ops that take back one command of mine, in the local model's
@@ -829,6 +831,8 @@ thread_local! {
     pub(crate) static GC_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Ops [`DocState::sync_take_local`] sized to make a batch.
     pub(crate) static OPS_SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The next edit recorded (with something to record) cannot be taken back.
+    pub(crate) static NO_INVERSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Totals for the tests to report: resync heals and id list alignments.
@@ -3325,12 +3329,21 @@ impl DocState {
     /// it pointing at the wrong places.
     pub(crate) fn sync_record(&mut self, label: Option<&str>) {
         let Some(st) = self.sync.as_mut() else { return };
+        #[cfg(test)]
+        if st.last_inv.is_some() && NO_INVERSE.with(|f| f.replace(false)) {
+            st.last_inv = Some(Inverse::None);
+        }
         let inv = st.last_inv.take();
         match (st.replaying.take(), inv) {
             // An edit that cannot be taken back: the steps before it go too.
             (_, Some(Inverse::None)) => {
-                st.hist.clear();
-                st.hist_redo.clear();
+                let lists = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
+                // (Kept, the first time, to put back if the undo or redo is not done.)
+                if let Some(t) = &mut st.taken
+                    && t.cleared.is_none()
+                {
+                    t.cleared = Some(lists);
+                }
             }
             // (A step that changed nothing is a step too, as without others.)
             (Some((undo, label)), inv) => {
@@ -3383,6 +3396,9 @@ impl DocState {
         (back.hist, back.hist_redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
         // An undo or redo puts back the steps it took and takes out the ones it recorded.
         if let Some(t) = st.taken.take() {
+            if let Some(lists) = t.cleared {
+                (back.hist, back.hist_redo) = lists;
+            }
             let (from, other) = if t.redo { (&mut back.hist_redo, &mut back.hist) } else { (&mut back.hist, &mut back.hist_redo) };
             other.truncate(t.other_len);
             from.truncate(t.from_len - t.steps.len());
@@ -3415,7 +3431,7 @@ impl DocState {
         let (from_len, other_len) = if redo { (st.hist_redo.len(), st.hist.len()) } else { (st.hist.len(), st.hist_redo.len()) };
         let step = if redo { st.hist_redo.pop() } else { st.hist.pop() }?;
         // (A copy, to put back if the command is not done.)
-        st.taken.get_or_insert_with(|| Taken { redo, from_len, other_len, steps: Vec::new() }).steps.push(step.clone());
+        st.taken.get_or_insert_with(|| Taken { redo, from_len, other_len, steps: Vec::new(), cleared: None }).steps.push(step.clone());
         if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
         }
