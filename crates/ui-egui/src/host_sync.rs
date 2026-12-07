@@ -116,7 +116,7 @@ pub struct HostSync {
     /// again after that, it is taken in with none (see [`SheetApp::apply_changes`]).
     unread_at: Option<u64>,
     /// Ops per batch after `invalid`/`limit` refusals (half the refused batch each time); `None` is
-    /// [`MAX_BATCH_OPS`]. Back to it when my batch is ordered.
+    /// [`MAX_BATCH_OPS`]. Back to it when my batch is ordered and none of my edits wait.
     ops_cap: Option<usize>,
     /// After such a refusal nothing goes out until this time (ms).
     hold_until: Option<f64>,
@@ -718,9 +718,14 @@ impl SheetApp {
                 if let Some(f) = m.get("floor").and_then(Json::as_u64) {
                     d.sync_set_floor(f);
                 }
+                let waiting = d.sync_pending() > 0;
                 if own {
                     self.host_sync.stale_at = None;
-                    self.host_sync.ops_cap = None;
+                    // (Kept down while my edits wait: the rest of a command refused at the full
+                    // size would be refused again, and waited out again.)
+                    if !waiting {
+                        self.host_sync.ops_cap = None;
+                    }
                 }
                 self.send_batches(next);
             }
@@ -1489,6 +1494,14 @@ mod tests {
         let m = sent(&mut b, "collab-changed").remove(0);
         b.host_sync.inbox.push_back(apply(1, &m, true));
         b.pump_sync();
+        // The rest of the command goes at the size that passed, then the cap is lifted.
+        let cap = b.host_sync.ops_cap;
+        assert_eq!(cap, Some(m["data"]["ops"].as_array().unwrap().len()), "kept while the rest waits");
+        let m = sent(&mut b, "collab-changed").remove(0);
+        assert!(m["data"]["ops"].as_array().unwrap().len() <= cap.unwrap());
+        b.host_sync.inbox.push_back(apply(2, &m, true));
+        b.pump_sync();
+        assert!(sent(&mut b, "collab-changed").is_empty());
         assert_eq!(b.host_sync.ops_cap, None);
     }
 

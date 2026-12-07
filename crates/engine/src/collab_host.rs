@@ -45,7 +45,7 @@ impl DocState {
         st.out = false;
         // (Nothing on its way now: the waiting edits are looked at again.)
         st.old_looked = None;
-        (!ops.is_empty()).then(|| Unconfirmed { turned_down: ops.len(), ops, clids: st.clids.clone() })
+        (!ops.is_empty()).then(|| Unconfirmed { turned_down: ops.len(), ops, clids: st.clids.clone(), over: 0 })
     }
 
     /// The floor a `collab-apply` names: transform material at or below it is dropped.
@@ -115,7 +115,10 @@ impl DocState {
     pub fn sync_take_unconfirmed(&mut self) -> Option<Unconfirmed> {
         self.sync_collect();
         let st = self.sync.as_ref()?;
-        Some(Unconfirmed { ops: st.client.pending(), clids: st.clids.clone(), turned_down: 0 })
+        // Past my leases (see `DocState::sync_take_local`): the edits not sent yet are not laid
+        // again (they name ids another client may have; the command that went past is among them).
+        let over = if st.next_id.over { st.client.buffered().len() } else { 0 };
+        Some(Unconfirmed { ops: st.client.pending(), clids: st.clids.clone(), turned_down: 0, over })
     }
 
     /// After a reset (the saved copy reopened and joined): lays the edits [`Self::sync_take_unconfirmed`]
@@ -135,8 +138,9 @@ impl DocState {
         // The lines as each edit saw them (the old saved state with my edits before it), and as
         // they are here (the new one with the edits kept so far).
         let (mut old, mut new) = (u.clids, st.clids.clone());
-        let (mut kept, mut lost) = (Vec::new(), 0);
-        for (i, op) in u.ops.into_iter().enumerate() {
+        let (mut kept, mut lost) = (Vec::new(), u.over);
+        let upto = u.ops.len() - u.over;
+        for (i, op) in u.ops.into_iter().take(upto).enumerate() {
             if i < u.turned_down {
                 old = replay_lids(&old, std::slice::from_ref(&op));
                 continue;
@@ -195,6 +199,8 @@ pub struct Unconfirmed {
     clids: Lids,
     /// How many of the first `ops` are the batch the server turned down (not laid again).
     turned_down: usize,
+    /// How many of the last `ops` took ids past my leases or came after (not laid again, lost).
+    over: usize,
 }
 
 impl Unconfirmed {
@@ -216,6 +222,7 @@ impl Unconfirmed {
     /// by [`DocState::sync_take_unconfirmed`] on the same confirmed lines).
     pub fn after_turned_down(mut self, later: Unconfirmed) -> Unconfirmed {
         self.ops.extend(later.ops);
+        self.over = later.over;
         self
     }
 }

@@ -234,6 +234,7 @@ pub enum Op {
     Obj {
         s: SheetId,
         kind: ObjKind,
+        #[serde(with = "crate::sync_wire::id")]
         key: u64,
         edit: ObjEdit,
     },
@@ -328,10 +329,15 @@ pub struct WireName {
 /// line the author saw just after it; a delete the runs of ids it removes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LineRef {
+    // (Line ids travel as text: see [`crate::sync_wire`].)
+    #[serde(with = "crate::sync_wire::id")]
     pub base: u64,
+    #[serde(with = "crate::sync_wire::id")]
     pub before: u64,
     /// The line the author saw just before the new ones (0: none).
+    #[serde(with = "crate::sync_wire::id")]
     pub after: u64,
+    #[serde(with = "crate::sync_wire::id_pairs")]
     pub del: Vec<(u64, u32)>,
     /// The author (the first id of their lease), the last server order they had seen, and their
     /// own count of edits: what a range end on a deleted line needs to tell a line put in by
@@ -421,7 +427,7 @@ pub struct SyncState {
     /// Structural ops the commands that just ran report (see [`DocState::sync_log_lines`]).
     struct_log: Vec<Op>,
     /// The ids this client may hand out (its leased ranges), for sheets, objects and line edits.
-    next_id: Lease,
+    pub(crate) next_id: Lease,
     /// Who I am in the line edits I make: the first id of my lease.
     by: u64,
     /// Keys of the objects of the local workbook and of the confirmed one.
@@ -695,6 +701,8 @@ pub const UNDO_NOTHING: &str = "되돌릴 편집을 다른 사람이 이미 바�
 #[derive(Serialize, Deserialize)]
 struct Meta {
     v: u32,
+    /// (As text: the stand-in sheet's id is `u64::MAX`, which JavaScript would round.)
+    #[serde(with = "crate::sync_wire::ids")]
     sheets: Vec<SheetId>,
     lids: Vec<(SheetId, bool, LineIds)>,
     /// Packed ([`pack::Ids`], [`pack::Recs`], [`pack::Texts`]; the starting keys told by their place).
@@ -825,12 +833,14 @@ pub(crate) struct Lease {
     next: u64,
     end: u64,
     later: std::collections::VecDeque<(u64, u64)>,
+    /// An id past every leased range was handed out (see [`Self::take`]).
+    pub(crate) over: bool,
 }
 
 impl Lease {
     pub(crate) fn new(from: u64, count: u64) -> Self {
         let from = from.max(1);
-        Lease { next: from, end: from.saturating_add(count), later: Default::default() }
+        Lease { next: from, end: from.saturating_add(count), later: Default::default(), over: false }
     }
 
     /// The next id to hand out (moving on to the next range when this one is used up).
@@ -844,9 +854,12 @@ impl Lease {
     }
 
     /// Hands out an id. Past every leased range it goes on counting (ids another client may
-    /// hand out too): the host asks for more before that (see [`DocState::sync_ids_left`]).
+    /// hand out too) and says so (`over`): the host asks for more before that (see
+    /// [`DocState::sync_ids_left`]), but one command may take more than are left; what it made
+    /// does not go out (see [`DocState::sync_take_local`]).
     pub(crate) fn take(&mut self) -> u64 {
         let k = self.peek();
+        self.over |= k >= self.end;
         self.next += 1;
         k
     }
@@ -2799,6 +2812,17 @@ impl DocState {
     /// Errors (and stays off) when the meta doesn't fit the workbook: guessing would make the
     /// edits of others land on other lines and objects.
     pub fn sync_join(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
+        // A meta turned down after the workbook was touched (a count, a stacking key, the objects
+        // not where it has them) leaves the workbook as it was.
+        let (wb, saved) = (self.wb.clone(), self.saved.clone());
+        let r = self.join_meta(meta, lease, rev, last_seq);
+        if r.is_err() {
+            (self.wb, self.saved, self.sync) = (wb, saved, None);
+        }
+        r
+    }
+
+    fn join_meta(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
         // (Version 1, made while this was being written, has the line ids unpacked: it is turned
         // down as any other version.)
         let m: Json = serde_json::from_str(meta).map_err(|e| format!("sync meta: {e}"))?;
@@ -2971,6 +2995,12 @@ impl DocState {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return Vec::new() };
         if st.resync.is_some() {
+            return Vec::new();
+        }
+        // A command took ids past my leases (another client may have them): what waits does not
+        // go out; the reset counts it lost (see `DocState::sync_take_unconfirmed`).
+        if st.next_id.over {
+            st.resync = Some("a command took more ids than were leased".to_string());
             return Vec::new();
         }
         // What goes out next is based at my revision now: held back so long that a line it names

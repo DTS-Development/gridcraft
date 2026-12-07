@@ -69,13 +69,13 @@ pub enum ObjEdit {
         props: Option<Vec<String>>,
         /// The ids of the lines the object's range ends stand on (4 per range: row start, row
         /// end, column start, column end; 0 = unknown), for the kinds whose ends are ids.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::sync_wire::ids")]
         ends: Vec<u64>,
         /// A floating object sized by its cells: the sizes (`f32` bits) its author saw of the
         /// lines under it, by line id. A receiver that has other sizes for some of them (a resize
         /// the author had not seen) keeps the author's size of the object, as the grid keeps it
         /// when a line under it is resized; lines the author had not seen add theirs.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::sync_wire::id_pairs")]
         sizes: Vec<(u64, u32)>,
     },
     Del,
