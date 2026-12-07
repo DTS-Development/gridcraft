@@ -407,6 +407,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not merged: it overlaps an area someone else merged first." => "未合并：与其他人先合并的区域重叠。",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "其他人同时插入了行或列：工作表末尾的值被挤出了工作表。",
         "Not done: more edit numbers are still coming. Try again in a moment." => "未执行：仍在获取更多编辑编号。请稍后重试。",
+        "Not done: the edit is too big. Do it in smaller parts." => "未执行：编辑过大。请分成较小的部分进行。",
         _ => return None,
     })
 }

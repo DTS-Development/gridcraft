@@ -608,6 +608,7 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Not merged: it overlaps an area someone else merged first.", "結合しませんでした: 他のユーザーが先に結合した範囲と重なっています。"),
     ("Someone else inserted lines at the same time: values at the end of the sheet were pushed off it.", "他のユーザーが同時に行または列を挿入したため、シートの端の値がシートの外に押し出されました。"),
     ("Not done: more edit numbers are still coming. Try again in a moment.", "編集番号をさらに受け取っている途中のため、実行しませんでした。少し待ってからもう一度お試しください。"),
+    ("Not done: the edit is too big. Do it in smaller parts.", "編集が大きすぎるため、実行しませんでした。小さく分けて実行してください。"),
 ];
 
 #[cfg(test)]

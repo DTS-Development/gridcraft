@@ -445,6 +445,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not merged: it overlaps an area someone else merged first." => "No se combinó: se superpone con un área que otra persona combinó antes.",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Otra persona insertó filas o columnas al mismo tiempo: los valores del final de la hoja quedaron fuera de ella.",
         "Not done: more edit numbers are still coming. Try again in a moment." => "No se hizo: aún se están recibiendo más números de edición. Inténtelo de nuevo en un momento.",
+        "Not done: the edit is too big. Do it in smaller parts." => "No se hizo: la edición es demasiado grande. Hágala en partes más pequeñas.",
         _ => return None,
     })
 }

@@ -5097,3 +5097,90 @@ fn a_change_to_the_rooms_side_inside_a_command_is_caught() {
     d.sync.as_mut().expect("sync").ckeys.insert((999, crate::sync_obj::ObjKind::Merge), vec![1]);
     d.sync_overran(&point);
 }
+
+/// Commands that run other commands, with others: the outer command's point holds for all of
+/// them (an inner one takes none), their edits go out once the outer one stands, and everyone
+/// ends the same (review 12-07 second core C1: an inner point overwrote the outer one's).
+#[test]
+fn commands_that_run_commands_go_out_whole() {
+    let mut room = Room::new(2);
+    let c = |room: &mut Room, id: &str, p: serde_json::Value| {
+        room.clients[0].s.execute(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    };
+    c(&mut room, "range.setValues", json!({"range": "K1:M7", "values": [["k", "v", "w"], ["a", 1, 2], ["a", 3, 4], ["b", 5, 6], ["b", 5, 6], ["c", 7, 8], ["c", 9, 1]]}));
+    c(&mut room, "cell.set", json!({"cell": "A1", "input": "teh cat teh"}));
+    room.settle();
+    c(&mut room, "review.changeSpelling", json!({"word": "teh", "to": "the", "cell": "A1"}));
+    c(&mut room, "review.changeSpelling", json!({"word": "teh", "to": "the", "all": true}));
+    c(&mut room, "automate.recordActions", json!({}));
+    c(&mut room, "cell.set", json!({"cell": "B1", "input": "5"}));
+    c(&mut room, "automate.recordActions", json!({"stop": true, "name": "S"}));
+    c(&mut room, "automate.runScript", json!({"name": "S"}));
+    c(&mut room, "insert.chart", json!({"range": "K1:L4"}));
+    c(&mut room, "chart.changeType", json!({"type": "line"}));
+    c(&mut room, "selection.set", json!({"range": "C1"}));
+    c(&mut room, "insert.symbol", json!({"char": "€"}));
+    c(&mut room, "selection.set", json!({"range": "L8"}));
+    c(&mut room, "formulas.autoSum", json!({}));
+    c(&mut room, "pageLayout.themeFonts", json!({"major": "Arial", "minor": "Arial"}));
+    c(&mut room, "home.drawBorder", json!({"range": "B2:C3", "edge": "outline"}));
+    c(&mut room, "data.subtotal", json!({"range": "K1:M7", "groupBy": "K", "columns": ["L"]}));
+    c(&mut room, "insert.table", json!({"range": "P1:Q5", "header": true}));
+    c(&mut room, "range.setValues", json!({"range": "P2:Q5", "values": [[1, 2], [1, 2], [3, 4], [3, 4]]}));
+    c(&mut room, "selection.set", json!({"range": "P2"}));
+    c(&mut room, "table.removeDuplicates", json!({}));
+    c(&mut room, "range.setValues", json!({"range": "S1:T3", "values": [["Ann Lee", "Ann"], ["Bo Kim", null], ["Cy Park", null]]}));
+    c(&mut room, "data.flashFill", json!({"range": "T1:T3"}));
+    room.settle();
+    assert_converged(&mut room, 0);
+    // Each step of the outer ones is taken back as a step of mine.
+    for _ in 0..4 {
+        c(&mut room, "edit.undo", json!({}));
+        room.settle();
+    }
+    assert_converged(&mut room, 0);
+}
+
+/// A command run by another that takes more ids than are leased turns the outer one down whole:
+/// the workbook, the steps and the journal are as they were, nothing goes out.
+#[test]
+fn a_script_past_my_lease_is_not_done_at_all() {
+    let mut room = room_short_of_ids_for_an_undo();
+    let steps = json!([{"command": "cell.set", "params": {"cell": "Z1", "input": "1"}}, {"command": "home.mergeAcross", "params": {"range": "K1:L300"}}]);
+    room.clients[0].s.execute("automate.newScript", json!({"name": "Big", "commands": steps})).expect("script");
+    room.settle();
+    let (hist, wb, n) = (room.clients[0].doc().sync_history_debug(), room.clients[0].doc().wb.clone(), room.clients[0].s.journal.len());
+    let r = room.clients[0].s.execute("automate.runScript", json!({"name": "Big"}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb));
+    assert_eq!(room.clients[0].doc().sync_history_debug(), hist);
+    assert_eq!(room.clients[0].s.journal.len(), n, "the inner commands are not in the journal either");
+    room.settle();
+    assert_converged(&mut room, 0);
+    assert!(room.clients[1].doc().wb.active().expect("sheet").cell(gridcraft_core::CellRef::new(0, 25)).is_none(), "the first step did not go out");
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    room.clients[0].s.execute("automate.runScript", json!({"name": "Big"})).expect("run");
+    room.settle();
+    assert_converged(&mut room, 0);
+    assert_eq!(merge_list(&mut room, 1).iter().filter(|m| m.starts_with('K')).count(), 300);
+}
+
+/// A command that needs more ids past my leases than [`crate::sync::WANTED_MAX`] is turned down
+/// as too big: nothing is asked for it (a larger ask would spend the person's share and leave
+/// the document read-only), and a small one asks as before (review 12-07 second perf S3).
+#[test]
+fn a_command_needing_too_many_ids_asks_for_none() {
+    let mut room = Room::new(2);
+    let d = room.clients[0].doc();
+    d.sync_take_notices();
+    let point = d.sync_point().expect("point");
+    d.sync.as_mut().expect("sync").next_id.past = crate::sync::WANTED_MAX + 1;
+    assert!(!d.sync_back(point));
+    assert_eq!(d.sync_ids_wanted(), 0);
+    assert_eq!(d.sync_take_notices(), vec![crate::sync::IDS_TOO_MANY.to_string()]);
+    let point = d.sync_point().expect("point");
+    d.sync.as_mut().expect("sync").next_id.past = crate::sync::WANTED_MAX;
+    assert!(d.sync_back(point));
+    assert_eq!(d.sync_ids_wanted(), crate::sync::WANTED_MAX);
+    assert_eq!(d.sync_take_notices(), vec![crate::sync::IDS_SHORT.to_string()]);
+}

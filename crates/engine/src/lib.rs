@@ -423,6 +423,8 @@ impl Session {
         // document runs edits nothing: it needs none.)
         let point = self.active_mut().filter(|_| !hostlock::read_only_permits(id)).and_then(|d| d.sync_point()).zip(before.clone());
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
+        // (The commands a command turned down ran journal nothing either.)
+        let journaled = self.journal.len();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
         let result = match result {
             Ok(r) => r,
@@ -452,8 +454,9 @@ impl Session {
                 // (Rare, and once per try: the whole calc again, as after a panic.)
                 (d.wb, d.selection) = (wb, sel);
                 d.calc.rebuild(&d.wb);
-                d.sync_back(p);
-                return Err(EngineError::Disabled(id.to_string(), "more edit ids are needed than are leased; try again".to_string()));
+                let why = if d.sync_back(p) { "more edit ids are needed than are leased; try again" } else { "the edit is too big; do it in smaller parts" };
+                self.journal.truncate(journaled);
+                return Err(EngineError::Disabled(id.to_string(), why.to_string()));
             }
             d.sync_release();
         }

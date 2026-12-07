@@ -463,7 +463,8 @@ pub struct SyncState {
     /// command stands (see [`DocState::sync_point`]); `None` outside commands.
     held: Option<Vec<Vec<Op>>>,
     /// Ids a command turned down for want of them needed past my leases (see
-    /// [`DocState::sync_ids_wanted`]).
+    /// [`DocState::sync_ids_wanted`]). Every lease that comes takes its size off, asked for this
+    /// or not: an id is an id.
     wanted: u64,
     /// The keys of the objects as an undo or redo left them (the edit that sends it gives some
     /// others).
@@ -662,8 +663,17 @@ fn rename_sheet(st: &mut SyncState, from: SheetId, to: SheetId) {
         let Ok(e) = gridcraft_formula::parse(t) else { return t.to_string() };
         gridcraft_formula::print(&map_sheet_names(e, &|n| (n == old).then(|| new.clone())))
     };
-    // (Only when an undo brings a sheet back: every step is written, copied if a point holds it.)
-    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()) {
+    // (Only the steps that name the sheet, by id or by name, are written: one a command's point
+    // holds is copied then.)
+    let named = |op: &Op| match op {
+        Op::Cells { s, items } => *s == from || items.iter().any(|(_, _, c)| c.as_ref().and_then(|c| c.formula.as_ref()).is_some_and(|f| f.text.contains(&old))),
+        Op::Row { s, .. } | Op::Col { s, .. } | Op::Prop { s, .. } | Op::Lines { s, .. } | Op::SheetDelete { id: s } => *s == from,
+        Op::SheetAdd { id: s, after, .. } | Op::SheetMove { id: s, after } => *s == from || *after == Some(from),
+        Op::Obj { s, edit, .. } => *s == from || matches!(edit, ObjEdit::Put { item, .. } if json_has(item, &old)),
+        Op::Name { scope, def, .. } => *scope == from || def.as_ref().is_some_and(|d| d.formula.contains(&old)),
+        Op::Book { .. } | Op::CellStyle { .. } => false,
+    };
+    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()).filter(|x| x.inv.iter().any(named)) {
         for op in &mut Arc::make_mut(step).inv {
             match op {
                 Op::Cells { s, items } => {
@@ -694,6 +704,16 @@ fn rename_sheet(st: &mut SyncState, from: SheetId, to: SheetId) {
                 Op::Book { .. } | Op::CellStyle { .. } => {}
             }
         }
+    }
+}
+
+/// Whether a string in `v` (a key or a value) holds `text`.
+fn json_has(v: &Json, text: &str) -> bool {
+    match v {
+        Json::String(x) => x.contains(text),
+        Json::Array(a) => a.iter().any(|x| json_has(x, text)),
+        Json::Object(o) => o.iter().any(|(k, x)| k.contains(text) || json_has(x, text)),
+        _ => false,
     }
 }
 
@@ -810,6 +830,15 @@ pub const PUSHED_OFF: &str = "다른 사람이 동시에 줄을 넣어 시트 �
 /// Told to the person whose command needed more edit ids than were left: it was not done (the
 /// host is asking for more).
 pub const IDS_SHORT: &str = "편집 번호를 더 받는 중이라 하지 않았습니다. 잠시 뒤 다시 해 주세요";
+
+/// Told to the person whose command needed more edit ids than [`WANTED_MAX`] past my leases: it
+/// was not done, and no more are asked for it.
+pub const IDS_TOO_MANY: &str = "편집이 너무 커서 하지 않았습니다. 더 작게 나눠서 해 주세요";
+
+/// The most ids asked for on behalf of one command turned down (a quarter of the server's
+/// default share per person, 4,194,304): a larger one would spend the share, and the person's
+/// editing with it, on a command that may never fit.
+pub const WANTED_MAX: u64 = 1 << 20;
 
 /// My side of the sync state before a command (see [`DocState::sync_point`]).
 pub(crate) struct SyncPoint(Box<Point>);
@@ -3417,9 +3446,18 @@ impl DocState {
     /// the client (with its log of the room) is not copied, nor the confirmed copy and its ids,
     /// keys and anchors: a command leaves those alone (only what comes in and a reset change them).
     /// The steps are shared, not copied (a step the command changes is copied then).
+    ///
+    /// A command run by another (a script's steps, a wrapper's command) takes none: the outer
+    /// command's point holds for it, its ops are held with the outer one's, and taking more ids
+    /// than are leased turns the outer command down whole.
+    ///
+    /// The local `keys`, `lids` and `anchors` are copied whole, and a drag runs an edit command
+    /// every frame: measured (12-07) at about 0.16 ms a command with 3,000 merged ranges, growing
+    /// with the objects. If sheets with tens of thousands of objects make drags stutter, make
+    /// the three shared (`Arc`) or rebuild them from the confirmed copy only on an overrun.
     pub(crate) fn sync_point(&mut self) -> Option<SyncPoint> {
         let st = self.sync.as_mut()?;
-        if st.next_id.over {
+        if st.next_id.over || st.held.is_some() {
             return None;
         }
         st.held = Some(Vec::new());
@@ -3506,16 +3544,21 @@ impl DocState {
 
     /// The room's side of the sync state (the client, the confirmed copy and its ids, keys and
     /// anchors) is changed only outside commands: a command's point does not keep it (see
-    /// [`Self::sync_point`]).
+    /// [`Self::sync_point`]). Called first by everything that changes it: [`Self::sync_apply`]
+    /// (and the replay it runs), [`Self::sync_take_local`], [`Self::sync_gc`], and in
+    /// collab_host `sync_requeue`, `sync_abandon`, `sync_set_floor`, `sync_welcome_floor` and
+    /// `sync_reapply`. A new one calls it too: [`room_mark`] counts sizes only and misses a change
+    /// of values alone.
     pub(crate) fn sync_outside_command(&self) {
         debug_assert!(self.sync.as_ref().is_none_or(|st| st.held.is_none()), "the room's side of the sync state changed inside a command");
     }
 
     /// Puts my side of the sync state back as it was at `point` (the command is not done: what it
     /// made has not gone out, and the ops held back go), and tells the person to try again once
-    /// more ids came; the host asks for as many as the command needed past my leases.
-    pub(crate) fn sync_back(&mut self, point: SyncPoint) {
-        let Some(st) = self.sync.as_mut() else { return };
+    /// more ids came; the host asks for as many as the command needed past my leases. `false`
+    /// when that is more than [`WANTED_MAX`]: none are asked for, the person is told it is too big.
+    pub(crate) fn sync_back(&mut self, point: SyncPoint) -> bool {
+        let Some(st) = self.sync.as_mut() else { return true };
         let short = st.next_id.past;
         let Point {
             last,
@@ -3553,8 +3596,10 @@ impl DocState {
         (st.edits, st.sent, st.acked, st.split, st.out, st.send_cap) = (edits, sent, acked, split, out, send_cap);
         (st.floor, st.gc_window, st.gc_floor, st.resync) = (floor, gc_window, gc_floor, resync);
         st.held = None;
-        st.wanted = wanted.max(short);
-        st.notices.push(IDS_SHORT.into());
+        let fits = short <= WANTED_MAX;
+        st.wanted = if fits { wanted.max(short) } else { wanted };
+        st.notices.push(if fits { IDS_SHORT } else { IDS_TOO_MANY }.into());
+        fits
     }
 
     /// The command stands: the ops it made go to the client, to go out.

@@ -413,6 +413,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not merged: it overlaps an area someone else merged first." => "Nije objedinjeno: preklapa se sa oblašću koju je neko drugi prvi objedinio.",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Neko drugi je istovremeno umetnuo redove ili kolone: vrednosti na kraju lista su potisnute van njega.",
         "Not done: more edit numbers are still coming. Try again in a moment." => "Nije urađeno: još se preuzimaju brojevi izmena. Pokušajte ponovo za trenutak.",
+        "Not done: the edit is too big. Do it in smaller parts." => "Nije urađeno: izmena je prevelika. Uradite je u manjim delovima.",
         _ => return None,
     })
 }
