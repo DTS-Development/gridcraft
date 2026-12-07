@@ -213,6 +213,11 @@ impl Bridge {
         // Simultaneous editing: the parent's messages are taken in and this pass's edits go out,
         // before a save request is answered (it saves what the server has confirmed by now).
         app.pump_sync();
+        // The others' places after the changes taken this pass: a list sent after a change counts
+        // the rows that change put in (taken before it, the change would move them once more).
+        if let Some(m) = self.cursors_in.borrow_mut().take() {
+            app.remote.receive(&m);
+        }
         for m in std::mem::take(&mut app.host_sync.outbox) {
             let sent = self.parent.post_message(&json_to_js(&m), &self.origin).is_ok();
             if !sent {
@@ -381,9 +386,6 @@ impl Bridge {
     pub fn apply_opens(&self, app: &mut SheetApp) {
         app.open_queue.extend(std::mem::take(&mut *self.opens.borrow_mut()));
         app.host_sync.inbox.extend(std::mem::take(&mut *self.sync_in.borrow_mut()));
-        if let Some(m) = self.cursors_in.borrow_mut().take() {
-            app.remote.receive(&m);
-        }
     }
 
     fn listen(&self, inbox: Inbox, ctx: egui::Context) {

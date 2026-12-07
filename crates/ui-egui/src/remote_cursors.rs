@@ -139,6 +139,14 @@ impl Remote {
         self.last = None;
     }
 
+    /// The others may have moved my place (with my change): the next frame sends it again. Only
+    /// with `cursors`; without, nothing is sent.
+    pub fn send_again(&mut self) {
+        if self.enabled {
+            self.last = None;
+        }
+    }
+
     /// The people who have sheet `i` open (for its tab).
     fn on_sheet(&self, i: usize) -> impl Iterator<Item = &RemoteCursor> {
         self.list.iter().filter(move |c| c.sheet == i)

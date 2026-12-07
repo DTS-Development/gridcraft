@@ -739,7 +739,7 @@ impl SheetApp {
                     self.host_sync.stale_at = None;
                     // The others moved my place with my change (a row put in above it shifts it)
                     // while my selection stayed: send it again, behind the change.
-                    self.remote.forget_sent();
+                    self.remote.send_again();
                     // (Kept down while my edits wait: the rest of a command refused at the full
                     // size would be refused again, and waited out again.)
                     if !waiting {
@@ -1304,6 +1304,18 @@ mod tests {
         a.pump_sync();
         let again = a.cursor_message().expect("sent again after the confirmation");
         assert_eq!(again["pos"]["r1"], 0);
+        assert!(a.cursor_message().is_none());
+    }
+
+    /// Opened without `cursors`: my confirmed changes send no place (not even a clearing one).
+    #[test]
+    fn no_place_is_sent_for_my_changes_without_cursors() {
+        let mut a = joined(1000);
+        assert!(a.cursor_message().is_none());
+        set(&mut a, "B2", "x");
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        a.pump_sync();
         assert!(a.cursor_message().is_none());
     }
 
