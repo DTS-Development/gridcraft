@@ -459,6 +459,8 @@ pub struct SyncState {
     last_inv: Option<Inverse>,
     /// An undo (`true`) or redo running now, and the name of the step it takes.
     replaying: Option<(bool, String)>,
+    /// The steps the command running now took out of the history (see [`Taken`]).
+    taken: Option<Taken>,
     /// The keys of the objects as an undo or redo left them (the edit that sends it gives some
     /// others).
     applied: Option<Keys>,
@@ -482,6 +484,17 @@ pub struct SyncState {
     gc_floor: u64,
     /// Why my edits can not go out but by a resync (see [`DocState::sync_take_resync`]).
     resync: Option<String>,
+}
+
+/// What an undo (or redo) command took out of the history, to put back if the command is not done
+/// (more ids than are leased, [`DocState::sync_back`]): the lengths of the list it takes from
+/// (`redo`: the redo list) and of the other one before it began, and the steps it took, in order.
+#[derive(Clone, Debug)]
+struct Taken {
+    redo: bool,
+    from_len: usize,
+    other_len: usize,
+    steps: Vec<Step>,
 }
 
 /// One undo (or redo) step: the ops that take back one command of mine, in the local model's
@@ -2733,6 +2746,7 @@ impl DocState {
             hist_redo: Vec::new(),
             last_inv: None,
             replaying: None,
+            taken: None,
             applied: None,
             edits: 0,
             sent: 0,
@@ -3340,6 +3354,7 @@ impl DocState {
     /// command leaves them alone until it is recorded.
     pub(crate) fn sync_point(&mut self) -> Option<SyncPoint> {
         let st = self.sync.as_mut()?;
+        st.taken = None;
         if st.next_id.over {
             return None;
         }
@@ -3363,6 +3378,13 @@ impl DocState {
         let mut back = point.0;
         std::mem::swap(&mut back.confirmed, &mut st.confirmed);
         (back.hist, back.hist_redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
+        // An undo or redo puts back the steps it took and takes out the ones it recorded.
+        if let Some(t) = st.taken.take() {
+            let (from, other) = if t.redo { (&mut back.hist_redo, &mut back.hist) } else { (&mut back.hist, &mut back.hist_redo) };
+            other.truncate(t.other_len);
+            from.truncate(t.from_len - t.steps.len());
+            from.extend(t.steps.into_iter().rev());
+        }
         back.notices.push(IDS_SHORT.into());
         *st = back;
     }
@@ -3387,7 +3409,10 @@ impl DocState {
     /// of mine (see [`crate::cmd::sync_run_inverse`]).
     pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Step> {
         let st = self.sync.as_mut()?;
+        let (from_len, other_len) = if redo { (st.hist_redo.len(), st.hist.len()) } else { (st.hist.len(), st.hist_redo.len()) };
         let step = if redo { st.hist_redo.pop() } else { st.hist.pop() }?;
+        // (A copy, to put back if the command is not done.)
+        st.taken.get_or_insert_with(|| Taken { redo, from_len, other_len, steps: Vec::new() }).steps.push(step.clone());
         if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
         }
@@ -3403,6 +3428,9 @@ impl DocState {
         let Some(st) = self.sync.as_mut() else { return };
         if st.last_inv.is_none() {
             st.replaying = None;
+            if let Some(t) = &mut st.taken {
+                t.steps.pop();
+            }
             if redo { st.hist_redo.push(step) } else { st.hist.push(step) }
             return;
         }

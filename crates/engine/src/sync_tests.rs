@@ -4867,3 +4867,62 @@ fn a_meta_with_a_hidden_object_out_of_the_grid_is_turned_down() {
     let (r, active) = join(&m.to_string());
     assert!(r.is_err() && !active, "{r:?}");
 }
+
+/// Leaves client 0 with 102 ids, the steps "merge 200", "unmerge them" (taking it back needs 200
+/// new ids) to take back, and a big merge (making it again needs more ids than are left) to make again.
+fn room_short_of_ids_for_an_undo() -> Room {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "A1:B200"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.unmergeCells", json!({"range": "A1:B200"})).expect("unmerge");
+    room.settle();
+    let k = room.clients[0].doc().sync_ids_left() - 102;
+    // The next client's lease follows mine.
+    room.clients[1].s.execute("home.mergeAcross", json!({"range": "G1:H50"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("D2000:E{}", 1999 + k)})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo the big merge");
+    room.settle();
+    assert_eq!(room.clients[0].doc().sync_ids_left(), 102);
+    room
+}
+
+/// An undo or redo that needs more ids than are left is not done and keeps the steps where they
+/// were, one step or more at once (review 12-07: the steps it took were lost).
+#[test]
+fn an_undo_past_my_lease_keeps_its_steps() {
+    let labels = |room: &mut Room| room.clients[0].doc().sync_history_labels().expect("labels");
+    let refused = |room: &mut Room, cmd: &str, p: serde_json::Value| {
+        let before = labels(room);
+        let wb = room.clients[0].doc().wb.clone();
+        let r = room.clients[0].s.execute(cmd, p);
+        assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{cmd}: {r:?}");
+        assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb), "{cmd}: the workbook is as it was");
+        assert_eq!(labels(room), before, "{cmd}: the steps are where they were");
+        room.settle();
+        assert_converged(room, 0);
+    };
+    // One step; once more ids came, it goes (the room starts with D3:E4 merged).
+    let mut room = room_short_of_ids_for_an_undo();
+    refused(&mut room, "edit.undo", json!({}));
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(merge_list(&mut room, i).len(), 251, "c{i}");
+    }
+    assert_eq!(labels(&mut room), (vec!["Merge Across".to_string()], vec!["Unmerge Cells".to_string(), "Merge Across".to_string()]));
+    // Two steps at once: the first (taking back a merge across 2 rows) would go, the second not.
+    let mut room = room_short_of_ids_for_an_undo();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "J1:K2"})).expect("merge");
+    room.settle();
+    refused(&mut room, "edit.undo", json!({"steps": 2}));
+    for i in 0..2 {
+        assert!(merge_list(&mut room, i).iter().any(|m| m == "J1:K1"), "c{i}");
+    }
+    // A redo.
+    let mut room = room_short_of_ids_for_an_undo();
+    refused(&mut room, "edit.redo", json!({}));
+}
