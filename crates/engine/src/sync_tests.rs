@@ -5256,3 +5256,26 @@ fn a_command_turned_down_near_the_journal_trim_leaves_none_of_its_lines() {
     assert_eq!(s.journal.len(), 9_999);
     assert_eq!(s.journal.last().map(|(id, _)| id.as_str()), Some("test.mark"));
 }
+
+/// The same when the script moves to another workbook before the journal fills: the lines are
+/// still taken off (review 12-07 fourth core S1: only the active document was looked at).
+#[test]
+fn a_command_turned_down_after_moving_to_another_workbook_leaves_none_of_its_lines() {
+    let mut room = room_short_of_ids_for_an_undo();
+    let steps = json!([
+        {"command": "home.mergeAcross", "params": {"range": "K1:L300"}},
+        {"command": "file.new", "params": {}},
+        {"command": "cell.set", "params": {"cell": "A1", "input": "1"}},
+        {"command": "cell.set", "params": {"cell": "A2", "input": "2"}}
+    ]);
+    room.clients[0].s.execute("automate.newScript", json!({"name": "Big", "commands": steps})).expect("script");
+    room.settle();
+    let s = &mut room.clients[0].s;
+    while s.journal.len() < 9_998 {
+        s.journal.push(("test.mark".to_string(), json!({})));
+    }
+    let r = s.execute("automate.runScript", json!({"name": "Big"}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert_eq!(s.journal.len(), 9_998);
+    assert_eq!(s.journal.last().map(|(id, _)| id.as_str()), Some("test.mark"));
+}

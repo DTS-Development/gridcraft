@@ -464,8 +464,9 @@ impl Session {
         }
         if spec.journal && result.is_ok() {
             self.journal.push((id.to_string(), cmd::journal_params(&params)));
-            // (Not while a command runs others: one turned down takes their lines off by length.)
-            if self.journal.len() > 10_000 && !self.active().is_some_and(DocState::sync_in_command) {
+            // (Not while a command runs others: one turned down takes their lines off by length.
+            // Every document is looked at: the others may have moved to another one.)
+            if self.journal.len() > 10_000 && !self.docs.iter().any(DocState::sync_in_command) {
                 self.journal.drain(..5_000);
             }
         }
