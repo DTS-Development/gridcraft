@@ -1413,6 +1413,21 @@ mod tests {
         assert_eq!(rev_of(&a), 0);
     }
 
+    /// A view-only member joining late: its welcome's role (`view`) comes after the reopen (the
+    /// host queues it behind `reload`), so the reset is not dropped and the reopened copy syncs.
+    #[test]
+    fn a_view_role_after_the_reopen_keeps_the_reset() {
+        let mut a = page();
+        host_open(&mut a, &book(), true, true);
+        a.host_sync.inbox.push_back(state(0, true, None));
+        a.pump_sync();
+        host_open(&mut a, &book(), true, true);
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-role", "role": "view" }));
+        a.pump_sync();
+        assert!(a.session.active().unwrap().sync_active() && a.session.read_only());
+        assert!(sent(&mut a, "collab-id-lease").is_empty(), "a viewer asks for no ids");
+    }
+
     /// The first lease turned down for good: syncing starts without ids (read-only), and the changes
     /// that waited for it are taken in.
     #[test]

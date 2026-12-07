@@ -29,8 +29,8 @@
 //!   `gridcraft_ui_egui::host_sync`). It replaces the open workbooks (even with unsaved changes: a reload carries the
 //!   room's state) and stays read-only until the first id lease (or for good with `readOnly`, joined without ids).
 //!   Then, in order with the opens: from the parent `gridcraft:collab-sync-state`, `collab-apply`, `collab-ids`,
-//!   `collab-reject`, `collab-blob`, `collab-blob-missing`, `collab-role` (`view`: the host stopped, the workbook
-//!   stays read-only and a reset still waiting for its reopen is dropped; other roles change nothing); to the parent `gridcraft:collab-changed`
+//!   `collab-reject`, `collab-blob`, `collab-blob-missing`, `collab-role` (`view`: the host stopped, or the member only
+//!   views; the workbook stays read-only and a reset still waiting for its reopen is dropped; other roles change nothing); to the parent `gridcraft:collab-changed`
 //!   `{ seq, region: "doc", kind: "ops", data: { v: 1, ops, blobs? }, baseRev }`, `collab-id-lease { n, minFrom }`,
 //!   `collab-resync { reason }`, `collab-blob-out { hash, b64 }` (before the change naming it), `collab-need-blob { hash }`.
 //!   `request-bytes` with `save` then answers with the workbook the server confirmed (values calculated) and
