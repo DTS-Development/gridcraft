@@ -1456,9 +1456,14 @@ fn structural_seed_6824_agrees_after_the_idle_resync() {
 ///   (sim-impl-grid.md "12-03 엔진 undo", 6824; known limit of 0.15.0, column ids for 0.16.0).
 const UNDO_TABLE_HEALS_KNOWN: &[u64] = &[6824];
 
+/// `SYNC_FROM=n`: a fuzz starts at seed `n` (a long run split in parts), else at `first`.
+fn seed_from(first: u64) -> u64 {
+    std::env::var("SYNC_FROM").ok().and_then(|x| x.parse().ok()).unwrap_or(first)
+}
+
 fn structural_fuzz(undo: bool) {
     let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(60);
-    structural_fuzz_seeds(undo, &(1..=seeds).collect::<Vec<_>>());
+    structural_fuzz_seeds(undo, &(seed_from(1)..=seeds).collect::<Vec<_>>());
 }
 
 /// The room after the random edits of a structural fuzz seed (not settled).
@@ -1991,7 +1996,7 @@ fn one_person_edits_the_same_with_sync_on_and_off() {
     let seeds: u64 = std::env::var("PARITY_SEEDS").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
     let wb = parity_base();
     let mut bad = Vec::new();
-    for seed in 0..seeds {
+    for seed in seed_from(0)..seeds {
         let mut rng = Rng(seed * 7919 + 17);
         let mut plain = Session::new();
         plain.add_document(DocState::new(wb.clone(), None, "t".into()));
@@ -3483,7 +3488,7 @@ fn one_person_undoes_the_same_with_sync_on_and_off() {
         Arc::make_mut(sh).sync_id = i as u64 + 1;
     }
     let mut bad = Vec::new();
-    for seed in 0..seeds {
+    for seed in seed_from(0)..seeds {
         if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
             continue;
         }
