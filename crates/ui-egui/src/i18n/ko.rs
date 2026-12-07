@@ -1444,6 +1444,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not undone: someone else has already changed that edit." => "되돌릴 편집을 다른 사람이 이미 바꿔 되돌리지 않았습니다",
         "Not merged: it overlaps an area someone else merged first." => "다른 사람이 먼저 병합한 영역과 겹쳐 병합하지 않았습니다",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "다른 사람이 동시에 줄을 넣어 시트 끝의 값이 시트 밖으로 밀려 빠졌습니다",
+        "Not done: more edit numbers are still coming. Try again in a moment." => "편집 번호를 더 받는 중이라 하지 않았습니다. 잠시 뒤 다시 해 주세요",
         _ => return None,
     })
 }

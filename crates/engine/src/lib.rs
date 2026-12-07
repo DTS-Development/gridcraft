@@ -419,6 +419,8 @@ impl Session {
             d.sync_record(None);
         }
         let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
+        // (To put back if the command takes more edit ids than are leased.)
+        let point = self.active_mut().and_then(|d| d.sync_point()).zip(before.clone());
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
         let result = match result {
@@ -467,6 +469,17 @@ impl Session {
             && let Some(d) = self.active_mut()
         {
             d.sync_collect();
+            // More ids than are leased (another client may hand out the rest): not done, as if it
+            // had not run. Nothing of it went out; the host asks for more ids.
+            if let Some((p, (uid, wb, sel))) = point
+                && d.uid == uid
+                && d.sync_overran(&p)
+            {
+                (d.wb, d.selection) = (wb, sel);
+                d.calc.rebuild(&d.wb);
+                d.sync_back(p);
+                return Err(EngineError::Disabled(id.to_string(), sync::IDS_SHORT.to_string()));
+            }
             d.sync_record(spec.undoable.then(|| spec.label.trim_end_matches('…')));
         }
         result

@@ -930,11 +930,12 @@ impl SheetApp {
 /// by that text (its constant) and shown in the interface language. One it does not know yet
 /// comes as the engine wrote it.
 fn notice_text(n: &str) -> &str {
-    use gridcraft_engine::sync::{MERGE_DROPPED, PUSHED_OFF, UNDO_NOTHING};
+    use gridcraft_engine::sync::{IDS_SHORT, MERGE_DROPPED, PUSHED_OFF, UNDO_NOTHING};
     match n {
         UNDO_NOTHING => "Not undone: someone else has already changed that edit.",
         MERGE_DROPPED => "Not merged: it overlaps an area someone else merged first.",
         PUSHED_OFF => "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it.",
+        IDS_SHORT => "Not done: more edit numbers are still coming. Try again in a moment.",
         other => other,
     }
 }

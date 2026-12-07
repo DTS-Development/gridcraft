@@ -414,6 +414,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Not undone: someone else has already changed that edit." => "Не отменено: кто-то другой уже изменил эту правку.",
         "Not merged: it overlaps an area someone else merged first." => "Не объединено: диапазон пересекается с областью, которую кто-то другой объединил раньше.",
         "Someone else inserted lines at the same time: values at the end of the sheet were pushed off it." => "Кто-то другой одновременно вставил строки или столбцы: значения в конце листа вытеснены за его пределы.",
+        "Not done: more edit numbers are still coming. Try again in a moment." => "Не выполнено: ещё получаются номера правок. Повторите попытку через мгновение.",
         _ => return None,
     })
 }
