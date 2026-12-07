@@ -397,6 +397,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
 /// back get new ids), each collected before the changes that follow it, which apply as they are.
 pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Result<()> {
     use crate::sync::Op;
+    check_inverse_protection(s.doc()?, ops)?;
     let mut i = 0;
     while i < ops.len() {
         let Op::Lines { s: sid, rows, at, count, insert, holes, .. } = &ops[i] else {
@@ -408,27 +409,91 @@ pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Resu
         i += 1;
         let Some(sheet) = s.doc()?.wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
         let axis = if *rows { Axis::Rows } else { Axis::Cols };
-        // The lines a delete takes: the span but for the runs kept in it (`holes`), last first.
-        let mut spans = Vec::new();
-        let mut from = 0;
-        for &(off, len) in holes {
-            if off > from {
-                spans.push((at + from, off - from));
-            }
-            from = off + len;
-        }
-        if *count > from {
-            spans.push((at + from, count - from));
-        }
-        for &(a, n) in spans.iter().rev() {
-            // (The line edit skips the protection check of a commit: a sheet someone else
-            // protected since keeps its lines as the commands would.)
-            lines_protection(&s.doc()?.wb, sheet, axis, a, n, *insert)?;
+        for (a, n) in inverse_spans(*at, *count, holes) {
             edit(s, |cx| if *insert { insert_lines_core(cx, sheet, axis, a, n) } else { delete_lines_core(cx, sheet, axis, a, n) })?;
             s.sync_log_lines(sheet, axis, a, n, *insert);
         }
         // What follows is in the places after these lines.
         s.doc_mut()?.sync_collect();
+    }
+    Ok(())
+}
+
+/// The lines a line edit of an undo step takes or puts back, last first: the span but for the runs
+/// kept in it (`holes`).
+fn inverse_spans(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    for &(off, len) in holes {
+        if off > from {
+            spans.push((at + from, off - from));
+        }
+        from = off + len;
+    }
+    if count > from {
+        spans.push((at + from, count - from));
+    }
+    spans.reverse();
+    spans
+}
+
+/// Whether the protection of the sheets lets an undo step through, all of it: an undo runs its
+/// line edits and changes without the check of a commit, so its steps are played on a copy of
+/// the workbook first, each checked as the commands making it are (a sheet someone protected
+/// since keeps its lines, cells and formats). One refused part refuses the step before anything
+/// changes.
+fn check_inverse_protection(d: &crate::DocState, ops: &[crate::sync::Op]) -> Result<()> {
+    use crate::sync::Op;
+    let mut wb = (*d.wb).clone();
+    let mut sel = d.selection.clone();
+    let mut i = 0;
+    while i < ops.len() {
+        let Op::Lines { s: sid, rows, at, count, insert, holes, .. } = &ops[i] else {
+            let end = ops[i..].iter().position(|o| matches!(o, Op::Lines { .. })).map_or(ops.len(), |n| i + n);
+            let mut after = wb.clone();
+            crate::sync::preview_registers(&mut after, &ops[i..end]);
+            check_protection(&wb, &after, &d.unlocked_ranges)?;
+            check_format_protection(&wb, &after)?;
+            wb = after;
+            i = end;
+            continue;
+        };
+        i += 1;
+        let Some(sheet) = wb.sheets.iter().position(|x| x.sync_id == *sid) else { continue };
+        let axis = if *rows { Axis::Rows } else { Axis::Cols };
+        for (a, n) in inverse_spans(*at, *count, holes) {
+            lines_protection(&wb, sheet, axis, a, n, *insert)?;
+            let mut cx = Ctx { wb, changed: Vec::new(), structural: false, sel: &mut sel, fit_rows: Vec::new(), protection_checked: false };
+            if *insert { insert_lines_core(&mut cx, sheet, axis, a, n) } else { delete_lines_core(&mut cx, sheet, axis, a, n) }?;
+            wb = cx.wb;
+        }
+    }
+    Ok(())
+}
+
+/// Whether formats changed on a sheet protected against formatting cells (before and after the
+/// change); [`check_protection`] covers the content.
+fn check_format_protection(old: &gridcraft_model::Workbook, new: &gridcraft_model::Workbook) -> Result<()> {
+    for sh in &old.sheets {
+        if sh.protection.as_ref().is_none_or(|pr| pr.format_cells) {
+            continue;
+        }
+        let Some(after) = new.sheet_index(&sh.name).and_then(|i| new.sheets.get(i)) else { continue };
+        if Arc::ptr_eq(sh, after) || after.protection.as_ref().is_none_or(|pr| pr.format_cells) {
+            continue;
+        }
+        if sh.cells.diff(&after.cells).into_iter().any(|c| old.styles.get(sh.style_id(c)) != new.styles.get(after.style_id(c))) {
+            return Err(EngineError::Other(PROTECTED.into()));
+        }
+        // A whole row's or column's format is a cell format too (formatting rows sets it).
+        let line_style = |m: &std::collections::BTreeMap<u32, gridcraft_model::LineInfo>, wb: &gridcraft_model::Workbook, i: &u32| {
+            m.get(i).and_then(|l| l.style).map(|st| wb.styles.get(st).clone())
+        };
+        for (a, b) in [(&sh.rows, &after.rows), (&sh.cols, &after.cols)] {
+            if a.keys().chain(b.keys()).any(|i| line_style(a, old, i) != line_style(b, new, i)) {
+                return Err(EngineError::Other(PROTECTED.into()));
+            }
+        }
     }
     Ok(())
 }

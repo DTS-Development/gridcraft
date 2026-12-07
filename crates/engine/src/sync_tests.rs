@@ -4539,3 +4539,77 @@ fn undoing_my_line_edit_on_a_sheet_protected_since_is_refused() {
         }
     }
 }
+
+/// Taking back my cell edit on a sheet someone protected since keeps the rules of the cell
+/// commands: a locked cell's content and the formats stay; an unlocked cell can be taken back.
+#[test]
+fn undoing_my_cell_edit_on_a_sheet_protected_since_keeps_the_protection() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.lockCell", json!({"range": "J4", "on": false})).expect("unlock");
+    set(&mut room, 0, "J2", 1.0);
+    room.clients[0].s.execute("home.bold", json!({"range": "J3", "on": true})).expect("bold");
+    room.settle();
+    room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+    room.settle();
+    set(&mut room, 0, "J4", 5.0);
+    room.settle();
+    // The unlocked cell's value is mine to take back.
+    undo(&mut room, 0);
+    room.settle();
+    assert_eq!((value_at(&mut room, 0, "J4"), value_at(&mut room, 1, "J4")), ("Empty".into(), "Empty".into()));
+    // The bold of J3: formats are not to be changed on the protected sheet.
+    let bold = |room: &mut Room, i: usize| {
+        let wb = &room.clients[i].doc().wb;
+        wb.styles.get(wb.sheets[0].style_id(gridcraft_core::CellRef::new(2, 9))).font.bold
+    };
+    assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err(), "the bold was taken back");
+    room.settle();
+    // The value of locked J2.
+    room.clients[0].s.execute("edit.undo", json!({})).ok();
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert!(bold(&mut room, i), "c{i}");
+        assert_eq!(value_at(&mut room, i, "J2"), "1", "c{i}");
+    }
+}
+
+/// An undo step that the protection refuses in part changes nothing: the lines it would put back
+/// before the locked cells it refuses stay out.
+#[test]
+fn an_undo_step_refused_in_part_changes_nothing() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J2", 1.0);
+    set(&mut room, 0, "J3", 7.0);
+    set(&mut room, 0, "J4", 9.0);
+    room.settle();
+    room.clients[0].s.execute("home.deleteRows", json!({"rows": "3:3"})).expect("delete");
+    room.settle();
+    // Rows may go in; locked cells may not be written.
+    room.clients[1].s.execute("review.protectSheet", json!({"insertRows": true})).expect("protect");
+    room.settle();
+    assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err(), "the undo went through");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!((value_at(&mut room, i, "J3"), value_at(&mut room, i, "J4")), ("9".into(), "-".into()), "c{i}");
+    }
+}
+
+/// Taking back a whole row's format on a sheet protected since is refused as formatting it is.
+#[test]
+fn undoing_my_row_format_on_a_sheet_protected_since_is_refused() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.bold", json!({"range": "5:5", "on": true})).expect("bold");
+    room.settle();
+    room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+    room.settle();
+    assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err(), "the undo went through");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let wb = &room.clients[i].doc().wb;
+        let st = wb.sheets[0].rows.get(&4).and_then(|l| l.style);
+        assert!(st.is_some_and(|st| wb.styles.get(st).font.bold), "c{i}");
+    }
+}
