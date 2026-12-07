@@ -24,12 +24,13 @@
 //! - `gridcraft:open` also takes `live` (send `edited`, default false) and `keepView` (the workbook replaces the open ones in place: its sheet, cell, zoom and scroll are put back on the new one as far as it has the places, default false; refused, with the open ones left as they are, while one of them has unsaved changes: the parent gets `gridcraft:failed` with `unsaved-changes: <reason>`).
 //! - `gridcraft:open` also takes `cursors` (default false): the editor then sends where it is and draws where the others are. Without it nothing is sent and the others' places are ignored.
 //! - `gridcraft:collab-cursor` (to the parent, with `cursors`): `{ region, pos? }`, the open sheet `sheet:<index>` (0-based) and the selected range `{ r1, c1, r2, c2 }` (0-based, `r1 <= r2`, `c1 <= c2`; the one cell while it is being edited), only when it changed. `region: null` clears it (no workbook open). Read-only workbooks send it too.
-//! - `gridcraft:collab-cursors` (from the parent, with `cursors`): `{ cursors: [{ conn, user, name, color, role, region, pos? }] }`, the other connections, replacing the last list. Each one with a `sheet:<index>` region and a readable `pos` is drawn on the grid (an outline, a light fill and a name tag in its colour) and its sheet tab gets a dot; others are skipped. The list is dropped when a workbook is opened.
+//! - `gridcraft:collab-cursors` (from the parent, with `cursors`): `{ cursors: [{ conn, user, name, color, role, region, pos? }] }`, the other connections, replacing the last list, taken in order with the sync messages below (a change before it moves the places, one after it already counts). Each one with a `sheet:<index>` region and a readable `pos` is drawn on the grid (an outline, a light fill and a name tag in its colour) and its sheet tab gets a dot; others are skipped. The list is dropped when a workbook is opened.
 //! - `gridcraft:open` also takes `sync` (default false): the workbook takes part in simultaneous editing (see
 //!   `gridcraft_ui_egui::host_sync`). It replaces the open workbooks (even with unsaved changes: a reload carries the
 //!   room's state) and stays read-only until the first id lease (or for good with `readOnly`, joined without ids).
 //!   Then, in order with the opens: from the parent `gridcraft:collab-sync-state`, `collab-apply`, `collab-ids`,
-//!   `collab-reject`, `collab-blob`, `collab-blob-missing`; to the parent `gridcraft:collab-changed`
+//!   `collab-reject`, `collab-blob`, `collab-blob-missing`, `collab-role` (`view`: the host stopped, the workbook
+//!   stays read-only and a reset still waiting for its reopen is dropped; other roles change nothing); to the parent `gridcraft:collab-changed`
 //!   `{ seq, region: "doc", kind: "ops", data: { v: 1, ops, blobs? }, baseRev }`, `collab-id-lease { n, minFrom }`,
 //!   `collab-resync { reason }`, `collab-blob-out { hash, b64 }` (before the change naming it), `collab-need-blob { hash }`.
 //!   `request-bytes` with `save` then answers with the workbook the server confirmed (values calculated) and
@@ -99,8 +100,6 @@ pub struct Bridge {
     /// The last open message asked for `edited` events (`live`), and the revision last reported.
     live: Rc<Cell<bool>>,
     edited: Rc<Cell<Option<(u64, u64)>>>,
-    /// The latest `gridcraft:collab-cursors` not yet handed to the app (a newer list replaces it).
-    cursors_in: Rc<RefCell<Option<serde_json::Value>>>,
     /// The options of each `gridcraft:open` (one per file, in order), until the next frame hands them to the app.
     opens: Rc<RefCell<Vec<gridcraft_ui_egui::HostOpen>>>,
     /// A `gridcraft:open` has arrived, so there is a workbook to answer `gridcraft:request-bytes` with.
@@ -144,7 +143,6 @@ impl Bridge {
             reported: Rc::default(),
             live: Rc::default(),
             edited: Rc::default(),
-            cursors_in: Rc::default(),
             opens: Rc::default(),
             opened: Rc::default(),
             byte_requests: Rc::default(),
@@ -213,11 +211,6 @@ impl Bridge {
         // Simultaneous editing: the parent's messages are taken in and this pass's edits go out,
         // before a save request is answered (it saves what the server has confirmed by now).
         app.pump_sync();
-        // The others' places after the changes taken this pass: a list sent after a change counts
-        // the rows that change put in (taken before it, the change would move them once more).
-        if let Some(m) = self.cursors_in.borrow_mut().take() {
-            app.remote.receive(&m);
-        }
         for m in std::mem::take(&mut app.host_sync.outbox) {
             let sent = self.parent.post_message(&json_to_js(&m), &self.origin).is_ok();
             if !sent {
@@ -391,7 +384,6 @@ impl Bridge {
     fn listen(&self, inbox: Inbox, ctx: egui::Context) {
         let parent = self.parent.clone();
         let opens = self.opens.clone();
-        let cursors_in = self.cursors_in.clone();
         let opened = self.opened.clone();
         let byte_requests = self.byte_requests.clone();
         let sync_in = self.sync_in.clone();
@@ -490,8 +482,10 @@ impl Bridge {
                         .and_then(|s| s.as_string())
                         .filter(|s| s.len() <= crate::gate::MAX_CURSORS_JSON)
                         .and_then(|s| serde_json::from_str(&s).ok());
+                    // In line with the sync messages (a change before or after it moves the places, or
+                    // already has): the app keeps only the latest of those waiting.
                     if let Some(list) = list {
-                        *cursors_in.borrow_mut() = Some(list);
+                        sync_in.borrow_mut().push(list);
                         ctx.request_repaint();
                     }
                     return;
@@ -502,7 +496,8 @@ impl Bridge {
                     | "gridcraft:collab-ids"
                     | "gridcraft:collab-reject"
                     | "gridcraft:collab-blob"
-                    | "gridcraft:collab-blob-missing",
+                    | "gridcraft:collab-blob-missing"
+                    | "gridcraft:collab-role",
                 ) => {
                     // Plain JSON by the wire contract; anything else is dropped.
                     let mut deep = false;
@@ -526,8 +521,6 @@ impl Bridge {
             }
             let name = string(&data, "name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Book.xlsx".to_string());
             let Some(bytes) = bytes(&data) else { return };
-            // The list of the earlier workbook is no use to this one.
-            *cursors_in.borrow_mut() = None;
             live.set(boolean(&data, "live") == Some(true));
             edited.set(None);
             let sync = boolean(&data, "sync") == Some(true);

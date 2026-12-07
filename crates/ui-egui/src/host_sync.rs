@@ -90,6 +90,11 @@ pub struct HostSync {
     start: Option<Start>,
     /// A reset came: it applies to the workbook the host opens next.
     reset_pending: Option<Start>,
+    /// The host stopped simultaneous editing (`collab-role` `view` in line with the sync
+    /// messages): the workbook stays read-only until the next open.
+    stopped: bool,
+    /// The others' places changed after this pass was drawn: the page draws again.
+    redraw: bool,
     /// Edits that could not be carried over the last reload (shown once it is in step again).
     lost: usize,
     /// My unconfirmed edits of the workbook a reset reloads: laid on the saved copy once it syncs.
@@ -151,12 +156,27 @@ impl HostSync {
     pub fn watching(&self) -> bool {
         self.host_read_only
     }
+
+    /// Whether the last pass changed what is drawn after the frame was drawn (the bridge pumps
+    /// after the frame): the page then draws once more. Cleared by asking.
+    pub fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
+    }
 }
 
 impl SheetApp {
     /// Handle the host's sync messages, then queue what goes out. Cheap when sync is not in use.
     pub fn pump_sync(&mut self) {
         self.take_blobs();
+        // Only the latest list of the others' places matters: older ones waiting behind a held
+        // change are dropped (so the inbox does not grow by them).
+        if let Some(last) = self.host_sync.inbox.iter().rposition(|m| m["type"] == "gridcraft:collab-cursors") {
+            let mut i = 0;
+            self.host_sync.inbox.retain(|m| {
+                i += 1;
+                i - 1 == last || m["type"] != "gridcraft:collab-cursors"
+            });
+        }
         while let Some(mut m) = self.host_sync.inbox.pop_front() {
             self.join_applies(&mut m);
             if !self.handle_sync(&m) {
@@ -282,6 +302,22 @@ impl SheetApp {
                 }
             }
             Some("gridcraft:collab-ids") if on => self.on_ids(m),
+            // In line with the changes: a list the server sent before a change is moved by it, one
+            // sent after it already counts it. One with an open behind it is for the workbook
+            // before (the open drops the places).
+            Some("gridcraft:collab-cursors") => {
+                if !self.host_sync.inbox.iter().any(|x| x["type"] == "open") {
+                    self.remote.receive(m);
+                    self.host_sync.redraw = true;
+                }
+            }
+            // The host stopped (`syncStopped`: its reload failed, too many resyncs): no open is on
+            // the way for a reset that came, and nothing more is synced.
+            Some("gridcraft:collab-role") if on && m["role"] == "view" => {
+                self.host_sync.reset_pending = None;
+                self.host_sync.stopped = true;
+                self.relock();
+            }
             _ => {}
         }
         true
@@ -808,7 +844,8 @@ impl SheetApp {
     fn relock(&mut self) {
         let hs = &self.host_sync;
         // (A refusal that may pass leaves it waiting too, until the ids come.)
-        let (host_ro, waiting, on) = (hs.host_read_only, hs.lease_denied.is_some() || hs.lease_out || hs.lease_retry_at.is_some(), hs.on());
+        let (host_ro, waiting, on) =
+            (hs.host_read_only || hs.stopped, hs.lease_denied.is_some() || hs.lease_out || hs.lease_retry_at.is_some(), hs.on());
         let Some(d) = self.sync_doc_mut() else { return };
         let syncing = d.sync.is_some();
         let starved = syncing && d.sync_ids_left() < STARVED && waiting;
@@ -1317,6 +1354,63 @@ mod tests {
         a.host_sync.inbox.push_back(apply(1, &m, true));
         a.pump_sync();
         assert!(a.cursor_message().is_none());
+    }
+
+    /// The others' places come in line with the changes: a list the server sent before a row
+    /// insert is moved by it, one sent after it is taken as it is; a list for the workbook before
+    /// an open is dropped. Taken after the frame, the page is asked to draw again.
+    #[test]
+    fn the_others_places_are_taken_in_order_with_the_changes() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        a.remote.opened(true);
+        let list = |r: &str| json!({ "type": "gridcraft:collab-cursors", "cursors": [{ "conn": 7, "user": "b", "name": "B", "color": "#00aa00", "role": "edit", "region": "sheet:0", "pos": { "r1": r.parse::<u32>().unwrap(), "c1": 0, "r2": r.parse::<u32>().unwrap(), "c2": 0 } }] });
+        let row = |x: &SheetApp| x.remote.list.iter().map(|c| c.range.start.row).collect::<Vec<_>>();
+        b.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        // Before the change: moved by it.
+        a.host_sync.inbox.push_back(list("3"));
+        a.host_sync.inbox.push_back(apply(1, &m, false));
+        a.pump_sync();
+        assert_eq!(row(&a), [4]);
+        assert!(a.host_sync.take_redraw() && !a.host_sync.take_redraw());
+        b.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        b.host_sync.inbox.push_back(apply(1, &m, true));
+        b.pump_sync();
+        let m = sent(&mut b, "collab-changed").remove(0);
+        // After the change: as it is; of two waiting, the later one.
+        a.host_sync.inbox.push_back(apply(2, &m, false));
+        a.host_sync.inbox.push_back(list("9"));
+        a.host_sync.inbox.push_back(list("5"));
+        a.pump_sync();
+        assert_eq!(row(&a), [5]);
+        // For the workbook before an open: dropped.
+        a.host_sync.inbox.push_back(list("2"));
+        host_open(&mut a, &book(), true, false);
+        assert!(a.remote.list.is_empty());
+    }
+
+    /// The host stopped (its reload failed) between a reset and the reopen that never comes:
+    /// the reset is dropped and the workbook stays read-only. The next sync open starts with its
+    /// own sync state, not the dropped reset.
+    #[test]
+    fn a_stop_drops_the_reset_waiting_for_its_reopen() {
+        let mut a = joined(1000);
+        a.host_sync.inbox.push_back(state(5, true, None));
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-role", "role": "view" }));
+        a.pump_sync();
+        assert!(a.host_sync.reset_pending.is_none());
+        assert!(a.session.read_only());
+        host_open(&mut a, &book(), true, false);
+        assert!(sent(&mut a, "collab-id-lease").is_empty(), "no lease for a reset that was dropped");
+        a.host_sync.inbox.push_back(state(0, false, None));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-id-lease").len(), 1);
+        a.host_sync.inbox.push_back(ids(200_000));
+        a.pump_sync();
+        assert!(a.session.active().unwrap().sync_active() && !a.session.read_only());
+        assert_eq!(rev_of(&a), 0);
     }
 
     /// The first lease turned down for good: syncing starts without ids (read-only), and the changes

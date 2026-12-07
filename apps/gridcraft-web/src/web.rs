@@ -138,6 +138,10 @@ impl eframe::App for WebShell {
         self.app.ui(ui);
         if let Some(bridge) = &self.bridge {
             bridge.sync(&mut self.app);
+            // What that pass took in (the others' places) is drawn by the next frame.
+            if self.app.host_sync.take_redraw() {
+                ui.ctx().request_repaint();
+            }
             // A retry or a wait timing out comes due without any input.
             if let Some(after) = self.app.host_sync.wake_in() {
                 ui.ctx().request_repaint_after(after);
