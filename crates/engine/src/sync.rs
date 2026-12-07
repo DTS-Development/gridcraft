@@ -2839,11 +2839,14 @@ impl DocState {
     /// edits of others land on other lines and objects.
     pub fn sync_join(&mut self, meta: &str, lease: (u64, u64), rev: u64, last_seq: u64) -> Result<(), String> {
         // A meta turned down after the workbook was touched (a count, a stacking key, the objects
-        // not where it has them) leaves the workbook as it was.
+        // not where it has them) leaves the workbook as it was, and my undo history (turning
+        // simultaneous editing on clears it; joined, it goes either way).
         let (wb, saved) = (self.wb.clone(), self.saved.clone());
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
         let r = self.join_meta(meta, lease, rev, last_seq);
         if r.is_err() {
             (self.wb, self.saved, self.sync) = (wb, saved, None);
+            (self.undo, self.redo) = (undo, redo);
         }
         r
     }

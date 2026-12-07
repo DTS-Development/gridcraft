@@ -4926,3 +4926,27 @@ fn an_undo_past_my_lease_keeps_its_steps() {
     let mut room = room_short_of_ids_for_an_undo();
     refused(&mut room, "edit.redo", json!({}));
 }
+
+/// A meta turned down after simultaneous editing was being turned on (the object keys do not fit
+/// the objects) leaves my undo and redo history as it was (security review 12-04 S1).
+#[test]
+fn a_meta_turned_down_keeps_my_undo_history() {
+    let (mut room, _) = three_charts();
+    let (wb, meta, rev) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let mut m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    m["keys"] = json!([]);
+    let mut s = Session::new();
+    s.add_document(DocState::new(wb, None, "t".into()));
+    s.execute("range.setValues", json!({"range": "Z50", "values": [[1.0]]})).expect("set");
+    s.execute("range.setValues", json!({"range": "Z51", "values": [[2.0]]})).expect("set");
+    s.execute("edit.undo", json!({})).expect("undo");
+    let d = s.active_mut().expect("doc");
+    let (undo, redo) = (d.undo.len(), d.redo.len());
+    assert_eq!((undo, redo), (1, 1));
+    let r = d.sync_join(&m.to_string(), (900_000, 1000), rev, 0);
+    assert!(r.as_ref().is_err_and(|e| e.contains("not where")), "{r:?}");
+    assert!(!d.sync_active());
+    assert_eq!((d.undo.len(), d.redo.len()), (undo, redo));
+    s.execute("edit.undo", json!({})).expect("undo");
+    assert!(s.active().expect("doc").wb.sheets[0].cells.get(CellRef::parse("Z50").expect("cell")).is_none(), "Z50 taken back");
+}
