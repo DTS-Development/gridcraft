@@ -4473,7 +4473,7 @@ fn a_command_that_failed_part_way_leaves_no_step_behind() {
     room.settle();
     let d = room.clients[0].doc();
     assert!(d.sync_undo_take(false).is_some());
-    d.sync_command_failed();
+    d.sync_command_failed(true);
     assert!(d.sync_take_resync().is_some(), "the room is read again");
     set(&mut room, 0, "J2", 2.0);
     let (undo_names, redo_names) = room.clients[0].doc().sync_history_labels().expect("labels");
@@ -5183,4 +5183,76 @@ fn a_command_needing_too_many_ids_asks_for_none() {
     assert!(d.sync_back(point));
     assert_eq!(d.sync_ids_wanted(), crate::sync::WANTED_MAX);
     assert_eq!(d.sync_take_notices(), vec![crate::sync::IDS_SHORT.to_string()]);
+}
+
+/// A command run by another that panics leaves the outer command's held ops with it: they go
+/// out once, when the outer one ends, and the room is read again (review 12-07 third core W1:
+/// the inner one handed them over part way, and an outer one past its lease then lost the
+/// resync).
+#[test]
+fn a_command_run_by_another_that_panics_leaves_it_whole() {
+    let mut room = Room::new(2);
+    set(&mut room, 0, "J2", 1.0);
+    set(&mut room, 0, "J5", 2.0);
+    room.settle();
+    room.clients[0].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+    room.settle();
+    let steps = json!([
+        {"command": "cell.set", "params": {"cell": "Z1", "input": "1"}},
+        {"command": "edit.undo", "params": {}},
+        {"command": "edit.undo", "params": {}},
+        {"command": "edit.undo", "params": {}},
+        {"command": "cell.set", "params": {"cell": "Z2", "input": "2"}}
+    ]);
+    room.clients[0].s.execute("automate.newScript", json!({"name": "S", "commands": steps})).expect("script");
+    room.settle();
+    crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(2));
+    let r = room.clients[0].s.execute("automate.runScript", json!({"name": "S"}));
+    crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(0));
+    assert!(matches!(r, Err(crate::EngineError::Internal(..))), "{r:?}");
+    room.settle();
+    assert_converged(&mut room, 0);
+}
+
+/// The same, with the outer command past my lease: it is turned down whole, nothing of it went
+/// out, and everyone ends the same.
+#[test]
+fn a_command_run_by_another_that_panics_past_my_lease_is_not_done_at_all() {
+    let mut room = room_short_of_ids_for_an_undo();
+    let steps = json!([
+        {"command": "home.insertRows", "params": {"rows": "2:3"}},
+        {"command": "home.mergeAcross", "params": {"range": "K1:L300"}},
+        {"command": "edit.undo", "params": {}},
+        {"command": "edit.undo", "params": {}}
+    ]);
+    room.clients[0].s.execute("automate.newScript", json!({"name": "S", "commands": steps})).expect("script");
+    room.settle();
+    let (hist, wb) = (room.clients[0].doc().sync_history_debug(), room.clients[0].doc().wb.clone());
+    crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(2));
+    let r = room.clients[0].s.execute("automate.runScript", json!({"name": "S"}));
+    crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(0));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb));
+    assert_eq!(room.clients[0].doc().sync_history_debug(), hist);
+    room.settle();
+    assert_converged(&mut room, 0);
+    assert!(merge_list(&mut room, 1).iter().all(|m| !m.starts_with('K')), "nothing of it went out");
+}
+
+/// A command turned down takes the journal lines of the commands it ran off, even when they
+/// filled the journal past its trim (review 12-07 third core S1).
+#[test]
+fn a_command_turned_down_near_the_journal_trim_leaves_none_of_its_lines() {
+    let mut room = room_short_of_ids_for_an_undo();
+    let steps = json!([{"command": "cell.set", "params": {"cell": "Z1", "input": "1"}}, {"command": "home.mergeAcross", "params": {"range": "K1:L300"}}]);
+    room.clients[0].s.execute("automate.newScript", json!({"name": "Big", "commands": steps})).expect("script");
+    room.settle();
+    let s = &mut room.clients[0].s;
+    while s.journal.len() < 9_999 {
+        s.journal.push(("test.mark".to_string(), json!({})));
+    }
+    let r = s.execute("automate.runScript", json!({"name": "Big"}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert_eq!(s.journal.len(), 9_999);
+    assert_eq!(s.journal.last().map(|(id, _)| id.as_str()), Some("test.mark"));
 }

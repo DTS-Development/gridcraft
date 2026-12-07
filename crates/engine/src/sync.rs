@@ -3628,13 +3628,21 @@ impl DocState {
     /// A command panicked (its workbook was put back as it was before it): what it logged of
     /// itself (line edits, a step being taken back) goes, and the room is read again, since the
     /// line ids may have moved with lines the workbook no longer has.
-    pub(crate) fn sync_command_failed(&mut self) {
-        self.sync_release();
+    /// `release`: this command took the point (an inner one leaves the held ops to it).
+    pub(crate) fn sync_command_failed(&mut self, release: bool) {
+        if release {
+            self.sync_release();
+        }
         let Some(st) = self.sync.as_mut() else { return };
         st.struct_log.clear();
         st.replaying = None;
         st.last_inv = None;
         st.resync.get_or_insert_with(|| "a command failed part way".to_string());
+    }
+
+    /// Whether a command that took a point is running (its ops are held).
+    pub(crate) fn sync_in_command(&self) -> bool {
+        self.sync.as_ref().is_some_and(|st| st.held.is_some())
     }
 
     /// Whether there is an edit of mine to take back (or to make again).

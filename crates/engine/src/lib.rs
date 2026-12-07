@@ -438,7 +438,9 @@ impl Session {
                     d.wb = wb.clone();
                     d.selection = sel.clone();
                     d.calc.rebuild(&d.wb);
-                    d.sync_command_failed();
+                    // (A command run by another leaves the held ops to the outer one, which
+                    // took the point: they go out when it ends, or none if it is turned down.)
+                    d.sync_command_failed(point.is_some());
                 }
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
@@ -462,7 +464,8 @@ impl Session {
         }
         if spec.journal && result.is_ok() {
             self.journal.push((id.to_string(), cmd::journal_params(&params)));
-            if self.journal.len() > 10_000 {
+            // (Not while a command runs others: one turned down takes their lines off by length.)
+            if self.journal.len() > 10_000 && !self.active().is_some_and(DocState::sync_in_command) {
                 self.journal.drain(..5_000);
             }
         }
