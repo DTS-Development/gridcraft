@@ -419,8 +419,9 @@ impl Session {
             d.sync_record(None);
         }
         let before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
-        // (To put back if the command takes more edit ids than are leased.)
-        let point = self.active_mut().and_then(|d| d.sync_point()).zip(before.clone());
+        // (To put back if the command takes more edit ids than are leased. A command a read-only
+        // document runs edits nothing: it needs none.)
+        let point = self.active_mut().filter(|_| !hostlock::read_only_permits(id)).and_then(|d| d.sync_point()).zip(before.clone());
         let params = if params.is_null() { Json::Object(Default::default()) } else { params };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
         let result = match result {
@@ -440,6 +441,22 @@ impl Session {
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
         };
+        // More ids than are leased (another client may hand out the rest), whether the command
+        // ended well or not: not done, as if it had not run. Nothing of it went out; the host asks
+        // for more ids. Else what it made goes to the client, to go out.
+        if let Some((p, (uid, wb, sel))) = point
+            && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid)
+        {
+            d.sync_collect();
+            if d.sync_overran(&p) {
+                // (Rare, and once per try: the whole calc again, as after a panic.)
+                (d.wb, d.selection) = (wb, sel);
+                d.calc.rebuild(&d.wb);
+                d.sync_back(p);
+                return Err(EngineError::Disabled(id.to_string(), "more edit ids are needed than are leased; try again".to_string()));
+            }
+            d.sync_release();
+        }
         if spec.journal && result.is_ok() {
             self.journal.push((id.to_string(), cmd::journal_params(&params)));
             if self.journal.len() > 10_000 {
@@ -469,17 +486,6 @@ impl Session {
             && let Some(d) = self.active_mut()
         {
             d.sync_collect();
-            // More ids than are leased (another client may hand out the rest): not done, as if it
-            // had not run. Nothing of it went out; the host asks for more ids.
-            if let Some((p, (uid, wb, sel))) = point
-                && d.uid == uid
-                && d.sync_overran(&p)
-            {
-                (d.wb, d.selection) = (wb, sel);
-                d.calc.rebuild(&d.wb);
-                d.sync_back(p);
-                return Err(EngineError::Disabled(id.to_string(), sync::IDS_SHORT.to_string()));
-            }
             d.sync_record(spec.undoable.then(|| spec.label.trim_end_matches('…')));
         }
         result

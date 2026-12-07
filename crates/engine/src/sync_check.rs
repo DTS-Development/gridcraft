@@ -155,7 +155,8 @@ pub(crate) fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
         ObjKind::Pivot => item.get("anchor").map_or(Ok(()), wire_cell)?,
         _ => {}
     }
-    if sync_anchor::is_float_kind(kind) {
+    // (A slicer floats as a chart does, its anchor on the grid's scale: checked the same.)
+    if sync_anchor::is_float_kind(kind) || kind == ObjKind::Slicer {
         if let Some(a) = item.get("anchor") {
             wire_cell(a.get("cell").ok_or("an anchor without a cell")?)?;
             numbers(a, &["dx", "dy", "width", "height"])?;
@@ -450,6 +451,11 @@ mod tests {
         assert!(put(ObjKind::Sparkline, json!({"cell": {"row": 3, "col": 3}})).is_ok());
         assert!(put(ObjKind::Sparkline, json!({"cell": {"row": u64::from(MAX_WIRE), "col": 3}})).is_err());
         assert!(put(ObjKind::Pivot, json!({"anchor": {"row": 3, "col": 1u64 << 32}})).is_err());
+        // A slicer's anchor as a chart's (review 12-07 security S2).
+        assert!(put(ObjKind::Slicer, anchor(3, json!(50.0))).is_ok());
+        assert!(put(ObjKind::Slicer, anchor(u64::from(MAX_WIRE), json!(50.0))).is_err());
+        assert!(put(ObjKind::Slicer, anchor(3, json!("wide"))).is_err());
+        assert!(put(ObjKind::Slicer, json!({"anchor": {"dx": 0.0}})).is_err());
     }
 
     /// What a range object becomes when lines go in before it at the grid's edge stays inside it

@@ -452,15 +452,19 @@ pub struct SyncState {
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
     rejected: Vec<String>,
     /// My own edits to take back, newest last (see [`DocState::sync_undo_take`]), and the ones taken back.
-    hist: Vec<Step>,
-    hist_redo: Vec<Step>,
+    hist: Vec<Arc<Step>>,
+    hist_redo: Vec<Arc<Step>>,
     /// What takes back the edit the last collect found (the command that ran takes it), and what
     /// an undo or redo running now records it as.
     last_inv: Option<Inverse>,
     /// An undo (`true`) or redo running now, and the name of the step it takes.
     replaying: Option<(bool, String)>,
-    /// The steps the command running now took out of the history (see [`Taken`]).
-    taken: Option<Taken>,
+    /// The ops of my edits collected while a command runs, held back from the client until the
+    /// command stands (see [`DocState::sync_point`]); `None` outside commands.
+    held: Option<Vec<Vec<Op>>>,
+    /// Ids a command turned down for want of them needed past my leases (see
+    /// [`DocState::sync_ids_wanted`]).
+    wanted: u64,
     /// The keys of the objects as an undo or redo left them (the edit that sends it gives some
     /// others).
     applied: Option<Keys>,
@@ -484,19 +488,6 @@ pub struct SyncState {
     gc_floor: u64,
     /// Why my edits can not go out but by a resync (see [`DocState::sync_take_resync`]).
     resync: Option<String>,
-}
-
-/// What an undo (or redo) command took out of the history, to put back if the command is not done
-/// (more ids than are leased, [`DocState::sync_back`]): the lengths of the list it takes from
-/// (`redo`: the redo list) and of the other one before it began, the steps it took, in order, and
-/// the two lists as they were when an edit it recorded cleared them (an edit that cannot be taken back).
-#[derive(Clone, Debug)]
-struct Taken {
-    redo: bool,
-    from_len: usize,
-    other_len: usize,
-    steps: Vec<Step>,
-    cleared: Option<(Vec<Step>, Vec<Step>)>,
 }
 
 /// One undo (or redo) step: the ops that take back one command of mine, in the local model's
@@ -642,8 +633,10 @@ fn rename_keys(st: &mut SyncState, alias: &HashMap<(SheetId, ObjKind, u64), u64>
     if alias.is_empty() {
         return;
     }
-    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()) {
-        for op in &mut step.inv {
+    let hit = |op: &Op| matches!(op, Op::Obj { s, kind, key, .. } if alias.contains_key(&(*s, *kind, *key)));
+    // (Only the steps it changes are written: a step a command's point holds is copied then.)
+    for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()).filter(|x| x.inv.iter().any(hit)) {
+        for op in &mut Arc::make_mut(step).inv {
             if let Op::Obj { s, kind, key, .. } = op
                 && let Some(k) = alias.get(&(*s, *kind, *key))
             {
@@ -669,8 +662,9 @@ fn rename_sheet(st: &mut SyncState, from: SheetId, to: SheetId) {
         let Ok(e) = gridcraft_formula::parse(t) else { return t.to_string() };
         gridcraft_formula::print(&map_sheet_names(e, &|n| (n == old).then(|| new.clone())))
     };
+    // (Only when an undo brings a sheet back: every step is written, copied if a point holds it.)
     for step in st.hist.iter_mut().chain(st.hist_redo.iter_mut()) {
-        for op in &mut step.inv {
+        for op in &mut Arc::make_mut(step).inv {
             match op {
                 Op::Cells { s, items } => {
                     id(s);
@@ -818,7 +812,38 @@ pub const PUSHED_OFF: &str = "다른 사람이 동시에 줄을 넣어 시트 �
 pub const IDS_SHORT: &str = "편집 번호를 더 받는 중이라 하지 않았습니다. 잠시 뒤 다시 해 주세요";
 
 /// My side of the sync state before a command (see [`DocState::sync_point`]).
-pub(crate) struct SyncPoint(Box<SyncState>);
+pub(crate) struct SyncPoint(Box<Point>);
+
+/// The fields of [`SyncState`] a command may change (see [`DocState::sync_point`]).
+struct Point {
+    last: Arc<Workbook>,
+    struct_log: Vec<Op>,
+    next_id: Lease,
+    keys: Keys,
+    lids: Lids,
+    anchors: Anchors,
+    healed: Vec<String>,
+    old_looked: Option<(u64, u64, u64)>,
+    names_moved: bool,
+    notices: Vec<String>,
+    rejected: Vec<String>,
+    hist: Vec<Arc<Step>>,
+    hist_redo: Vec<Arc<Step>>,
+    last_inv: Option<Inverse>,
+    replaying: Option<(bool, String)>,
+    applied: Option<Keys>,
+    edits: u64,
+    sent: u64,
+    acked: u64,
+    split: bool,
+    out: bool,
+    send_cap: (usize, usize),
+    floor: u64,
+    gc_window: u64,
+    gc_floor: u64,
+    resync: Option<String>,
+    wanted: u64,
+}
 
 /// How often the ids and the positions disagreed (the tests assert it stays 0).
 pub(crate) static ID_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -864,12 +889,14 @@ pub(crate) struct Lease {
     later: std::collections::VecDeque<(u64, u64)>,
     /// An id past every leased range was handed out (see [`Self::take`]).
     pub(crate) over: bool,
+    /// How many were.
+    pub(crate) past: u64,
 }
 
 impl Lease {
     pub(crate) fn new(from: u64, count: u64) -> Self {
         let from = from.max(1);
-        Lease { next: from, end: from.saturating_add(count), later: Default::default(), over: false }
+        Lease { next: from, end: from.saturating_add(count), later: Default::default(), over: false, past: 0 }
     }
 
     /// The next id to hand out (moving on to the next range when this one is used up).
@@ -888,7 +915,10 @@ impl Lease {
     /// does not go out (see [`DocState::sync_take_local`]).
     pub(crate) fn take(&mut self) -> u64 {
         let k = self.peek();
-        self.over |= k >= self.end;
+        if k >= self.end {
+            self.over = true;
+            self.past += 1;
+        }
         self.next += 1;
         k
     }
@@ -2075,8 +2105,8 @@ fn too_old(op: &Op, lids: &Lids, limit: u64) -> bool {
 
 /// My undo and redo steps taken out over a reset (see [`DocState::sync_take_history`]).
 pub struct SyncHistory {
-    hist: Vec<Step>,
-    redo: Vec<Step>,
+    hist: Vec<Arc<Step>>,
+    redo: Vec<Arc<Step>>,
     /// The local workbook, line ids and object keys the steps' places are of.
     wb: Arc<Workbook>,
     lids: Lids,
@@ -2149,7 +2179,7 @@ fn spans_outside(runs: &[(u64, u32)], other: &[(u64, u32)]) -> Vec<(u32, u32)> {
 /// a register the edit also wrote is dropped (theirs stays), unless my edit was still unconfirmed:
 /// then the server ordered theirs first, and what taking mine back leaves is their value
 /// (`confirmed`, the edit as ordered; none when my unconfirmed edits move lines).
-fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64) {
+fn rebase(stack: &mut [Arc<Step>], local: &[Op], confirmed: Option<&[Op]>, acked: u64) {
     let mut cur = local.to_vec();
     // The cells `cur` writes when it writes cells only (else `None`): a step of cell writes none of
     // which is on them is left as it is, and so is `cur` (the transform would copy both whole,
@@ -2159,6 +2189,8 @@ fn rebase(stack: &mut [Step], local: &[Op], confirmed: Option<&[Op]>, acked: u64
     };
     let mut written = cells_only(&cur);
     for step in stack.iter_mut().rev() {
+        // (Outside commands no point holds the steps: nothing is copied.)
+        let step = Arc::make_mut(step);
         let apart = written.as_ref().is_some_and(|w| {
             step.inv.iter().all(|o| match o {
                 Op::Cells { s, items } => items.iter().all(|(r, c, _)| !w.contains(&(*s, *r, *c))),
@@ -2750,7 +2782,8 @@ impl DocState {
             hist_redo: Vec::new(),
             last_inv: None,
             replaying: None,
-            taken: None,
+            held: None,
+            wanted: 0,
             applied: None,
             edits: 0,
             sent: 0,
@@ -2984,7 +3017,12 @@ impl DocState {
     /// Ids leased by the host (`collabIdLease` → `ids(from, count)`) for after the ones in use.
     /// Turned down (false) when the range starts at or below the ids already handed out or leased.
     pub fn sync_lease(&mut self, from: u64, count: u64) -> bool {
-        lease_fits(from, count) && self.sync.as_mut().is_some_and(|st| st.next_id.add(from, count))
+        let Some(st) = self.sync.as_mut().filter(|_| lease_fits(from, count)) else { return false };
+        let added = st.next_id.add(from, count);
+        if added {
+            st.wanted = st.wanted.saturating_sub(count);
+        }
+        added
     }
 
     /// How many leased ids are left: the host asks for more before they run out.
@@ -3049,6 +3087,7 @@ impl DocState {
                 return Vec::new();
             }
         }
+        // (Under tests only: `resend` copies the batch, too dear for every send of a debug build.)
         #[cfg(test)]
         assert_eq!(st.out, st.client.resend().is_some(), "sync: the batch-out flag went astray");
         let (most, bytes) = st.send_cap;
@@ -3245,7 +3284,7 @@ impl DocState {
                 sync_anchor::ensure_sheet(&mut st.anchors, &self.wb, sh, &mut st.keys, &st.lids);
             }
             let inv = inverse_of(&self.wb, &ops, &st.last, &st.keys, &then_keys);
-            st.client.local_edit(ops);
+            Self::hand_over(st, ops);
             st.last = self.wb.clone();
             st.edits += 1;
             st.last_inv = Some(inv.then(st.last_inv.take()));
@@ -3315,7 +3354,7 @@ impl DocState {
                 // The command wrote what was there.
                 st.last_inv = Some(Inverse::Ops(Vec::new()));
             }
-            st.client.local_edit(ops);
+            Self::hand_over(st, ops);
         }
     }
 
@@ -3337,22 +3376,17 @@ impl DocState {
         match (st.replaying.take(), inv) {
             // An edit that cannot be taken back: the steps before it go too.
             (_, Some(Inverse::None)) => {
-                let lists = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
-                // (Kept, the first time, to put back if the undo or redo is not done.)
-                if let Some(t) = &mut st.taken
-                    && t.cleared.is_none()
-                {
-                    t.cleared = Some(lists);
-                }
+                st.hist.clear();
+                st.hist_redo.clear();
             }
             // (A step that changed nothing is a step too, as without others.)
             (Some((undo, label)), inv) => {
                 let inv = if let Some(Inverse::Ops(inv)) = inv { inv } else { Vec::new() };
-                let step = Step { quiet: inv.is_empty(), inv, edit: st.edits, label };
+                let step = Arc::new(Step { quiet: inv.is_empty(), inv, edit: st.edits, label });
                 if undo { st.hist_redo.push(step) } else { st.hist.push(step) }
             }
             (None, Some(Inverse::Ops(inv))) if label.is_some() => {
-                st.hist.push(Step { quiet: inv.is_empty(), inv, edit: st.edits, label: label.unwrap_or_default().to_string() });
+                st.hist.push(Arc::new(Step { quiet: inv.is_empty(), inv, edit: st.edits, label: label.unwrap_or_default().to_string() }));
                 if st.hist.len() > crate::UNDO_LIMIT {
                     st.hist.remove(0);
                 }
@@ -3362,24 +3396,84 @@ impl DocState {
         }
     }
 
-    /// A command panicked (its workbook was put back as it was before it): what it logged of
-    /// itself (line edits, a step being taken back) goes, and the room is read again, since the
-    /// line ids may have moved with lines the workbook no longer has.
     /// My side of the sync state as it is before a command, to put back if the command takes more
-    /// ids than are leased (see [`Self::sync_back`]). Not the confirmed copy nor the steps: a
-    /// command leaves them alone until it is recorded.
+    /// ids than are leased (see [`Self::sync_back`]). While the command runs, the ops it makes
+    /// are held back from the client ([`Self::sync_release`] hands them over once it stands), so
+    /// the client (with its log of the room) is not copied, nor the confirmed copy and its ids,
+    /// keys and anchors: a command leaves those alone (only what comes in and a reset change them).
+    /// The steps are shared, not copied (a step the command changes is copied then).
     pub(crate) fn sync_point(&mut self) -> Option<SyncPoint> {
         let st = self.sync.as_mut()?;
-        st.taken = None;
         if st.next_id.over {
             return None;
         }
-        let stand_in = Box::new(DocState::new(gridcraft_model::Workbook::new(), None, String::new()));
-        let confirmed = std::mem::replace(&mut st.confirmed, stand_in);
-        let (hist, redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
-        let point = SyncPoint(st.clone());
-        (st.confirmed, st.hist, st.hist_redo) = (confirmed, hist, redo);
-        Some(point)
+        st.held = Some(Vec::new());
+        // (Every field, so that a new one is thought about here: kept, or left out and why.)
+        let SyncState {
+            client: _,
+            confirmed: _,
+            ckeys: _,
+            clids: _,
+            canchors: _,
+            held: _,
+            by: _,
+            last,
+            struct_log,
+            next_id,
+            keys,
+            lids,
+            anchors,
+            healed,
+            old_looked,
+            names_moved,
+            notices,
+            rejected,
+            hist,
+            hist_redo,
+            last_inv,
+            replaying,
+            applied,
+            edits,
+            sent,
+            acked,
+            split,
+            out,
+            send_cap,
+            floor,
+            gc_window,
+            gc_floor,
+            resync,
+            wanted,
+        } = &**st;
+        Some(SyncPoint(Box::new(Point {
+            last: last.clone(),
+            struct_log: struct_log.clone(),
+            next_id: next_id.clone(),
+            keys: keys.clone(),
+            lids: lids.clone(),
+            anchors: anchors.clone(),
+            healed: healed.clone(),
+            old_looked: *old_looked,
+            names_moved: *names_moved,
+            notices: notices.clone(),
+            rejected: rejected.clone(),
+            hist: hist.clone(),
+            hist_redo: hist_redo.clone(),
+            last_inv: last_inv.clone(),
+            replaying: replaying.clone(),
+            applied: applied.clone(),
+            edits: *edits,
+            sent: *sent,
+            acked: *acked,
+            split: *split,
+            out: *out,
+            send_cap: *send_cap,
+            floor: *floor,
+            gc_window: *gc_window,
+            gc_floor: *gc_floor,
+            resync: resync.clone(),
+            wanted: *wanted,
+        })))
     }
 
     /// Whether the command since `point` took ids past my leases.
@@ -3388,27 +3482,78 @@ impl DocState {
     }
 
     /// Puts my side of the sync state back as it was at `point` (the command is not done: what it
-    /// made has not gone out), and tells the person to try again once more ids came.
+    /// made has not gone out, and the ops held back go), and tells the person to try again once
+    /// more ids came; the host asks for as many as the command needed past my leases.
     pub(crate) fn sync_back(&mut self, point: SyncPoint) {
         let Some(st) = self.sync.as_mut() else { return };
-        let mut back = point.0;
-        std::mem::swap(&mut back.confirmed, &mut st.confirmed);
-        (back.hist, back.hist_redo) = (std::mem::take(&mut st.hist), std::mem::take(&mut st.hist_redo));
-        // An undo or redo puts back the steps it took and takes out the ones it recorded.
-        if let Some(t) = st.taken.take() {
-            if let Some(lists) = t.cleared {
-                (back.hist, back.hist_redo) = lists;
-            }
-            let (from, other) = if t.redo { (&mut back.hist_redo, &mut back.hist) } else { (&mut back.hist, &mut back.hist_redo) };
-            other.truncate(t.other_len);
-            from.truncate(t.from_len - t.steps.len());
-            from.extend(t.steps.into_iter().rev());
-        }
-        back.notices.push(IDS_SHORT.into());
-        *st = back;
+        let short = st.next_id.past;
+        let Point {
+            last,
+            struct_log,
+            next_id,
+            keys,
+            lids,
+            anchors,
+            healed,
+            old_looked,
+            names_moved,
+            notices,
+            rejected,
+            hist,
+            hist_redo,
+            last_inv,
+            replaying,
+            applied,
+            edits,
+            sent,
+            acked,
+            split,
+            out,
+            send_cap,
+            floor,
+            gc_window,
+            gc_floor,
+            resync,
+            wanted,
+        } = *point.0;
+        (st.last, st.struct_log, st.next_id, st.keys, st.lids, st.anchors) = (last, struct_log, next_id, keys, lids, anchors);
+        (st.healed, st.old_looked, st.names_moved, st.notices, st.rejected) = (healed, old_looked, names_moved, notices, rejected);
+        (st.hist, st.hist_redo, st.last_inv, st.replaying, st.applied) = (hist, hist_redo, last_inv, replaying, applied);
+        (st.edits, st.sent, st.acked, st.split, st.out, st.send_cap) = (edits, sent, acked, split, out, send_cap);
+        (st.floor, st.gc_window, st.gc_floor, st.resync) = (floor, gc_window, gc_floor, resync);
+        st.held = None;
+        st.wanted = wanted.max(short);
+        st.notices.push(IDS_SHORT.into());
     }
 
+    /// The command stands: the ops it made go to the client, to go out.
+    pub(crate) fn sync_release(&mut self) {
+        let Some(st) = self.sync.as_mut() else { return };
+        for ops in st.held.take().unwrap_or_default() {
+            st.client.local_edit(ops);
+        }
+    }
+
+    /// Hands my ops over to the client, or holds them back while a command runs (see
+    /// [`Self::sync_point`]).
+    fn hand_over(st: &mut SyncState, ops: Vec<Op>) {
+        match &mut st.held {
+            Some(held) => held.push(ops),
+            None => st.client.local_edit(ops),
+        }
+    }
+
+    /// How many more ids than are leased a command turned down for want of them needed (0 when
+    /// none was): the host asks for at least as many.
+    pub fn sync_ids_wanted(&self) -> u64 {
+        self.sync.as_ref().map_or(0, |st| st.wanted)
+    }
+
+    /// A command panicked (its workbook was put back as it was before it): what it logged of
+    /// itself (line edits, a step being taken back) goes, and the room is read again, since the
+    /// line ids may have moved with lines the workbook no longer has.
     pub(crate) fn sync_command_failed(&mut self) {
+        self.sync_release();
         let Some(st) = self.sync.as_mut() else { return };
         st.struct_log.clear();
         st.replaying = None;
@@ -3426,12 +3571,9 @@ impl DocState {
     /// else wrote after me stays theirs). `None` when there is none; empty when nothing of it is
     /// left (the person is told). The command running them collects what they change as an edit
     /// of mine (see [`crate::cmd::sync_run_inverse`]).
-    pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Step> {
+    pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Arc<Step>> {
         let st = self.sync.as_mut()?;
-        let (from_len, other_len) = if redo { (st.hist_redo.len(), st.hist.len()) } else { (st.hist.len(), st.hist_redo.len()) };
         let step = if redo { st.hist_redo.pop() } else { st.hist.pop() }?;
-        // (A copy, to put back if the command is not done.)
-        st.taken.get_or_insert_with(|| Taken { redo, from_len, other_len, steps: Vec::new(), cleared: None }).steps.push(step.clone());
         if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
         }
@@ -3442,25 +3584,28 @@ impl DocState {
     /// The undo (`redo`: redo) of `step` failed: what it changed before it failed is a step of the
     /// other history. When it changed nothing (the protection refused it before it began), the
     /// step goes back where it was, to be taken back once it can be (review 12-04 core W1).
-    pub(crate) fn sync_undo_failed(&mut self, redo: bool, step: Step) {
+    pub(crate) fn sync_undo_failed(&mut self, redo: bool, step: Arc<Step>) {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return };
         if st.last_inv.is_none() {
             st.replaying = None;
-            if let Some(t) = &mut st.taken {
-                t.steps.pop();
-            }
             if redo { st.hist_redo.push(step) } else { st.hist.push(step) }
             return;
         }
         self.sync_record(None);
     }
 
+    /// My steps to take back and to make again, as they are (ops and all).
+    #[cfg(test)]
+    pub(crate) fn sync_history_debug(&self) -> String {
+        self.sync.as_ref().map_or(String::new(), |st| format!("{:?} | {:?}", st.hist, st.hist_redo))
+    }
+
     /// The names of my steps to take back and to make again, newest first (what the undo list
     /// shows while editing with others). `None` when not syncing.
     pub fn sync_history_labels(&self) -> Option<(Vec<String>, Vec<String>)> {
         let st = self.sync.as_ref()?;
-        let names = |v: &[Step]| v.iter().rev().map(|s| s.label.clone()).collect();
+        let names = |v: &[Arc<Step>]| v.iter().rev().map(|s| s.label.clone()).collect();
         Some((names(&st.hist), names(&st.hist_redo)))
     }
 
@@ -3469,16 +3614,18 @@ impl DocState {
     /// first.
     pub fn sync_coalesce_last(&mut self) {
         let Some(st) = self.sync.as_mut() else { return };
-        let [.., prev, last] = st.hist.as_mut_slice() else { return };
+        let [.., prev, last] = st.hist.as_slice() else { return };
         if prev.label != last.label {
             return;
         }
+        let Some(last) = st.hist.pop() else { return };
+        let last = Arc::unwrap_or_clone(last);
+        let Some(prev) = st.hist.last_mut().map(Arc::make_mut) else { return };
         // (The older step's ops are in the places the newer one's leave.)
-        let older = std::mem::replace(&mut prev.inv, std::mem::take(&mut last.inv));
+        let older = std::mem::replace(&mut prev.inv, last.inv);
         prev.inv.extend(older);
         prev.edit = last.edit;
         prev.quiet &= last.quiet;
-        st.hist.pop();
     }
 
     /// Applies ops of an undo step that are not line edits (see [`Self::sync_undo_take`]).
@@ -3543,7 +3690,7 @@ impl DocState {
     pub fn sync_restore_history(&mut self, h: SyncHistory, lost: usize, rejected: bool) {
         let SyncHistory { mut hist, mut redo, wb, mut lids, mut keys, acked, sent } = h;
         let Some(mut st) = self.sync.take() else { return };
-        let keep = |s: &Step| s.edit <= acked || (lost == 0 && !(rejected && s.edit <= sent));
+        let keep = |s: &Arc<Step>| s.edit <= acked || (lost == 0 && !(rejected && s.edit <= sent));
         hist.retain(keep);
         redo.retain(keep);
         // What takes the local model then to the one now, in its places then: the line edits
@@ -3564,7 +3711,7 @@ impl DocState {
         // Counted as this state counts: the unconfirmed ones laid again go out with the next
         // batch (edit 1), the rest are confirmed (edit 0).
         for s in hist.iter_mut().chain(redo.iter_mut()) {
-            s.edit = u64::from(s.edit > acked);
+            Arc::make_mut(s).edit = u64::from(s.edit > acked);
         }
         if hist.iter().chain(&redo).any(|s| s.edit > 0) {
             st.edits = st.edits.max(1);

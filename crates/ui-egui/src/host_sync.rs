@@ -31,6 +31,9 @@ use crate::SheetApp;
 /// Ids asked for per lease; another is asked for when a quarter of it is left.
 const LEASE: u64 = 4096;
 
+/// The most ids asked for at once (the server's default `maxLeaseCount`; it gives no more anyway).
+const LEASE_MAX: u64 = 65_536;
+
 /// With fewer ids than this left and none coming, the workbook is read-only: a command that
 /// needs more ids than it has would hand out ids another page owns.
 const STARVED: u64 = 256;
@@ -749,10 +752,14 @@ impl SheetApp {
         self.toast = Some((lang.tr("Simultaneous editing is catching up with the server.").to_string(), crate::now_ms()));
     }
 
-    /// Ask the host for ids above `min_from` (the largest id the workbook uses).
+    /// Ask the host for ids above `min_from` (the largest id the workbook uses): a lease, or as
+    /// many as a command turned down for want of them needed past my leases and a quarter of a
+    /// lease more (asked again while they are not all here: the server may give fewer).
     fn ask_lease(&mut self, min_from: u64) {
+        let wanted = self.sync_doc().map_or(0, |d| d.sync_ids_wanted());
+        let n = LEASE.max(wanted.saturating_add(LEASE / 4)).min(LEASE_MAX);
         self.host_sync.lease_out = true;
-        self.host_sync.outbox.push(json!({ "type": "gridcraft:collab-id-lease", "n": LEASE, "minFrom": min_from.min(u64::from(u32::MAX)) }));
+        self.host_sync.outbox.push(json!({ "type": "gridcraft:collab-id-lease", "n": n, "minFrom": min_from.min(u64::from(u32::MAX)) }));
     }
 
     /// The workbook can no longer be kept in step: it stops syncing and stays read-only.
@@ -809,13 +816,13 @@ impl SheetApp {
             self.ask_lease(min_from);
         }
         if self.host_sync.ready && !self.host_sync.resyncing && !self.host_sync.host_read_only {
-            let left = self.sync_doc().map_or(LEASE, |d| d.sync_ids_left());
+            let (left, wanted) = self.sync_doc().map_or((LEASE, 0), |d| (d.sync_ids_left(), d.sync_ids_wanted()));
             let hs = &mut self.host_sync;
             let retry_due = hs.lease_retry_at.is_some_and(|t| crate::now_ms() >= t);
             if retry_due {
                 hs.lease_retry_at = None;
             }
-            if !hs.lease_out && hs.lease_denied.is_none() && hs.lease_retry_at.is_none() && (retry_due || (left < LEASE / 4 && !hs.lease_retried)) {
+            if !hs.lease_out && hs.lease_denied.is_none() && hs.lease_retry_at.is_none() && (retry_due || ((left < LEASE / 4 || wanted > 0) && !hs.lease_retried)) {
                 let top = hs.granted_top.saturating_sub(1);
                 self.ask_lease(top);
             }
@@ -1395,6 +1402,34 @@ mod tests {
         a.host_sync.inbox.push_back(ids(900_000));
         a.pump_sync();
         assert!(!a.session.read_only(), "ids after all: editing goes on");
+    }
+
+    /// A command that needs more ids than a lease holds is turned down, and the page asks for as
+    /// many as it needed (more than once when the server gives fewer); then it goes (review 12-07
+    /// security S1).
+    #[test]
+    fn a_command_needing_more_ids_than_a_lease_gets_them() {
+        let mut a = page();
+        host_open(&mut a, &book(), true, false);
+        a.host_sync.inbox.push_back(state(0, false, None));
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 1000, "count": 300 }));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-id-lease").len(), 2, "the first, then another (under a quarter left)");
+        let merge = json!({ "range": "A1:B12000" });
+        assert!(a.run("home.mergeAcross", merge.clone()).is_err(), "more than are leased");
+        let wanted = a.session.active().unwrap().sync_ids_wanted();
+        assert!(wanted > 2 * LEASE, "{wanted}");
+        // The lease asked for before comes: a lease, fewer than wanted; the rest is asked for.
+        a.host_sync.inbox.push_back(ids(900_000));
+        a.pump_sync();
+        let ask = sent(&mut a, "collab-id-lease");
+        assert_eq!(ask.len(), 1);
+        assert_eq!(ask[0]["n"], wanted - LEASE + LEASE / 4);
+        a.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-ids", "from": 1_000_000, "count": wanted - LEASE + LEASE / 4 }));
+        a.pump_sync();
+        assert_eq!(a.session.active().unwrap().sync_ids_wanted(), 0);
+        a.run("home.mergeAcross", merge).expect("enough ids now");
+        assert!(sent(&mut a, "collab-id-lease").is_empty(), "a quarter of a lease is left over");
     }
 
     /// The first lease refused for now (`rate`, as after a reset when every page asks at once):

@@ -4894,12 +4894,14 @@ fn room_short_of_ids_for_an_undo() -> Room {
 fn an_undo_past_my_lease_keeps_its_steps() {
     let labels = |room: &mut Room| room.clients[0].doc().sync_history_labels().expect("labels");
     let refused = |room: &mut Room, cmd: &str, p: serde_json::Value| {
-        let before = labels(room);
+        let (before, steps) = (labels(room), room.clients[0].doc().sync_history_debug());
         let wb = room.clients[0].doc().wb.clone();
         let r = room.clients[0].s.execute(cmd, p);
         assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{cmd}: {r:?}");
         assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb), "{cmd}: the workbook is as it was");
         assert_eq!(labels(room), before, "{cmd}: the steps are where they were");
+        // (Their ops too: keys and sheet ids the command gave them are not kept.)
+        assert_eq!(room.clients[0].doc().sync_history_debug(), steps, "{cmd}: the steps are as they were");
         room.settle();
         assert_converged(room, 0);
     };
@@ -4956,4 +4958,120 @@ fn a_meta_turned_down_keeps_my_undo_history() {
     assert_eq!((d.undo.len(), d.redo.len()), (undo, redo));
     s.execute("edit.undo", json!({})).expect("undo");
     assert!(s.active().expect("doc").wb.sheets[0].cells.get(CellRef::parse("Z50").expect("cell")).is_none(), "Z50 taken back");
+}
+
+/// After an undo refused for want of ids, the ids it would have taken go to the next command; the
+/// steps left do not name them, so taking those back later touches only what they took (review
+/// 12-07 core C1: the keys the refused undo gave the steps stayed).
+#[test]
+fn the_steps_left_by_an_undo_past_my_lease_name_nothing_it_made() {
+    let mut room = room_short_of_ids_for_an_undo();
+    let r = room.clients[0].s.execute("edit.undo", json!({}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    room.settle();
+    // A merge of mine takes the ids the undo would have.
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "J1:K2"})).expect("merge");
+    room.settle();
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    // Take back that merge, the unmerge (the 200 merges come back) and the merge of 200.
+    for _ in 0..3 {
+        room.clients[0].s.execute("edit.undo", json!({})).expect("undo");
+        room.settle();
+    }
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let m = merge_list(&mut room, i);
+        assert!(!m.iter().any(|x| x.starts_with('J')), "c{i}: {m:?}");
+        assert!(!m.iter().any(|x| x.starts_with('A')), "c{i}: {m:?}");
+        assert_eq!(m.len(), 51, "c{i}: D3:E4 and the other's 50: {m:?}");
+    }
+}
+
+/// An undo of a sheet delete gives the sheet a new id and renames it in the steps left; when the
+/// undo is turned down for want of ids, the steps name the old id again (review 12-07 core C1).
+#[test]
+fn a_sheet_brought_back_by_an_undo_past_my_lease_leaves_the_steps_as_they_were() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    let name = room.clients[0].doc().wb.active().expect("sheet").name.clone();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "A1:B200"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.unmergeCells", json!({"range": "A1:B200"})).expect("unmerge");
+    room.settle();
+    let k = room.clients[0].doc().sync_ids_left() - 102;
+    room.clients[1].s.execute("home.mergeAcross", json!({"range": "G1:H50"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("D2000:E{}", 1999 + k)})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo the big merge");
+    room.settle();
+    room.clients[0].s.execute("home.deleteSheet", json!({"sheet": name})).expect("delete");
+    room.settle();
+    assert!(room.clients[0].doc().sync_ids_left() < 200);
+    // The sheet comes back (a new id), then its 200 merges do not fit.
+    let (steps, wb) = (room.clients[0].doc().sync_history_debug(), room.clients[0].doc().wb.clone());
+    let r = room.clients[0].s.execute("edit.undo", json!({"steps": 2}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb));
+    assert_eq!(room.clients[0].doc().sync_history_debug(), steps, "the steps name the old sheet id");
+    room.settle();
+    assert_converged(&mut room, 0);
+    // Once more ids came, both go.
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    room.clients[0].s.execute("edit.undo", json!({"steps": 2})).expect("undo");
+    room.settle();
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        let wb = &room.clients[i].doc().wb;
+        let sh = wb.sheets.iter().find(|s| s.name == name).expect("the sheet is back");
+        assert_eq!(sh.merges.len(), 200, "c{i}");
+    }
+}
+
+/// An undo of two steps whose first takes more ids than are left and whose second is refused
+/// (the other protected its sheet) is turned down as a whole, as one that only ran short is: the
+/// workbook and the steps are as they were and nothing goes out (review 12-07 core W1). A command
+/// turned down so is not in the journal (core W2).
+#[test]
+fn a_command_that_ran_short_and_then_failed_is_put_back_too() {
+    let mut room = Room::new(2);
+    let first = room.clients[0].doc().wb.sheets[0].name.clone();
+    room.clients[0].s.execute("home.insertSheet", json!({"before": 1})).expect("sheet");
+    room.settle();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "A1:B200"})).expect("merge");
+    room.clients[0].s.execute("cell.set", json!({"cell": "Z50", "sheet": first, "input": "7"})).expect("set");
+    room.settle();
+    room.clients[0].s.execute("home.unmergeCells", json!({"range": "A1:B200"})).expect("unmerge");
+    room.settle();
+    let k = room.clients[0].doc().sync_ids_left() - 102;
+    room.clients[1].s.execute("home.mergeAcross", json!({"range": "G1:H50"})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": format!("D2000:E{}", 1999 + k)})).expect("merge");
+    room.settle();
+    room.clients[0].s.execute("edit.undo", json!({})).expect("undo the big merge");
+    room.settle();
+    assert_eq!(room.clients[1].doc().wb.active().expect("sheet").name, first);
+    room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+    room.settle();
+    let (steps, wb) = (room.clients[0].doc().sync_history_debug(), room.clients[0].doc().wb.clone());
+    let r = room.clients[0].s.execute("edit.undo", json!({"steps": 2}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert!(Arc::ptr_eq(&room.clients[0].doc().wb, &wb));
+    assert_eq!(room.clients[0].doc().sync_history_debug(), steps);
+    assert!(room.clients[0].doc().sync_take_resync().is_none(), "nothing to read again");
+    room.settle();
+    assert_converged(&mut room, 0);
+    // A merge that runs short is not in the journal.
+    let n = room.clients[0].s.journal.len();
+    let r = room.clients[0].s.execute("home.mergeAcross", json!({"range": "K1:L300"}));
+    assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    assert_eq!(room.clients[0].s.journal.len(), n);
+    assert!(room.clients[0].doc().sync_ids_wanted() > 0);
+    assert!(room.clients[0].doc().sync_lease(900_000, 5000));
+    assert_eq!(room.clients[0].doc().sync_ids_wanted(), 0);
+    room.clients[0].s.execute("home.mergeAcross", json!({"range": "K1:L300"})).expect("merge");
+    assert_eq!(room.clients[0].s.journal.len(), n + 1);
+    room.settle();
+    assert_converged(&mut room, 0);
 }
