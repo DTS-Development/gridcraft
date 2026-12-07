@@ -444,6 +444,12 @@ fn inverse_spans(at: u32, count: u32, holes: &[(u32, u32)]) -> Vec<(u32, u32)> {
 /// changes.
 fn check_inverse_protection(d: &crate::DocState, ops: &[crate::sync::Op]) -> Result<()> {
     use crate::sync::Op;
+    // No sheet protected now, nor by the step (a sheet put back may come protected): nothing to
+    // refuse, and the step is not played twice (review 12-04 performance W3).
+    let protects = |o: &Op| matches!(o, Op::Prop { p: crate::sync::SheetProp::Protection(Some(_)), .. } | Op::SheetAdd { .. });
+    if !d.wb.sheets.iter().any(|sh| sh.is_protected()) && !ops.iter().any(protects) {
+        return Ok(());
+    }
     let mut wb = (*d.wb).clone();
     let mut sel = d.selection.clone();
     let mut i = 0;
