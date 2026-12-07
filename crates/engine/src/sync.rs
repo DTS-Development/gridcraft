@@ -491,6 +491,13 @@ pub(crate) struct Step {
     label: String,
 }
 
+impl Step {
+    /// The ops that take the step back (see [`DocState::sync_undo_take`]).
+    pub(crate) fn ops(&self) -> &[Op] {
+        &self.inv
+    }
+}
+
 /// What takes back an edit: the ops (line edits among them run as commands do), or none (the
 /// history starts again).
 #[derive(Clone, Debug)]
@@ -3303,14 +3310,28 @@ impl DocState {
     /// else wrote after me stays theirs). `None` when there is none; empty when nothing of it is
     /// left (the person is told). The command running them collects what they change as an edit
     /// of mine (see [`crate::cmd::sync_run_inverse`]).
-    pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Vec<Op>> {
+    pub(crate) fn sync_undo_take(&mut self, redo: bool) -> Option<Step> {
         let st = self.sync.as_mut()?;
         let step = if redo { st.hist_redo.pop() } else { st.hist.pop() }?;
         if step.inv.is_empty() && !step.quiet {
             st.notices.push(UNDO_NOTHING.into());
         }
-        st.replaying = Some((!redo, step.label));
-        Some(step.inv)
+        st.replaying = Some((!redo, step.label.clone()));
+        Some(step)
+    }
+
+    /// The undo (`redo`: redo) of `step` failed: what it changed before it failed is a step of the
+    /// other history. When it changed nothing (the protection refused it before it began), the
+    /// step goes back where it was, to be taken back once it can be (review 12-04 core W1).
+    pub(crate) fn sync_undo_failed(&mut self, redo: bool, step: Step) {
+        self.sync_collect();
+        let Some(st) = self.sync.as_mut() else { return };
+        if st.last_inv.is_none() {
+            st.replaying = None;
+            if redo { st.hist_redo.push(step) } else { st.hist.push(step) }
+            return;
+        }
+        self.sync_record(None);
     }
 
     /// The names of my steps to take back and to make again, newest first (what the undo list

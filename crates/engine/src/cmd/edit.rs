@@ -607,12 +607,9 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
                 d.sync_collect();
                 d.sync_record(None);
             }
-            let Some(ops) = s.doc_mut()?.sync_undo_take(false) else { break };
-            if let Err(e) = super::sheet::sync_run_inverse(s, &ops) {
-                // What it changed before it failed is the step of the other history.
-                let d = s.doc_mut()?;
-                d.sync_collect();
-                d.sync_record(None);
+            let Some(step) = s.doc_mut()?.sync_undo_take(false) else { break };
+            if let Err(e) = super::sheet::sync_run_inverse(s, step.ops()) {
+                s.doc_mut()?.sync_undo_failed(false, step);
                 return Err(e);
             }
         }
@@ -647,12 +644,9 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
                 d.sync_collect();
                 d.sync_record(None);
             }
-            let Some(ops) = s.doc_mut()?.sync_undo_take(true) else { break };
-            if let Err(e) = super::sheet::sync_run_inverse(s, &ops) {
-                // What it changed before it failed is the step of the other history.
-                let d = s.doc_mut()?;
-                d.sync_collect();
-                d.sync_record(None);
+            let Some(step) = s.doc_mut()?.sync_undo_take(true) else { break };
+            if let Err(e) = super::sheet::sync_run_inverse(s, step.ops()) {
+                s.doc_mut()?.sync_undo_failed(true, step);
                 return Err(e);
             }
         }

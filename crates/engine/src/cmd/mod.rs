@@ -390,14 +390,14 @@ pub(crate) fn commit_with<R>(d: &mut DocState, calc: bool, f: impl FnOnce(&mut C
 pub(crate) const PROTECTED: &str = "The cell or chart you're trying to change is on a protected sheet.";
 
 /// Refuses an edit that changed what a locked cell on a protected sheet holds (its value or
-/// formula), whichever command made it. Sheets are matched by name, so moving, renaming or
-/// deleting a sheet isn't an edit of its cells.
+/// formula), whichever command made it. Sheets are matched as [`same_sheet`] does, so moving,
+/// renaming or deleting a sheet isn't an edit of its cells.
 fn check_protection(old: &Workbook, new: &Workbook, unlocked: &[(String, String)]) -> Result<()> {
     for sh in &old.sheets {
         if !sh.is_protected() {
             continue;
         }
-        let Some(after) = new.sheet_index(&sh.name).and_then(|i| new.sheets.get(i)) else { continue };
+        let Some(after) = same_sheet(new, sh) else { continue };
         if std::sync::Arc::ptr_eq(sh, after) || !after.is_protected() {
             continue;
         }
@@ -411,6 +411,15 @@ fn check_protection(old: &Workbook, new: &Workbook, unlocked: &[(String, String)
         }
     }
     Ok(())
+}
+
+/// The sheet of `new` that `sh` is: by its id while editing with others (an undo step may rename
+/// it along with its cells, review 12-04 core S8), else by name.
+pub(crate) fn same_sheet<'a>(new: &'a Workbook, sh: &gridcraft_model::Sheet) -> Option<&'a std::sync::Arc<gridcraft_model::Sheet>> {
+    if sh.sync_id != 0 {
+        return new.sheets.iter().find(|x| x.sync_id == sh.sync_id);
+    }
+    new.sheet_index(&sh.name).and_then(|i| new.sheets.get(i))
 }
 
 /// Whether a locked cell on a protected sheet stays locked: `None` when it's in an Allow Edit

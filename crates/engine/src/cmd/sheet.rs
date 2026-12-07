@@ -415,8 +415,21 @@ pub(crate) fn sync_run_inverse(s: &mut Session, ops: &[crate::sync::Op]) -> Resu
         }
         // What follows is in the places after these lines.
         s.doc_mut()?.sync_collect();
+        #[cfg(test)]
+        match FAIL_INVERSE.with(|f| f.replace(0)) {
+            1 => return Err(EngineError::Other("test: an undo failed part way".into())),
+            2 => panic!("test: an undo panicked part way"),
+            _ => {}
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next undo or redo fail after its first line edit: 1 with an error, 2 with a
+    /// panic (the tests of what a failed step leaves).
+    pub(crate) static FAIL_INVERSE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// The lines a line edit of an undo step takes or puts back, last first: the span but for the runs
@@ -484,7 +497,7 @@ fn check_format_protection(old: &gridcraft_model::Workbook, new: &gridcraft_mode
         if sh.protection.as_ref().is_none_or(|pr| pr.format_cells) {
             continue;
         }
-        let Some(after) = new.sheet_index(&sh.name).and_then(|i| new.sheets.get(i)) else { continue };
+        let Some(after) = super::same_sheet(new, sh) else { continue };
         if Arc::ptr_eq(sh, after) || after.protection.as_ref().is_none_or(|pr| pr.format_cells) {
             continue;
         }
@@ -1238,4 +1251,29 @@ pub(crate) fn check_table_shift(sh: &Sheet, e: &Edit) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sheet an undo step renames is still the protected sheet it was to the format check of
+    /// that step (review 12-04 core S8).
+    #[test]
+    fn the_format_check_follows_a_sheet_renamed_in_the_step() {
+        let mut old = gridcraft_model::Workbook::new();
+        {
+            let sh = Arc::make_mut(&mut old.sheets[0]);
+            sh.sync_id = 7;
+            sh.protection = Some(Default::default());
+        }
+        let mut new = old.clone();
+        let mut bold = new.styles.get(Default::default()).clone();
+        bold.font.bold = true;
+        let st = new.styles.intern(bold);
+        let sh = Arc::make_mut(&mut new.sheets[0]);
+        sh.name = "Renamed".into();
+        sh.rows.insert(4, gridcraft_model::LineInfo { style: Some(st), ..Default::default() });
+        assert!(check_format_protection(&old, &new).is_err());
+    }
 }

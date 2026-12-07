@@ -4620,6 +4620,79 @@ fn an_undo_step_refused_in_part_changes_nothing() {
     }
 }
 
+/// An undo the protection refuses keeps its step (no empty step goes to the redo list), and takes
+/// it back once the sheet is unprotected; of two steps taken at once, the first is taken back and
+/// the refused second stays (review 12-04 core W1·S6c).
+#[test]
+fn an_undo_refused_by_the_protection_keeps_its_step() {
+    let mut room = Room::new(2);
+    room.clients[0].s.execute("home.lockCell", json!({"range": "J4", "on": false})).expect("unlock");
+    room.clients[0].s.execute("home.bold", json!({"range": "J3", "on": true})).expect("bold");
+    set(&mut room, 0, "J4", 5.0);
+    room.settle();
+    room.clients[1].s.execute("review.protectSheet", json!({})).expect("protect");
+    room.settle();
+    let labels = |room: &mut Room| room.clients[0].doc().sync_history_labels().expect("labels");
+    let (names, none) = labels(&mut room);
+    assert_eq!((names.len(), none.len()), (3, 0), "{names:?}");
+    // The value of unlocked J4 goes; the bold of J3 is refused and stays to take back.
+    assert!(room.clients[0].s.execute("edit.undo", json!({"steps": 2})).is_err(), "the bold was taken back");
+    room.settle();
+    assert_eq!(labels(&mut room), (names[1..].to_vec(), names[..1].to_vec()));
+    assert_eq!((value_at(&mut room, 0, "J4"), value_at(&mut room, 1, "J4")), ("Empty".into(), "Empty".into()));
+    assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err(), "refused again");
+    assert_eq!(labels(&mut room), (names[1..].to_vec(), names[..1].to_vec()), "refusing again loses nothing");
+    room.clients[1].s.execute("review.unprotectSheet", json!({})).expect("unprotect");
+    room.settle();
+    undo(&mut room, 0);
+    room.settle();
+    let bold = |room: &mut Room, i: usize| {
+        let wb = &room.clients[i].doc().wb;
+        wb.styles.get(wb.sheets[0].style_id(gridcraft_core::CellRef::new(2, 9))).font.bold
+    };
+    assert!(!bold(&mut room, 0) && !bold(&mut room, 1), "the bold is taken back once it may be");
+    assert_eq!(labels(&mut room), (names[2..].to_vec(), names[..2].iter().rev().cloned().collect::<Vec<_>>()));
+    assert_converged(&mut room, 0);
+}
+
+/// An undo whose command fails after changing part of the workbook: an error keeps what it
+/// changed as the step of the redo list; a panic puts the workbook back as it was and reads the
+/// room again, with no step half recorded. Everyone ends the same (review 12-04 core S6b).
+#[test]
+fn an_undo_failing_part_way_leaves_the_lists_whole() {
+    for how in [1u8, 2] {
+        let mut room = Room::new(2);
+        set(&mut room, 0, "J2", 1.0);
+        set(&mut room, 0, "J5", 2.0);
+        room.settle();
+        room.clients[0].s.execute("home.insertRows", json!({"rows": "2:3"})).expect("insert");
+        room.settle();
+        let labels = |room: &mut Room| room.clients[0].doc().sync_history_labels().expect("labels");
+        let (names, _) = labels(&mut room);
+        let before = (value_at(&mut room, 0, "J4"), value_at(&mut room, 0, "J7"));
+        crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(how));
+        assert!(room.clients[0].s.execute("edit.undo", json!({})).is_err(), "how {how}");
+        crate::cmd::sheet::FAIL_INVERSE.with(|f| f.set(0));
+        if how == 1 {
+            // The rows went: that is the step taken back, to make again.
+            assert_eq!(labels(&mut room), (names[1..].to_vec(), names[..1].to_vec()));
+            assert_eq!(value_at(&mut room, 0, "J2"), "1");
+        } else {
+            assert_eq!((value_at(&mut room, 0, "J4"), value_at(&mut room, 0, "J7")), before, "put back as it was");
+            let (_, redo) = labels(&mut room);
+            assert!(redo.is_empty(), "no step half recorded: {redo:?}");
+        }
+        room.settle();
+        assert_converged(&mut room, 0);
+        if how == 1 {
+            room.clients[0].s.execute("edit.redo", json!({})).expect("redo");
+            room.settle();
+            assert_eq!((value_at(&mut room, 1, "J4"), value_at(&mut room, 1, "J7")), before, "made again");
+            assert_converged(&mut room, 0);
+        }
+    }
+}
+
 /// Taking back a whole row's format on a sheet protected since is refused as formatting it is.
 #[test]
 fn undoing_my_row_format_on_a_sheet_protected_since_is_refused() {
