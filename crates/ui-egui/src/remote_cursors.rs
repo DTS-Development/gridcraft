@@ -520,10 +520,10 @@ mod tests {
         let mut r = Remote::default();
         r.opened(true);
         let a = Some((1, rng(2, 3, 4, 5), None));
-        let m = r.outgoing(a.clone()).expect("the first place is sent");
+        let m = r.outgoing(a).expect("the first place is sent");
         assert_eq!(m["region"], "sheet:1");
         assert_eq!(m["pos"], at(2, 3, 4, 5));
-        assert!(r.outgoing(a.clone()).is_none(), "the same place isn't sent twice");
+        assert!(r.outgoing(a).is_none(), "the same place isn't sent twice");
         assert!(r.outgoing(Some((1, rng(2, 3, 4, 6), None))).is_some());
         assert!(r.outgoing(Some((0, rng(2, 3, 4, 6), None))).is_some(), "another sheet is a change");
         let gone = r.outgoing(None).expect("the place is cleared");
@@ -531,9 +531,9 @@ mod tests {
         assert!(r.outgoing(None).is_none());
         // A new open sends the place again even when it is the same.
         let b = Some((0, rng(0, 0, 0, 0), None));
-        r.outgoing(b.clone());
+        r.outgoing(b);
         r.opened(true);
-        assert!(r.outgoing(b.clone()).is_some());
+        assert!(r.outgoing(b).is_some());
     }
 
     #[test]
