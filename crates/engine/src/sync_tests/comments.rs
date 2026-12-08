@@ -401,3 +401,54 @@ fn comment_ops_in_0_15_shape_are_taken_alike_everywhere() {
         assert_eq!(got, want, "c{i}");
     }
 }
+
+/// A copy saved while 0.15 was in use: its meta (the same version, 2) has no reply lists, 0.15
+/// having none. Everyone who opens it works the replies' keys out alike, edits along and ends
+/// alike; someone who comes later from their saved copy too.
+#[test]
+fn a_copy_saved_by_0_15_without_reply_keys_opens_and_edits_along() {
+    let mut room = Room::new(2);
+    run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+    run(&mut room, 1, "review.newComment", json!({"cell": "B9", "text": "u"}));
+    room.settle();
+    run(&mut room, 1, "review.replyComment", json!({"cell": "F8", "text": "r1"}));
+    run(&mut room, 0, "review.replyComment", json!({"cell": "B9", "text": "v0"}));
+    room.settle();
+    let (wb, meta, _) = room.clients[0].doc().sync_snapshot().expect("snapshot");
+    let mut m: serde_json::Value = serde_json::from_str(&meta).expect("meta");
+    for list in ["keys", "ids", "recs", "order", "zs"] {
+        if let Some(l) = m[list].as_array_mut() {
+            l.retain(|e| e[1] != "Reply");
+        }
+    }
+    let old = m.to_string();
+    assert_ne!(old, meta, "the 0.16 meta had reply lists");
+    assert_eq!(m["v"], 2);
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).expect("write");
+    let mut room = Room { server: Server::default(), clients: Vec::new() };
+    for k in 0..3u64 {
+        let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).expect("read");
+        let mut s = Session::new();
+        s.add_document(DocState::new(back, None, "t".into()));
+        s.active_mut().expect("doc").sync_join(&old, (1000 * (k + 1), 1000), 0, 0).expect("join");
+        room.clients.push(Client { s, seen: 0 });
+    }
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "a"}));
+    run(&mut room, 1, "review.deleteComment", json!({"range": "B9"}));
+    run(&mut room, 2, "home.insertRows", json!({"rows": "1:1"}));
+    run(&mut room, 2, "review.replyComment", json!({"cell": "F9", "text": "b"}));
+    run(&mut room, 1, "review.resolveComment", json!({"cell": "F8", "resolved": true}));
+    assert_converged(&mut room, 0);
+    for i in 0..3 {
+        let mut f = comment_at(&mut room, i, "F9").expect("thread");
+        f.1.sort();
+        assert_eq!(f, ("t".into(), vec!["a".into(), "b".into(), "r0".into(), "r1".into()], true), "c{i}");
+        assert_eq!(comment_at(&mut room, i, "B10"), None, "c{i}");
+    }
+    join_from_saved_copy(&mut room, 1);
+    run(&mut room, 3, "review.replyComment", json!({"cell": "F9", "text": "late"}));
+    run(&mut room, 0, "home.deleteRows", json!({"rows": "1:1"}));
+    assert_converged(&mut room, 0);
+    assert_eq!(comment_at(&mut room, 3, "F8").map(|c| c.1.len()), Some(5));
+}

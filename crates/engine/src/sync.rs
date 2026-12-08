@@ -3022,6 +3022,16 @@ impl DocState {
         self.sync_enable(&m.sheets, lease, rev, last_seq)?;
         let lids: Lids = m.lids.into_iter().map(|(s, r, l)| ((s, r), l)).collect();
         let an = Anchors { recs, order: order.into_iter().collect() };
+        // A copy saved by 0.15 (the same meta version) has no reply lists: replies were part of
+        // their comment then. Their keys are worked out from their place, alike for everyone who
+        // opens that copy (as for a document that starts with them).
+        let mut keys = keys;
+        for sh in self.wb.sheets.iter().filter(|sh| sh.sync_id != FALLBACK) {
+            let n = ObjKind::Reply.count(sh);
+            if n > 0 && !keys.contains_key(&(sh.sync_id, ObjKind::Reply)) {
+                sync_obj::keys_for(&mut keys, sh.sync_id, ObjKind::Reply, n);
+            }
+        }
         // Every list has its keys, and the anchors put the objects where the file has them.
         let mut fits = self.wb.sheets.iter().all(|sh| {
             sync_obj::ALL.into_iter().all(|kind| kind.count(sh) == keys.get(&(sh.sync_id, kind)).map_or(0, Vec::len))
