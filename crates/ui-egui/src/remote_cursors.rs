@@ -594,6 +594,7 @@ mod tests {
             assert!(long.starts_with(&t), "cut at a char boundary from the start");
             let mut r = Remote::default();
             r.opened(true);
+            r.line_rev = u64::MAX;
             let m = r.outgoing(Some((0, rng(MAX_ROWS - 1, MAX_COLS - 1, MAX_ROWS - 1, MAX_COLS - 1), Some(t.as_str())))).unwrap();
             assert!(units(&m["pos"]) <= 1000, "{} units", units(&m["pos"]));
             assert!(units(&m["pos"]) >= 600, "not cut more than needed: {}", units(&m["pos"]));
