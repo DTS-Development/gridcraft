@@ -1137,10 +1137,14 @@ impl SheetApp {
     /// cell whole) on its sheet, with what is typed so far. `None` when nothing changed or the
     /// workbook wasn't opened with `cursors`.
     pub fn cursor_message(&mut self) -> Option<Json> {
-        let place = self.session.active().map(|d| match &self.editor {
+        let d = self.session.active();
+        if let Some(d) = d {
+            self.remote.line_rev = d.sync_line_rev();
+        }
+        let place = d.map(|d| match &self.editor {
             Some(ed) => {
                 let range = d.wb.sheet(ed.sheet).and_then(|sh| sh.merge_at(ed.cell)).unwrap_or(RangeRef::cell(ed.cell));
-                (ed.sheet, range, Some(remote_cursors::typing_text(&ed.text)))
+                (ed.sheet, range, Some(ed.text.as_str()))
             }
             None => (d.wb.active_sheet, d.selection.current(), None),
         });

@@ -454,6 +454,9 @@ pub struct SyncState {
     /// The line edits of others the last [`DocState::sync_apply`] made here, in order: the sheet
     /// (by its name then) and the edit, as formulas see it (see [`DocState::sync_line_edits`]).
     line_edits: Vec<(String, Edit)>,
+    /// The server order of the last line edit this side has (the order it joined at for the ones
+    /// before): see [`DocState::sync_line_rev`].
+    line_rev: u64,
     /// My own edits to take back, newest last (see [`DocState::sync_undo_take`]), and the ones taken back.
     hist: Vec<Arc<Step>>,
     hist_redo: Vec<Arc<Step>>,
@@ -2841,6 +2844,7 @@ impl DocState {
             notices: Vec::new(),
             rejected: Vec::new(),
             line_edits: Vec::new(),
+            line_rev: rev,
             floor: 0,
             gc_window: GC_WINDOW,
             gc_floor: 0,
@@ -3489,6 +3493,7 @@ impl DocState {
             rejected,
             // (What the last apply did: not part of a point to go back to.)
             line_edits: _,
+            line_rev: _,
             hist,
             hist_redo,
             last_inv,
@@ -3824,6 +3829,13 @@ impl DocState {
         self.sync.as_ref().map(|st| &st.line_edits[..]).unwrap_or_default()
     }
 
+    /// The server order of the last row or column edit this side has, anyone's (for the ones made
+    /// before it joined, the order it joined at). A place someone sends with a smaller one was
+    /// taken before a line edit this side has: its coordinates may be off by it.
+    pub fn sync_line_rev(&self) -> u64 {
+        self.sync.as_ref().map_or(0, |st| st.line_rev)
+    }
+
     /// What the person should be told since the last call (the status bar shows it).
     pub fn sync_take_notices(&mut self) -> Vec<String> {
         self.sync.as_mut().map(|st| std::mem::take(&mut st.notices)).unwrap_or_default()
@@ -3939,6 +3951,9 @@ impl DocState {
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
+            if got.confirmed.iter().any(|o| matches!(o, Op::Lines { .. })) {
+                st.line_rev = entry.rev;
+            }
             for op in &got.local {
                 if let Op::Lines { s, rows, at, count, insert, holes, .. } = op
                     && let Some(sh) = self.wb.sheets.iter().find(|x| x.sync_id == *s)

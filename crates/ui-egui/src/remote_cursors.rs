@@ -13,7 +13,12 @@
 //! cell with a "typing" tag. It is never an edit (no value, no recalculation, no undo); Enter sends
 //! the edit as usual and the place without the text, Esc only the place. The host sends the latest
 //! place at most every 100 ms and the server every 50 ms, so each keystroke needs no spacing here.
-//! A viewer (role `view`) cannot edit: text it sends is never drawn.
+//!
+//! With the text goes `pos.lr`, the server order of the last row or column edit the sender had
+//! (`DocState::sync_line_rev`). A place taken before a line edit this side already has can come in
+//! after it; its coordinates may then name another cell, so its text is not drawn (its outline
+//! is, as before) until the sender sends its place again, which it does once it has that edit. A
+//! viewer (role `view`) cannot edit: text it sends is never drawn.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use gridcraft_engine::Selection;
@@ -50,10 +55,13 @@ pub struct RemoteCursor {
     pub range: RangeRef,
     /// What it is typing in the cell at the start of `range`, while it edits that cell.
     pub typing: Option<String>,
+    /// The sender's `pos.lr` (see the module doc), when it sent one.
+    pub lines: Option<u64>,
 }
 
-/// This editor's place: the sheet's index, the range, and what is typed while a cell is edited.
-pub type Place = (usize, RangeRef, Option<String>);
+/// This editor's place: the sheet's index, the range, and what is typed while a cell is edited
+/// (as it is in the editor: [`typing_text`] makes what is sent, only when it changed).
+pub type Place<'a> = (usize, RangeRef, Option<&'a str>);
 
 /// A format character (Unicode `Cf`: direction marks and overrides, zero-width ones, and the
 /// like): drawn as nothing or as reordering the text around it, so names and typed text drop them.
@@ -139,24 +147,24 @@ pub fn parse_place(region: &str, pos: &Value) -> Option<(usize, RangeRef)> {
 /// The people in a `collab-cursors` message that have a grid place, in order. Entries of another
 /// region or with a place that can't be read are left out; the rest are kept.
 pub fn parse(m: &Value) -> Vec<RemoteCursor> {
-    let Some(list) = m.get("cursors").and_then(Value::as_array) else { return vec![] };
+    let Some(list) = m.get("cursors").and_then(Value::as_array) else {
+        return vec![];
+    };
     list.iter().take(MAX_CURSORS).filter_map(parse_one).collect()
 }
 
 fn parse_one(c: &Value) -> Option<RemoteCursor> {
-    let (sheet, range) = parse_place(c.get("region")?.as_str()?, c.get("pos")?)?;
+    let pos = c.get("pos")?;
+    let (sheet, range) = parse_place(c.get("region")?.as_str()?, pos)?;
     let conn = c.get("conn")?.as_u64()?;
     let name: String = c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| in_name(*ch)).take(MAX_NAME_CHARS).collect();
     let color = c.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or(FALLBACK);
     let view = c.get("role").and_then(Value::as_str) == Some("view");
     // A viewer cannot edit, so text it sends is not drawn (it could look like a cell's value).
-    let typing = c
-        .get("pos")
-        .and_then(|p| p.get("text"))
-        .and_then(Value::as_str)
-        .filter(|_| !view)
-        .map(|t| t.chars().filter(|ch| in_typing(*ch)).take(MAX_TYPING_UNITS).collect());
-    Some(RemoteCursor { conn, name, color, view, sheet, range, typing })
+    let typing =
+        pos.get("text").and_then(Value::as_str).filter(|_| !view).map(|t| t.chars().filter(|ch| in_typing(*ch)).take(MAX_TYPING_UNITS).collect());
+    let lines = pos.get("lr").and_then(Value::as_u64);
+    Some(RemoteCursor { conn, name, color, view, sheet, range, typing, lines })
 }
 
 /// The shared-editing state of the app: whether it was opened with `cursors`, the others' places
@@ -167,7 +175,11 @@ pub struct Remote {
     /// The others (the parent sends the whole list each time).
     pub list: Vec<RemoteCursor>,
     /// What the parent last heard: `Some(None)` = nothing (cleared), `None` = not known (a new open).
-    last: Option<Option<Place>>,
+    /// The text is as it was in the editor, and with it the `lr` sent.
+    last: Option<Option<(usize, RangeRef, Option<(String, u64)>)>>,
+    /// The server order of the last line edit this side has (`DocState::sync_line_rev`): sent
+    /// with typed text, and what the others' `lr` is checked against when their list comes in.
+    pub line_rev: u64,
     /// The others' ranges grown to the merges, for drawing (see [`Remote::grown`]).
     grown: std::cell::RefCell<Grown>,
 }
@@ -185,7 +197,7 @@ struct Grown {
 
 impl Default for Remote {
     fn default() -> Self {
-        Self { enabled: false, list: vec![], last: Some(None), grown: Default::default() }
+        Self { enabled: false, list: vec![], last: Some(None), line_rev: 0, grown: Default::default() }
     }
 }
 
@@ -204,28 +216,49 @@ impl Remote {
     pub fn receive(&mut self, m: &Value) {
         if self.enabled {
             self.list = parse(m);
+            // Taken before a line edit this side has: the text may be over another cell now.
+            for c in &mut self.list {
+                if c.lines.is_some_and(|l| l < self.line_rev) {
+                    c.typing = None;
+                }
+            }
         }
     }
 
     /// The `collab-cursor` body (`region`, and `pos` unless it is cleared) when the place (or what
     /// is typed) differs from the one last sent. Without `cursors` nothing is ever sent, except one
     /// clearing after an open turned it off.
-    pub fn outgoing(&mut self, place: Option<Place>) -> Option<Value> {
+    pub fn outgoing(&mut self, place: Option<Place<'_>>) -> Option<Value> {
         let want = if self.enabled { place } else { None };
-        if self.last.as_ref() == Some(&want) {
+        let lr = self.line_rev;
+        // Compared as it is in the editor: nothing is made while nothing changed (every frame).
+        let same = match (&self.last, want) {
+            (Some(None), None) => true,
+            (Some(Some((s, r, t))), Some((ws, wr, wt))) => {
+                (*s, *r) == (ws, wr)
+                    && match (t, wt) {
+                        (None, None) => true,
+                        (Some((t, l)), Some(w)) => t == w && *l == lr,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        if same {
             return None;
         }
-        let body = match &want {
+        let body = match want {
             Some((sheet, r, typing)) => {
                 let mut pos = json!({"r1": r.start.row, "c1": r.start.col, "r2": r.end.row, "c2": r.end.col});
                 if let Some(t) = typing {
-                    pos["text"] = Value::String(t.clone());
+                    pos["text"] = Value::String(typing_text(t));
+                    pos["lr"] = json!(lr);
                 }
                 json!({"region": format!("sheet:{sheet}"), "pos": pos})
             }
             None => json!({"region": null}),
         };
-        self.last = Some(want);
+        self.last = Some(want.map(|(s, r, t)| (s, r, t.map(|t| (t.to_string(), lr)))));
         Some(body)
     }
 
@@ -535,22 +568,22 @@ mod tests {
         let mut r = Remote::default();
         r.opened(true);
         let cell = rng(16, 3, 19, 3);
-        let m = r.outgoing(Some((0, cell, Some("가".into())))).expect("typing starts");
-        assert_eq!(m["pos"], json!({"r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가"}));
-        assert!(r.outgoing(Some((0, cell, Some("가".into())))).is_none(), "the same text isn't sent twice");
-        assert_eq!(r.outgoing(Some((0, cell, Some("가나".into())))).expect("a change")["pos"]["text"], "가나");
+        let m = r.outgoing(Some((0, cell, Some("가")))).expect("typing starts");
+        assert_eq!(m["pos"], json!({"r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가", "lr": 0}));
+        assert!(r.outgoing(Some((0, cell, Some("가")))).is_none(), "the same text isn't sent twice");
+        assert_eq!(r.outgoing(Some((0, cell, Some("가나")))).expect("a change")["pos"]["text"], "가나");
         // Esc or Enter on the same cell: the place without the text, sent even though the range is the same.
         let done = r.outgoing(Some((0, cell, None))).expect("the preview is cleared");
         assert!(done["pos"].get("text").is_none());
         assert!(r.outgoing(Some((0, cell, None))).is_none());
         // An empty edit still says that the cell is being typed in.
-        assert_eq!(r.outgoing(Some((0, cell, Some(String::new())))).expect("typing")["pos"]["text"], "");
+        assert_eq!(r.outgoing(Some((0, cell, Some("")))).expect("typing")["pos"]["text"], "");
     }
 
     #[test]
     fn nothing_typed_goes_out_without_the_option() {
         let mut r = Remote::default();
-        assert!(r.outgoing(Some((0, rng(0, 0, 0, 0), Some("x".into())))).is_none());
+        assert!(r.outgoing(Some((0, rng(0, 0, 0, 0), Some("x")))).is_none());
     }
 
     #[test]
@@ -561,7 +594,7 @@ mod tests {
             assert!(long.starts_with(&t), "cut at a char boundary from the start");
             let mut r = Remote::default();
             r.opened(true);
-            let m = r.outgoing(Some((0, rng(MAX_ROWS - 1, MAX_COLS - 1, MAX_ROWS - 1, MAX_COLS - 1), Some(t)))).unwrap();
+            let m = r.outgoing(Some((0, rng(MAX_ROWS - 1, MAX_COLS - 1, MAX_ROWS - 1, MAX_COLS - 1), Some(t.as_str())))).unwrap();
             assert!(units(&m["pos"]) <= 1000, "{} units", units(&m["pos"]));
             assert!(units(&m["pos"]) >= 600, "not cut more than needed: {}", units(&m["pos"]));
         }
@@ -587,6 +620,45 @@ mod tests {
         big["text"] = json!(format!("a\u{1}{}", "가".repeat(5000)));
         let t = parse(&json!({"cursors": [entry(1, "sheet:0", big)]}))[0].typing.clone().unwrap();
         assert!(t.starts_with("a가") && t.chars().count() <= MAX_TYPING_UNITS);
+    }
+
+    #[test]
+    fn the_text_goes_with_the_last_line_edit_had_and_again_when_that_changes() {
+        let mut r = Remote::default();
+        r.opened(true);
+        r.line_rev = 7;
+        let cell = rng(1, 1, 1, 1);
+        assert_eq!(r.outgoing(Some((0, cell, Some("a")))).expect("typing")["pos"]["lr"], 7);
+        assert!(r.outgoing(Some((0, cell, Some("a")))).is_none());
+        // A line edit came in (or mine was confirmed): sent again, so the others draw it again.
+        r.line_rev = 9;
+        assert_eq!(r.outgoing(Some((0, cell, Some("a")))).expect("again")["pos"]["lr"], 9);
+        // Without text, the order is not sent and a line edit sends nothing.
+        assert!(r.outgoing(Some((0, cell, None))).is_some_and(|m| m["pos"].get("lr").is_none()));
+        r.line_rev = 11;
+        assert!(r.outgoing(Some((0, cell, None))).is_none());
+        // What goes out is cut and cleaned, while what is compared is the editor's text.
+        assert_eq!(r.outgoing(Some((0, cell, Some("b\u{202E}c")))).expect("typed")["pos"]["text"], "bc");
+        assert!(r.outgoing(Some((0, cell, Some("b\u{202E}c")))).is_none());
+    }
+
+    #[test]
+    fn a_place_taken_before_a_line_edit_had_here_comes_without_its_text() {
+        let typed = |conn, lr: Option<u64>| {
+            let mut pos = at(4, 1, 4, 1);
+            pos["text"] = json!("x");
+            if let Some(lr) = lr {
+                pos["lr"] = json!(lr);
+            }
+            entry(conn, "sheet:0", pos)
+        };
+        let mut r = Remote::default();
+        r.opened(true);
+        r.line_rev = 5;
+        r.receive(&json!({"cursors": [typed(1, Some(4)), typed(2, Some(5)), typed(3, Some(6)), typed(4, None)]}));
+        let t: Vec<_> = r.list.iter().map(|c| (c.range.start.row, c.typing.as_deref())).collect();
+        // The place is still drawn; only the text that may be over another cell is not.
+        assert_eq!(t, [(4, None), (4, Some("x")), (4, Some("x")), (4, Some("x"))]);
     }
 
     #[test]

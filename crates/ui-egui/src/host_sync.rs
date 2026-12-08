@@ -749,6 +749,8 @@ impl SheetApp {
         self.set_send_cap();
         let Some(d) = self.sync_doc_mut() else { return true };
         let applied = d.sync_apply(&entries);
+        // (A list of places that comes in after this is checked against it: see `remote_cursors`.)
+        let line_rev = d.sync_line_rev();
         if let Some(held) = held {
             let mut now = d.sync_find_places_alive(held).into_iter();
             let mine: Vec<_> = now.by_ref().take(n).collect();
@@ -797,6 +799,7 @@ impl SheetApp {
                 None => false,
             });
         }
+        self.remote.line_rev = line_rev;
         let Some(d) = self.sync_doc_mut() else { return true };
         match applied {
             Ok(next) => {
@@ -2132,6 +2135,7 @@ mod tests {
             sheet,
             range: gridcraft_engine::core::RangeRef::parse(r).unwrap(),
             typing: None,
+            lines: None,
         };
         b.run("home.insertSheet", json!({})).unwrap();
         b.pump_sync();
@@ -2191,7 +2195,7 @@ mod tests {
         a.host_sync.outbox.clear();
         a.begin_edit(Some("가".into()), false);
         let m = a.cursor_message().expect("typing is sent");
-        assert_eq!(m["pos"], json!({ "r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가" }));
+        assert_eq!(m["pos"], json!({ "r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가", "lr": 0 }));
         assert!(a.cursor_message().is_none());
         a.editor.as_mut().unwrap().text.push('나');
         assert_eq!(a.cursor_message().expect("a change")["pos"]["text"], "가나");
@@ -2226,6 +2230,7 @@ mod tests {
             sheet: 0,
             range: gridcraft_engine::core::RangeRef::parse(r).unwrap(),
             typing: Some(text.into()),
+            lines: None,
         }
     }
 
@@ -2247,6 +2252,46 @@ mod tests {
         a.remote.list = vec![typing_at("B3", "x")];
         from_b(&mut a, &mut b, 3, "home.deleteRows", json!({ "rows": "9:9" }));
         assert_eq!(a.remote.list[0].typing.as_deref(), Some("x"));
+    }
+
+    /// B's place sent while typing at B3 reaches A after C put rows in above it, an edit B had not
+    /// had yet: A does not draw the text over B3 (another row's cell by then). Once B has the edit
+    /// it sends its place again (moved, with the edit's order), and A draws the text there.
+    #[test]
+    fn a_typed_place_sent_before_a_line_edit_had_here_is_drawn_without_its_text() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        let mut c = joined(200_000);
+        a.remote.opened(true);
+        b.remote.opened(true);
+        let list = |m: &Json| json!({ "type": "gridcraft:collab-cursors", "cursors": [{ "conn": 7, "user": "b", "name": "B", "color": "#00aa00", "role": "edit", "region": m["region"], "pos": m["pos"] }] });
+        let shown = |x: &SheetApp| x.remote.list.iter().map(|c| (c.range.a1(), c.typing.clone())).collect::<Vec<_>>();
+        select(&mut b, "B3");
+        b.begin_edit(Some("x".into()), false);
+        let before = b.cursor_message().expect("typing at B3");
+        c.run("home.insertRows", json!({ "rows": "1:2" })).unwrap();
+        c.pump_sync();
+        let m = sent(&mut c, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, false));
+        a.host_sync.inbox.push_back(list(&before));
+        a.pump_sync();
+        assert_eq!(shown(&a), [("B3".to_string(), None)], "the outline only");
+        // B gets the edit: its place goes out again, at B5 and with the order of the edit.
+        b.host_sync.inbox.push_back(apply(1, &m, false));
+        b.pump_sync();
+        let after = b.cursor_message().expect("sent again");
+        a.host_sync.inbox.push_back(list(&after));
+        a.pump_sync();
+        assert_eq!(shown(&a), [("B5".to_string(), Some("x".to_string()))]);
+        // A list A holds when a line edit comes is moved with it, text and all.
+        c.host_sync.inbox.push_back(apply(1, &m, true));
+        c.pump_sync();
+        c.run("home.insertRows", json!({ "rows": "1:1" })).unwrap();
+        c.pump_sync();
+        let m = sent(&mut c, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(2, &m, false));
+        a.pump_sync();
+        assert_eq!(shown(&a), [("B6".to_string(), Some("x".to_string()))]);
     }
 
     /// My edit moves with the rows the others put in above it (the place sent and the cell the text
