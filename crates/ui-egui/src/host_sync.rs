@@ -739,6 +739,9 @@ impl SheetApp {
         let editing = self.editor.as_ref().map(|ed| (ed.sheet, RangeRef::cell(ed.cell)));
         let Some(d) = self.sync_doc_mut() else { return true };
         let (sel, sheet) = (d.selection.clone(), d.wb.active_sheet);
+        // (The sheets the formula being typed and point mode's cursor are on, by their names now.)
+        let name = |i: usize| d.wb.sheets.get(i).map(|s| s.name.clone()).unwrap_or_default();
+        let formula_on = editing.map(|(i, _)| (name(i), name(sheet)));
         let mine: Vec<_> = [RangeRef::cell(sel.active), RangeRef::cell(sel.anchor)].into_iter().chain(sel.ranges.iter().copied()).map(|r| (sheet, r)).collect();
         let n = mine.len();
         places.splice(0..0, mine.into_iter().chain(editing));
@@ -760,8 +763,13 @@ impl SheetApp {
             if editing.is_some() {
                 match now.next().flatten() {
                     Some((sheet, range, true)) => {
+                        let edits = d.sync_line_edits().to_vec();
                         if let Some(ed) = self.editor.as_mut() {
                             (ed.sheet, ed.cell) = (sheet, range.start);
+                            // Its references follow the line edits too (as the sheet's formulas did).
+                            if let Some((host, shown)) = &formula_on {
+                                ed.follow_line_edits(host, shown, &edits);
+                            }
                         }
                     }
                     // Its row, column or sheet was deleted: the edit ends unwritten, as an
@@ -2269,6 +2277,22 @@ mod tests {
         assert!(a.toast.is_some(), "a notice says why");
         assert_eq!(shown(&a, "C3"), "");
         assert!(a.cursor_message().is_some_and(|m| m["pos"].get("text").is_none()));
+    }
+
+    /// A formula I am typing follows the rows the others put in, as the sheet's formulas do: on
+    /// Enter it names the cells its data moved to, not the old addresses.
+    #[test]
+    fn the_formula_i_type_follows_the_others_line_edits() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        select(&mut a, "B5");
+        a.begin_edit(Some("=SUM(A1:A3)+A4".into()), false);
+        from_b(&mut a, &mut b, 1, "home.insertRows", json!({ "rows": "1:2" }));
+        assert_eq!(a.editor.as_ref().map(|e| e.text.as_str()), Some("=SUM(A3:A5)+A6"));
+        assert!(a.commit_edit(0, 0, false, false));
+        let d = a.session.active().expect("doc");
+        let f = d.wb.active().and_then(|s| s.cells.get(CellRef::parse("B7").expect("ref")).and_then(|c| c.formula.as_ref().map(|f| f.text.clone())));
+        assert_eq!(f.as_deref(), Some("SUM(A3:A5)+A6"));
     }
 
     /// Undo takes back my edit and sends that like any edit; the others' edits stay.

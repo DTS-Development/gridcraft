@@ -451,6 +451,9 @@ pub struct SyncState {
     notices: Vec<String>,
     /// Edits of others turned down by [`crate::sync_check`]: taken with [`DocState::sync_take_rejected`].
     rejected: Vec<String>,
+    /// The line edits of others the last [`DocState::sync_apply`] made here, in order: the sheet
+    /// (by its name then) and the edit, as formulas see it (see [`DocState::sync_line_edits`]).
+    line_edits: Vec<(String, Edit)>,
     /// My own edits to take back, newest last (see [`DocState::sync_undo_take`]), and the ones taken back.
     hist: Vec<Arc<Step>>,
     hist_redo: Vec<Arc<Step>>,
@@ -2837,6 +2840,7 @@ impl DocState {
             names_moved: false,
             notices: Vec::new(),
             rejected: Vec::new(),
+            line_edits: Vec::new(),
             floor: 0,
             gc_window: GC_WINDOW,
             gc_floor: 0,
@@ -3483,6 +3487,8 @@ impl DocState {
             names_moved,
             notices,
             rejected,
+            // (What the last apply did: not part of a point to go back to.)
+            line_edits: _,
             hist,
             hist_redo,
             last_inv,
@@ -3811,6 +3817,13 @@ impl DocState {
         self.sync.as_mut().map(|st| std::mem::take(&mut st.rejected)).unwrap_or_default()
     }
 
+    /// The line edits of others the last [`Self::sync_apply`] made here, in order: the sheet they
+    /// were on (by its name then) and the edit as formulas see it. A formula still being typed
+    /// follows them as the workbook's formulas did (see `gridcraft_formula::adjust::adjust`).
+    pub fn sync_line_edits(&self) -> &[(String, Edit)] {
+        self.sync.as_ref().map(|st| &st.line_edits[..]).unwrap_or_default()
+    }
+
     /// What the person should be told since the last call (the status bar shows it).
     pub fn sync_take_notices(&mut self) -> Vec<String> {
         self.sync.as_mut().map(|st| std::mem::take(&mut st.notices)).unwrap_or_default()
@@ -3867,6 +3880,7 @@ impl DocState {
         let mut result = Ok(());
         let mut changed = false;
         let mut list_touched = false;
+        st.line_edits.clear();
         for entry in incoming {
             // My unconfirmed edits before the entry and after (copied once each: a large paste
             // waiting to be confirmed is many cells).
@@ -3925,6 +3939,19 @@ impl DocState {
                 .iter()
                 .filter_map(|o| if let Op::Obj { key, edit: ObjEdit::Put { props: None, .. }, .. } = o { Some(*key) } else { None })
                 .collect();
+            for op in &got.local {
+                if let Op::Lines { s, rows, at, count, insert, holes, .. } = op
+                    && let Some(sh) = self.wb.sheets.iter().find(|x| x.sync_id == *s)
+                {
+                    let axis = if *rows { Axis::Rows } else { Axis::Cols };
+                    let edit = match (*insert, holes.is_empty()) {
+                        (true, _) => Edit::Insert { axis, at: *at, count: *count },
+                        (false, true) => Edit::Delete { axis, at: *at, count: *count },
+                        (false, false) => Edit::DeleteKeep { axis, at: *at, count: *count, keep: holes.clone() },
+                    };
+                    st.line_edits.push((sh.name.clone(), edit));
+                }
+            }
             let mut gate = sync_obj::Gate::new(sync_obj::GateMode::Local, &own, Some(&st.ckeys)).with_anchors(&st.canchors);
             if apply_to_doc(self, &got.local, &mut st.keys, Some(&mut st.lids), Some(&mut st.anchors), &mut gate, true, entry.rev) {
                 changed = true;

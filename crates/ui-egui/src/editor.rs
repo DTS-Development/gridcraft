@@ -107,6 +107,62 @@ impl EditState {
         self.sync_caret = true;
     }
 
+    /// Others' row and column edits (see `DocState::sync_line_edits`) made while this formula is
+    /// typed: its references follow them as the workbook's formulas did (a deleted cell turns
+    /// `#REF!`), so do the caret, the pointed reference and point mode's cursor. `host` is the
+    /// edited cell's sheet, `shown` the one point mode's cursor is on (by their names then).
+    pub fn follow_line_edits(&mut self, host: &str, shown: &str, edits: &[(String, gridcraft_engine::formula::adjust::Edit)]) {
+        use gridcraft_engine::formula::{Expr, adjust::adjust, parse, print};
+        if edits.is_empty() || !self.is_formula() {
+            return;
+        }
+        let moved = |e: Expr, host: &str| edits.iter().fold(e, |e, (target, edit)| adjust(e, host, target, edit));
+        let caret_b = self.byte_caret();
+        let mut text = self.text.clone();
+        let (mut caret, mut point) = (caret_b, self.point);
+        // Last first, so that the spans before stay where they are.
+        for (start, end, ..) in formula_refs(&self.text).into_iter().rev() {
+            let Some(Ok(e)) = self.text.get(start..end).map(parse) else { continue };
+            let new = print(&moved(e, host));
+            let old = &self.text[start..end];
+            if new == old {
+                continue;
+            }
+            text.replace_range(start..end, &new);
+            let grow = |at: usize| if at >= end { at + new.len() - old.len() } else { at.min(start + new.len()) };
+            caret = grow(caret);
+            point = match point {
+                Some((s, e)) if (s, e) == (start, end) => Some((start, start + new.len())),
+                Some((s, e)) => Some((grow(s), grow(e))),
+                None => None,
+            };
+        }
+        if text != self.text {
+            self.caret = text.get(..caret).map_or(0, |t| t.chars().count());
+            self.text = text;
+            self.point = point;
+            self.sync_caret = true;
+            self.caret_to_end = false;
+        }
+        if let Some(c) = self.point_cell {
+            let here = Expr::Ref(gridcraft_engine::formula::Reference {
+                sheet: gridcraft_engine::formula::SheetSel::Current,
+                kind: gridcraft_engine::formula::RefKind::Cell(gridcraft_engine::formula::Anchor {
+                    row: c.row,
+                    col: c.col,
+                    row_abs: false,
+                    col_abs: false,
+                }),
+            });
+            self.point_cell = match moved(here, shown) {
+                Expr::Ref(gridcraft_engine::formula::Reference { kind: gridcraft_engine::formula::RefKind::Cell(a), .. }) => {
+                    Some(CellRef::new(a.row, a.col))
+                }
+                _ => None,
+            };
+        }
+    }
+
     /// Updates function autocomplete for the word before the caret.
     pub fn update_autocomplete(&mut self, names: &[String]) {
         self.autocomplete.clear();
@@ -292,6 +348,38 @@ pub fn completion_rest<'a>(full: &'a str, typed: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_formula_being_typed_follows_the_others_line_edits() {
+        use gridcraft_engine::formula::adjust::{Axis, Edit};
+        let rows = |at, count, insert: bool| {
+            if insert { Edit::Insert { axis: Axis::Rows, at, count } } else { Edit::Delete { axis: Axis::Rows, at, count } }
+        };
+        // Two rows put in above, on this sheet: the references move down; one to another sheet
+        // and a whole column stay; the caret and the pointed reference follow.
+        let mut e = EditState::new(0, CellRef::new(9, 0), "=SUM(B1:B3)+Other!C2+$D$2+E:E+F1".into(), true, false);
+        e.point = Some((30, 32));
+        e.point_cell = Some(CellRef::new(0, 5));
+        e.follow_line_edits("Sheet1", "Sheet1", &[("Sheet1".into(), rows(0, 2, true))]);
+        assert_eq!(e.text, "=SUM(B3:B5)+Other!C2+$D$4+E:E+F3");
+        assert_eq!(e.caret, e.text.chars().count());
+        assert_eq!(e.point.and_then(|(s, t)| e.text.get(s..t)), Some("F3"));
+        assert_eq!(e.point_cell, Some(CellRef::new(2, 5)));
+        // Edits on the other sheet move only its references.
+        e.follow_line_edits("Sheet1", "Sheet1", &[("Other".into(), rows(0, 1, false))]);
+        assert_eq!(e.text, "=SUM(B3:B5)+Other!C1+$D$4+E:E+F3");
+        // A deleted cell is #REF!, as it is in the workbook; point mode's cursor goes with it.
+        e.follow_line_edits("Sheet1", "Sheet1", &[("Sheet1".into(), rows(2, 1, false))]);
+        assert_eq!(e.text, "=SUM(B3:B4)+Other!C1+$D$3+E:E+#REF!");
+        assert_eq!(e.point_cell, None);
+        // Text that is no formula, and a formula half typed, are left as they are / still follow.
+        let mut t = EditState::new(0, CellRef::new(0, 0), "B1".into(), true, false);
+        t.follow_line_edits("Sheet1", "Sheet1", &[("Sheet1".into(), rows(0, 1, true))]);
+        assert_eq!(t.text, "B1");
+        let mut h = EditState::new(0, CellRef::new(0, 0), "=SUM(B1,".into(), true, false);
+        h.follow_line_edits("Sheet1", "Sheet1", &[("Sheet1".into(), rows(0, 1, true))]);
+        assert_eq!(h.text, "=SUM(B2,");
+    }
 
     #[test]
     fn point_mode() {
