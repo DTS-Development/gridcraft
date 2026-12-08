@@ -1132,13 +1132,17 @@ impl SheetApp {
         self.session.active().map(|d| (d.uid, d.wb.active_sheet))
     }
 
-    /// The `collab-cursor` message body to send now: this editor's sheet and selected range (the
-    /// one cell while it is being edited), when it differs from what the parent last heard. `None`
-    /// when nothing changed or the workbook wasn't opened with `cursors`.
+    /// The `collab-cursor` message body to send now: this editor's sheet and selected range, when
+    /// it differs from what the parent last heard. While a cell is being edited: that cell (a merged
+    /// cell whole) on its sheet, with what is typed so far. `None` when nothing changed or the
+    /// workbook wasn't opened with `cursors`.
     pub fn cursor_message(&mut self) -> Option<Json> {
-        let place = self.session.active().map(|d| {
-            let range = if self.editor.is_some() { RangeRef::cell(d.selection.active) } else { d.selection.current() };
-            (d.wb.active_sheet, range)
+        let place = self.session.active().map(|d| match &self.editor {
+            Some(ed) => {
+                let range = d.wb.sheet(ed.sheet).and_then(|sh| sh.merge_at(ed.cell)).unwrap_or(RangeRef::cell(ed.cell));
+                (ed.sheet, range, Some(remote_cursors::typing_text(&ed.text)))
+            }
+            None => (d.wb.active_sheet, d.selection.current(), None),
         });
         self.remote.outgoing(place)
     }

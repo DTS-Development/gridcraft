@@ -93,6 +93,12 @@ impl DocState {
     /// sheet is gone. A range whose lines were all deleted shrinks to the line after them; a line
     /// without an id (past the ones any edit reached) keeps its number.
     pub fn sync_find_places(&mut self, held: HeldPlaces) -> Vec<Option<(usize, RangeRef)>> {
+        self.sync_find_places_alive(held).into_iter().map(|p| p.map(|(i, r, _)| (i, r))).collect()
+    }
+
+    /// As [`Self::sync_find_places`], with whether the first cell of each range is still there
+    /// (its row and its column were not deleted; a line without an id counts as there).
+    pub fn sync_find_places_alive(&mut self, held: HeldPlaces) -> Vec<Option<(usize, RangeRef, bool)>> {
         self.sync_collect();
         let Some(st) = self.sync.as_mut() else { return vec![None; held.0.len()] };
         held.0
@@ -101,15 +107,16 @@ impl DocState {
                 let h = h?;
                 let i = self.wb.sheets.iter().position(|x| x.sync_id == h.s)?;
                 let mut now = |rows: bool, id: Option<u64>, old: u32, end: bool| {
-                    let Some((pos, alive)) = id.and_then(|id| lids_for(&mut st.lids, h.s, rows).rank(id)) else { return old };
+                    let Some((pos, alive)) = id.and_then(|id| lids_for(&mut st.lids, h.s, rows).rank(id)) else { return (old, true) };
                     // A dead line's rank is the next alive line: the end of a range steps back to the one before.
-                    if end && !alive { pos.saturating_sub(1) } else { pos }
+                    (if end && !alive { pos.saturating_sub(1) } else { pos }, alive)
                 };
-                let (r1, c1) = (now(true, h.ids[0], h.range.start.row, false), now(false, h.ids[1], h.range.start.col, false));
-                let (r2, c2) = (now(true, h.ids[2], h.range.end.row, true), now(false, h.ids[3], h.range.end.col, true));
+                let ((r1, row_alive), (c1, col_alive)) =
+                    (now(true, h.ids[0], h.range.start.row, false), now(false, h.ids[1], h.range.start.col, false));
+                let ((r2, _), (c2, _)) = (now(true, h.ids[2], h.range.end.row, true), now(false, h.ids[3], h.range.end.col, true));
                 let start = CellRef { row: r1, col: c1 };
                 let end = CellRef { row: r2.max(r1), col: c2.max(c1) };
-                Some((i, RangeRef { start, end }))
+                Some((i, RangeRef { start, end }, row_alive && col_alive))
             })
             .collect()
     }

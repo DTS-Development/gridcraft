@@ -8,11 +8,16 @@
 //! checks and draws them. A malformed entry is skipped, never an error.
 //!
 //! The place of this editor goes the other way (`collab-cursor`): the open sheet and the current
-//! selected range, sent only when it changed.
+//! selected range, sent only when it changed. While a cell is being edited the place is that cell
+//! (a merged cell whole) and `pos.text` carries what is typed so far: the others draw it over the
+//! cell with a "typing" tag. It is never an edit (no value, no recalculation, no undo); Enter sends
+//! the edit as usual and the place without the text, Esc only the place. The host sends the latest
+//! place at most every 100 ms and the server every 50 ms, so each keystroke needs no spacing here.
 
-use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use gridcraft_engine::Selection;
 use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
-use gridcraft_engine::model::Sheet;
+use gridcraft_engine::model::{Sheet, Workbook};
 use serde_json::{Value, json};
 
 use crate::grid::{Geo, outline_bands, range_in_pane};
@@ -26,6 +31,10 @@ pub const MAX_NAME_CHARS: usize = 40;
 const MAX_TAGS: usize = 4;
 /// Grey for a colour that isn't `#rrggbb`.
 const FALLBACK: [u8; 3] = [128, 128, 128];
+/// Longest typed text sent, in UTF-16 units of its JSON string (what the server measures): with
+/// the rest of `pos` it stays well under the server's 1024 (a longer `pos` is dropped whole, and
+/// with it the place). Text read from the others is cut to as many characters.
+pub const MAX_TYPING_UNITS: usize = 600;
 
 /// One other connection's place in the workbook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +47,27 @@ pub struct RemoteCursor {
     /// The sheet's index in the workbook.
     pub sheet: usize,
     pub range: RangeRef,
+    /// What it is typing in the cell at the start of `range`, while it edits that cell.
+    pub typing: Option<String>,
+}
+
+/// This editor's place: the sheet's index, the range, and what is typed while a cell is edited.
+pub type Place = (usize, RangeRef, Option<String>);
+
+/// Typed text as it is sent: control characters other than line breaks and tabs left out, cut
+/// (at a character) so its JSON string is at most [`MAX_TYPING_UNITS`] UTF-16 units.
+pub fn typing_text(s: &str) -> String {
+    let mut units = 2; // The quotes.
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take_while(|c| {
+            units += match c {
+                '"' | '\\' | '\n' | '\t' => 2,
+                c => c.len_utf16(),
+            };
+            units <= MAX_TYPING_UNITS
+        })
+        .collect()
 }
 
 /// `#rrggbb` as bytes.
@@ -79,7 +109,12 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
     let name: String = c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| !ch.is_control()).take(MAX_NAME_CHARS).collect();
     let color = c.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or(FALLBACK);
     let view = c.get("role").and_then(Value::as_str) == Some("view");
-    Some(RemoteCursor { conn, name, color, view, sheet, range })
+    let typing = c
+        .get("pos")
+        .and_then(|p| p.get("text"))
+        .and_then(Value::as_str)
+        .map(|t| t.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).take(MAX_TYPING_UNITS).collect());
+    Some(RemoteCursor { conn, name, color, view, sheet, range, typing })
 }
 
 /// The shared-editing state of the app: whether it was opened with `cursors`, the others' places
@@ -90,7 +125,7 @@ pub struct Remote {
     /// The others (the parent sends the whole list each time).
     pub list: Vec<RemoteCursor>,
     /// What the parent last heard: `Some(None)` = nothing (cleared), `None` = not known (a new open).
-    last: Option<Option<(usize, RangeRef)>>,
+    last: Option<Option<Place>>,
 }
 
 impl Default for Remote {
@@ -117,21 +152,26 @@ impl Remote {
         }
     }
 
-    /// The `collab-cursor` body (`region`, and `pos` unless it is cleared) when the place differs
-    /// from the one last sent. Without `cursors` nothing is ever sent, except one clearing after
-    /// an open turned it off.
-    pub fn outgoing(&mut self, place: Option<(usize, RangeRef)>) -> Option<Value> {
+    /// The `collab-cursor` body (`region`, and `pos` unless it is cleared) when the place (or what
+    /// is typed) differs from the one last sent. Without `cursors` nothing is ever sent, except one
+    /// clearing after an open turned it off.
+    pub fn outgoing(&mut self, place: Option<Place>) -> Option<Value> {
         let want = if self.enabled { place } else { None };
         if self.last.as_ref() == Some(&want) {
             return None;
         }
-        self.last = Some(want);
-        Some(match want {
-            Some((sheet, r)) => {
-                json!({"region": format!("sheet:{sheet}"), "pos": {"r1": r.start.row, "c1": r.start.col, "r2": r.end.row, "c2": r.end.col}})
+        let body = match &want {
+            Some((sheet, r, typing)) => {
+                let mut pos = json!({"r1": r.start.row, "c1": r.start.col, "r2": r.end.row, "c2": r.end.col});
+                if let Some(t) = typing {
+                    pos["text"] = Value::String(t.clone());
+                }
+                json!({"region": format!("sheet:{sheet}"), "pos": pos})
             }
             None => json!({"region": null}),
-        })
+        };
+        self.last = Some(want);
+        Some(body)
     }
 
     /// The last place could not be sent: the next frame sends it again.
@@ -168,8 +208,10 @@ fn label(c: &RemoteCursor) -> &str {
 }
 
 /// A name tag whose bottom-left corner is at `at`. `row` stacks tags that share a spot upward.
-fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize) {
-    let galley = p.layout_no_wrap(label(c).to_string(), theme::ui_font(11.0), on(c.color));
+/// `typing` (the word, in the interface language) follows the name while the person types.
+fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
+    let text = if c.typing.is_some() { format!("{} · {typing}", label(c)) } else { label(c).to_string() };
+    let galley = p.layout_no_wrap(text, theme::ui_font(11.0), on(c.color));
     let size = galley.size() + vec2(8.0, 4.0);
     let r = Rect::from_min_size(pos2(at.x, at.y - size.y * (row as f32 + 1.0)), size);
     p.rect_filled(r, CornerRadius::same(3), color(c, 255));
@@ -181,32 +223,71 @@ fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize) {
     p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
 }
 
+/// `r` grown so the merged cells it touches are whole (as this side's own selection is): a place
+/// on one cell of a merge covers the merge.
+fn with_merges(sh: &Sheet, r: RangeRef) -> RangeRef {
+    let mut s = Selection::range(r);
+    s.expand_merges(sh);
+    s.current()
+}
+
+/// What is typed, over the cell being edited (`rect`, a merged cell whole): on white in the cell's
+/// font, cut at the cell's edges (a draw, not an editor).
+fn preview(p: &Painter, geo: &Geo, wb: &Workbook, sh: &Sheet, cell: CellRef, rect: Rect, text: &str) {
+    let st = wb.styles.get(sh.style_id(cell));
+    let size = (st.font.size * 96.0 / 72.0 * geo.z).clamp(4.0, 200.0);
+    let font = FontId::new(size, theme::cell_family(&st.font.name, st.font.bold, st.font.italic));
+    let area = rect.intersect(p.clip_rect());
+    p.rect_filled(area, 0.0, Color32::WHITE);
+    let galley = p.layout(text.to_string(), font, Color32::BLACK, (rect.width() - 4.0).max(1.0));
+    p.with_clip_rect(area).galley(rect.min + vec2(2.0, 1.0), galley, Color32::BLACK);
+}
+
 /// The others' ranges on sheet `si` in one pane of the grid (`rows`, `cols` and the painter's clip
 /// are the pane's): a light fill, a 2px outline and, in the pane that has the range's first cell,
-/// a name tag. Ranges that are off screen are skipped.
-pub(crate) fn paint(p: &Painter, geo: &Geo, sh: &Sheet, si: usize, all: &[RemoteCursor], rows: (u32, u32), cols: (u32, u32)) {
+/// a name tag. A range is grown to the merged cells it touches. While someone types, what they
+/// type is drawn over the cell and the tag says `typing`. Ranges that are off screen are skipped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint(
+    p: &Painter,
+    geo: &Geo,
+    wb: &Workbook,
+    sh: &Sheet,
+    si: usize,
+    all: &[RemoteCursor],
+    rows: (u32, u32),
+    cols: (u32, u32),
+    typing: &str,
+) {
     // Tags on the same first cell stack; how many each spot has so far.
     let mut stacked: Vec<(CellRef, usize)> = vec![];
-    for c in all.iter().filter(|c| c.sheet == si && range_in_pane(c.range, rows, cols)) {
+    for c in all.iter().filter(|c| c.sheet == si) {
+        let range = with_merges(sh, c.range);
+        if !range_in_pane(range, rows, cols) {
+            continue;
+        }
         let clip = p.clip_rect();
-        let rect = geo.range_rect(sh, c.range);
+        let rect = geo.range_rect(sh, range);
         if !rect.is_finite() || !rect.intersects(clip) {
             continue;
+        }
+        if let Some(text) = &c.typing {
+            preview(p, geo, wb, sh, range.start, rect, text);
         }
         p.rect_filled(rect.intersect(clip), 0.0, color(c, 36));
         for side in outline_bands(rect.expand(0.5), 2.0, clip) {
             p.rect_filled(side, 0.0, color(c, 255));
         }
-        if !range_in_pane(RangeRef::cell(c.range.start), rows, cols) {
+        if !range_in_pane(RangeRef::cell(range.start), rows, cols) {
             continue;
         }
-        let n = match stacked.iter_mut().find(|(s, _)| *s == c.range.start) {
+        let n = match stacked.iter_mut().find(|(s, _)| *s == range.start) {
             Some(s) => {
                 s.1 += 1;
                 s.1 - 1
             }
             None => {
-                stacked.push((c.range.start, 1));
+                stacked.push((range.start, 1));
                 0
             }
         };
@@ -214,9 +295,9 @@ pub(crate) fn paint(p: &Painter, geo: &Geo, sh: &Sheet, si: usize, all: &[Remote
         let above = rect.top() - clip.top() >= 18.0;
         let at = if above { pos2(rect.left(), rect.top()) } else { pos2(rect.left(), rect.top() + 18.0) };
         if n < MAX_TAGS {
-            tag(p, at, c, n);
+            tag(p, at, c, n, typing);
         } else if n == MAX_TAGS {
-            let extra = all.iter().filter(|o| o.sheet == si && o.range.start == c.range.start).count() - MAX_TAGS;
+            let extra = all.iter().filter(|o| o.sheet == si && with_merges(sh, o.range).start == range.start).count().saturating_sub(MAX_TAGS);
             p.text(pos2(at.x, at.y - 18.0 * MAX_TAGS as f32), Align2::LEFT_BOTTOM, format!("+{extra}"), theme::ui_font(11.0), Color32::GRAY);
         }
     }
@@ -345,27 +426,27 @@ mod tests {
     fn the_place_goes_out_once_per_change() {
         let mut r = Remote::default();
         r.opened(true);
-        let a = Some((1, rng(2, 3, 4, 5)));
-        let m = r.outgoing(a).expect("the first place is sent");
+        let a = Some((1, rng(2, 3, 4, 5), None));
+        let m = r.outgoing(a.clone()).expect("the first place is sent");
         assert_eq!(m["region"], "sheet:1");
         assert_eq!(m["pos"], at(2, 3, 4, 5));
-        assert!(r.outgoing(a).is_none(), "the same place isn't sent twice");
-        assert!(r.outgoing(Some((1, rng(2, 3, 4, 6)))).is_some());
-        assert!(r.outgoing(Some((0, rng(2, 3, 4, 6)))).is_some(), "another sheet is a change");
+        assert!(r.outgoing(a.clone()).is_none(), "the same place isn't sent twice");
+        assert!(r.outgoing(Some((1, rng(2, 3, 4, 6), None))).is_some());
+        assert!(r.outgoing(Some((0, rng(2, 3, 4, 6), None))).is_some(), "another sheet is a change");
         let gone = r.outgoing(None).expect("the place is cleared");
         assert!(gone["region"].is_null() && gone.get("pos").is_none());
         assert!(r.outgoing(None).is_none());
         // A new open sends the place again even when it is the same.
-        let b = Some((0, rng(0, 0, 0, 0)));
-        r.outgoing(b);
+        let b = Some((0, rng(0, 0, 0, 0), None));
+        r.outgoing(b.clone());
         r.opened(true);
-        assert!(r.outgoing(b).is_some());
+        assert!(r.outgoing(b.clone()).is_some());
     }
 
     #[test]
     fn nothing_goes_out_or_comes_in_without_the_option() {
         let mut r = Remote::default();
-        assert!(r.outgoing(Some((0, rng(0, 0, 0, 0)))).is_none());
+        assert!(r.outgoing(Some((0, rng(0, 0, 0, 0), None))).is_none());
         assert!(r.outgoing(None).is_none());
         r.receive(&json!({"cursors": [entry(1, "sheet:0", at(0, 0, 0, 0))]}));
         assert!(r.list.is_empty(), "the others' places are ignored too");
@@ -378,10 +459,74 @@ mod tests {
     fn an_open_without_the_option_clears_a_place_sent_before() {
         let mut r = Remote::default();
         r.opened(true);
-        r.outgoing(Some((0, rng(1, 1, 1, 1))));
+        r.outgoing(Some((0, rng(1, 1, 1, 1), None)));
         r.opened(false);
-        assert!(r.outgoing(Some((0, rng(1, 1, 1, 1)))).is_some_and(|m| m["region"].is_null()), "cleared once");
-        assert!(r.outgoing(Some((0, rng(1, 1, 1, 1)))).is_none());
+        assert!(r.outgoing(Some((0, rng(1, 1, 1, 1), None))).is_some_and(|m| m["region"].is_null()), "cleared once");
+        assert!(r.outgoing(Some((0, rng(1, 1, 1, 1), None))).is_none());
+    }
+
+    /// A JSON value's length as the server measures it (`JSON.stringify(pos).length`: UTF-16 units).
+    fn units(v: &Value) -> usize {
+        v.to_string().encode_utf16().count()
+    }
+
+    #[test]
+    fn what_is_typed_rides_with_the_place_and_goes_out_on_each_change() {
+        let mut r = Remote::default();
+        r.opened(true);
+        let cell = rng(16, 3, 19, 3);
+        let m = r.outgoing(Some((0, cell, Some("가".into())))).expect("typing starts");
+        assert_eq!(m["pos"], json!({"r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가"}));
+        assert!(r.outgoing(Some((0, cell, Some("가".into())))).is_none(), "the same text isn't sent twice");
+        assert_eq!(r.outgoing(Some((0, cell, Some("가나".into())))).expect("a change")["pos"]["text"], "가나");
+        // Esc or Enter on the same cell: the place without the text, sent even though the range is the same.
+        let done = r.outgoing(Some((0, cell, None))).expect("the preview is cleared");
+        assert!(done["pos"].get("text").is_none());
+        assert!(r.outgoing(Some((0, cell, None))).is_none());
+        // An empty edit still says that the cell is being typed in.
+        assert_eq!(r.outgoing(Some((0, cell, Some(String::new())))).expect("typing")["pos"]["text"], "");
+    }
+
+    #[test]
+    fn nothing_typed_goes_out_without_the_option() {
+        let mut r = Remote::default();
+        assert!(r.outgoing(Some((0, rng(0, 0, 0, 0), Some("x".into())))).is_none());
+    }
+
+    #[test]
+    fn the_typed_text_is_cut_to_what_the_server_takes() {
+        // The server drops a place whose `pos` is longer than 1024 units, and with it the whole update.
+        for long in ["가".repeat(5000), "\"\\".repeat(3000), "😀".repeat(3000), format!("{}\n", "a".repeat(9)).repeat(500)] {
+            let t = typing_text(&long);
+            assert!(long.starts_with(&t), "cut at a char boundary from the start");
+            let mut r = Remote::default();
+            r.opened(true);
+            let m = r.outgoing(Some((0, rng(MAX_ROWS - 1, MAX_COLS - 1, MAX_ROWS - 1, MAX_COLS - 1), Some(t)))).unwrap();
+            assert!(units(&m["pos"]) <= 1000, "{} units", units(&m["pos"]));
+            assert!(units(&m["pos"]) >= 600, "not cut more than needed: {}", units(&m["pos"]));
+        }
+        // Control characters other than line breaks and tabs are left out; short text is kept whole.
+        assert_eq!(typing_text("a\u{0}b\nc\td\u{7f}"), "ab\nc\td");
+        assert_eq!(typing_text("=SUM(A1:A3)"), "=SUM(A1:A3)");
+    }
+
+    #[test]
+    fn the_typed_text_of_the_others_is_read_and_guarded() {
+        let mut pos = at(16, 3, 19, 3);
+        pos["text"] = json!("작성 중");
+        let got = parse(&json!({"cursors": [entry(1, "sheet:0", pos)]}));
+        assert_eq!(got[0].typing.as_deref(), Some("작성 중"));
+        assert_eq!(parse(&json!({"cursors": [entry(1, "sheet:0", at(0, 0, 0, 0))]}))[0].typing, None);
+        // Not a string: no preview, the place is still drawn.
+        let mut odd = at(0, 0, 0, 0);
+        odd["text"] = json!(5);
+        let got = parse(&json!({"cursors": [entry(1, "sheet:0", odd)]}));
+        assert_eq!((got.len(), got[0].typing.clone()), (1, None));
+        // Long or with control characters: cut and cleaned as when sent.
+        let mut big = at(0, 0, 0, 0);
+        big["text"] = json!(format!("a\u{1}{}", "가".repeat(5000)));
+        let t = parse(&json!({"cursors": [entry(1, "sheet:0", big)]}))[0].typing.clone().unwrap();
+        assert!(t.starts_with("a가") && t.chars().count() <= MAX_TYPING_UNITS);
     }
 
     #[test]

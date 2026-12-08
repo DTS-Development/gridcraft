@@ -732,33 +732,58 @@ impl SheetApp {
             entries.push(Entry { rev, base, own: c.get("own").and_then(Json::as_bool) == Some(true), ops });
         }
         let own = entries.iter().any(|e| e.own);
-        // My selection and the others' places move with the edits (as word's carets do): held by
-        // line ids. Mine first: the active cell, the anchor, then the areas.
+        // My selection, the cell I am editing and the others' places move with the edits (as
+        // word's carets do): held by line ids. Mine first: the active cell, the anchor, the areas,
+        // then the cell being edited.
         let mut places: Vec<_> = self.remote.list.iter().map(|c| (c.sheet, c.range)).collect();
+        let editing = self.editor.as_ref().map(|ed| (ed.sheet, RangeRef::cell(ed.cell)));
         let Some(d) = self.sync_doc_mut() else { return true };
         let (sel, sheet) = (d.selection.clone(), d.wb.active_sheet);
         let mine: Vec<_> = [RangeRef::cell(sel.active), RangeRef::cell(sel.anchor)].into_iter().chain(sel.ranges.iter().copied()).map(|r| (sheet, r)).collect();
         let n = mine.len();
-        places.splice(0..0, mine);
+        places.splice(0..0, mine.into_iter().chain(editing));
         let held = d.sync_hold_places(&places);
         self.set_send_cap();
         let Some(d) = self.sync_doc_mut() else { return true };
         let applied = d.sync_apply(&entries);
         if let Some(held) = held {
-            let mut now = d.sync_find_places(held).into_iter();
+            let mut now = d.sync_find_places_alive(held).into_iter();
             let mine: Vec<_> = now.by_ref().take(n).collect();
             // Unless the sheet went (the engine picks the one shown then).
             if let Some(mine) = mine.into_iter().collect::<Option<Vec<_>>>()
-                && mine.iter().all(|(i, _)| *i == d.wb.active_sheet)
+                && mine.iter().all(|(i, ..)| *i == d.wb.active_sheet)
             {
                 d.selection.active = mine[0].1.start;
                 d.selection.anchor = mine[1].1.start;
                 d.selection.ranges = mine[2..].iter().map(|p| p.1).collect();
             }
-            // (One whose sheet is gone is dropped until the parent sends the list again.)
+            if editing.is_some() {
+                match now.next().flatten() {
+                    Some((sheet, range, true)) => {
+                        if let Some(ed) = self.editor.as_mut() {
+                            (ed.sheet, ed.cell) = (sheet, range.start);
+                        }
+                    }
+                    // Its row, column or sheet was deleted: the edit ends unwritten, as an
+                    // unconfirmed value there is dropped.
+                    _ => {
+                        self.cancel_edit();
+                        let lang = self.ui.language;
+                        self.toast = Some((
+                            lang.tr("Someone else deleted the cell you were editing; what you typed was not entered.").to_string(),
+                            crate::now_ms(),
+                        ));
+                    }
+                }
+            }
+            // (One whose sheet is gone is dropped until the parent sends the list again; what one
+            // types goes with its cell's row or column.)
             self.remote.list.retain_mut(|c| match now.next().flatten() {
-                Some((sheet, range)) => {
+                Some((sheet, range, alive)) => {
                     (c.sheet, c.range) = (sheet, range);
+                    if !alive {
+                        c.typing = None;
+                    }
                     true
                 }
                 None => false,
@@ -2098,6 +2123,7 @@ mod tests {
             view: false,
             sheet,
             range: gridcraft_engine::core::RangeRef::parse(r).unwrap(),
+            typing: None,
         };
         b.run("home.insertSheet", json!({})).unwrap();
         b.pump_sync();
@@ -2123,6 +2149,126 @@ mod tests {
         assert_eq!(places, ["0:C5:D6", "0:B8"]);
         // Mine too.
         assert_eq!(a.session.active().unwrap().selection.a1(), "E5");
+    }
+
+    /// The others' change on its way to `a`, as the host forwards it.
+    fn from_b(a: &mut SheetApp, b: &mut SheetApp, rev: u64, command: &str, params: Json) {
+        b.run(command, params).unwrap();
+        b.pump_sync();
+        let m = sent(b, "collab-changed").remove(0);
+        b.host_sync.inbox.push_back(apply(rev, &m, true));
+        b.pump_sync();
+        a.host_sync.inbox.push_back(apply(rev, &m, false));
+        a.pump_sync();
+    }
+
+    fn select(x: &mut SheetApp, cell: &str) {
+        x.session.active_mut().unwrap().selection = gridcraft_engine::selection::Selection::at(CellRef::parse(cell).unwrap());
+    }
+
+    /// Editing a merged cell (selected at D20 of D17:D20, as in the issue) sends the whole merge
+    /// with what is typed, on each change; Esc and Enter send the place without it. The text is
+    /// not an edit: only Enter sends one.
+    #[test]
+    fn what_i_type_goes_with_my_place_over_the_whole_merge() {
+        let mut a = joined(1000);
+        a.remote.opened(true);
+        a.run("home.mergeCells", json!({ "range": "D17:D20" })).unwrap();
+        a.pump_sync();
+        let m = sent(&mut a, "collab-changed").remove(0);
+        a.host_sync.inbox.push_back(apply(1, &m, true));
+        a.pump_sync();
+        select(&mut a, "D20");
+        a.cursor_message();
+        a.host_sync.outbox.clear();
+        a.begin_edit(Some("가".into()), false);
+        let m = a.cursor_message().expect("typing is sent");
+        assert_eq!(m["pos"], json!({ "r1": 16, "c1": 3, "r2": 19, "c2": 3, "text": "가" }));
+        assert!(a.cursor_message().is_none());
+        a.editor.as_mut().unwrap().text.push('나');
+        assert_eq!(a.cursor_message().expect("a change")["pos"]["text"], "가나");
+        a.pump_sync();
+        assert!(sent(&mut a, "collab-changed").is_empty(), "what is typed is no edit");
+        a.cancel_edit();
+        let m = a.cursor_message().expect("Esc clears it");
+        assert!(m["pos"].get("text").is_none());
+        a.begin_edit(Some("x".into()), false);
+        assert!(a.cursor_message().is_some());
+        assert!(a.commit_edit(0, 0, false, false));
+        a.pump_sync();
+        assert_eq!(sent(&mut a, "collab-changed").len(), 1, "Enter sends the edit");
+        let m = a.cursor_message().expect("Enter clears it");
+        assert!(m["pos"].get("text").is_none());
+    }
+
+    /// Opened without `cursors`: nothing typed is sent.
+    #[test]
+    fn nothing_typed_is_sent_without_cursors() {
+        let mut a = joined(1000);
+        a.begin_edit(Some("x".into()), false);
+        assert!(a.cursor_message().is_none());
+    }
+
+    fn typing_at(r: &str, text: &str) -> crate::remote_cursors::RemoteCursor {
+        crate::remote_cursors::RemoteCursor {
+            conn: 7,
+            name: "Kim".into(),
+            color: [1, 2, 3],
+            view: false,
+            sheet: 0,
+            range: gridcraft_engine::core::RangeRef::parse(r).unwrap(),
+            typing: Some(text.into()),
+        }
+    }
+
+    /// The other's preview moves with the rows put in above it, and is dropped (the place stays)
+    /// when its row is deleted: the cell it was for is gone.
+    #[test]
+    fn the_others_preview_follows_line_edits_and_goes_with_its_row() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        a.remote.opened(true);
+        a.remote.list = vec![typing_at("B3", "x")];
+        from_b(&mut a, &mut b, 1, "home.insertRows", json!({ "rows": "1:2" }));
+        assert_eq!(a.remote.list[0].range.a1(), "B5");
+        assert_eq!(a.remote.list[0].typing.as_deref(), Some("x"));
+        from_b(&mut a, &mut b, 2, "home.deleteRows", json!({ "rows": "5:5" }));
+        assert_eq!(a.remote.list.len(), 1, "the place stays");
+        assert_eq!(a.remote.list[0].typing, None, "its preview goes");
+        // A row deleted elsewhere leaves it.
+        a.remote.list = vec![typing_at("B3", "x")];
+        from_b(&mut a, &mut b, 3, "home.deleteRows", json!({ "rows": "9:9" }));
+        assert_eq!(a.remote.list[0].typing.as_deref(), Some("x"));
+    }
+
+    /// My edit moves with the rows the others put in above it (the place sent and the cell the text
+    /// goes to on Enter both follow); when its row is deleted the edit ends without writing, as an
+    /// unconfirmed value in a deleted row does, and a notice says so.
+    #[test]
+    fn my_edit_follows_line_edits_and_ends_with_its_row() {
+        let mut a = joined(1000);
+        let mut b = joined(100_000);
+        a.remote.opened(true);
+        select(&mut a, "B3");
+        a.begin_edit(Some("x".into()), false);
+        a.cursor_message();
+        from_b(&mut a, &mut b, 1, "home.insertRows", json!({ "rows": "1:2" }));
+        assert_eq!(a.editor.as_ref().map(|e| e.cell), CellRef::parse("B5"));
+        let m = a.cursor_message().expect("the moved place is sent");
+        assert_eq!((m["pos"]["r1"].as_u64(), m["pos"]["text"].as_str()), (Some(4), Some("x")));
+        assert!(a.commit_edit(0, 0, false, false));
+        a.pump_sync();
+        assert_eq!(shown(&a, "B5"), "x");
+        assert_eq!(shown(&a, "B3"), "");
+        // Deleted under it: the edit ends, nothing is written.
+        select(&mut a, "C3");
+        a.begin_edit(Some("y".into()), false);
+        a.toast = None;
+        from_b(&mut a, &mut b, 2, "home.deleteRows", json!({ "rows": "3:3" }));
+        assert!(a.editor.is_none(), "the edit ended");
+        assert!(a.toast.is_some(), "a notice says why");
+        assert_eq!(shown(&a, "C3"), "");
+        assert!(a.cursor_message().is_some_and(|m| m["pos"].get("text").is_none()));
     }
 
     /// Undo takes back my edit and sends that like any edit; the others' edits stay.
