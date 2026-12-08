@@ -2473,7 +2473,7 @@ pub(crate) fn apply_to_doc(
                     let ks = sync_obj::keys_for(keys, *s, *kind, items.len()).clone();
                     let cur: Vec<(u64, Json)> = ks.into_iter().zip(items).collect();
                     let shift = |it: &Json| {
-                        if held > 0 && kind.at_keyed() {
+                        if held > 0 && kind.cell_bound() {
                             // A cell's own object stays with its cell when its line is one that stands.
                             return sync_obj::keep_at_item(it, *rows, *at, *count, holes);
                         }
@@ -2523,7 +2523,7 @@ pub(crate) fn apply_to_doc(
                 t.cells.clear();
                 recalc |= d.wb.sheets.get(si).is_some_and(|sh| !sh.tables.is_empty() || !sh.pivots.is_empty());
                 for (kind, mut kept) in left {
-                    if held > 0 && kind.at_keyed() {
+                    if held > 0 && kind.cell_bound() {
                         // The command drops the objects of the lines that stand; they are put back
                         // where their cells went (in the map's order, which the keys follow).
                         kept.sort_by_key(|(_, it)| sync_obj::at_cell(it));
@@ -3939,7 +3939,7 @@ impl DocState {
             // line the other side took) is gone here too, as it is in the confirmed model.
             for si in 0..self.wb.sheets.len() {
                 let s = self.wb.sheets[si].sync_id;
-                for kind in sync_obj::ALL.into_iter().filter(|k| k.at_keyed()) {
+                for kind in sync_obj::ALL.into_iter().filter(|k| k.cell_bound()) {
                     // Only a sheet whose local keys were ever edited can hold such an object.
                     let Some(lk) = st.keys.get(&(s, kind)) else { continue };
                     // The confirmed keys (none listed: the initial ones of the confirmed list).

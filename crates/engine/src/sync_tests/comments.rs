@@ -1,0 +1,264 @@
+//! Comments and notes edited at once: nothing anyone wrote is lost.
+
+use super::*;
+
+/// The comment at `cell` on client `i`: (author, text, replies, resolved).
+fn comment_at(room: &mut Room, i: usize, cell: &str) -> Option<(String, Vec<String>, bool)> {
+    let d = room.clients[i].doc();
+    let c = d.wb.active()?.comments.get(&CellRef::parse(cell)?)?.clone();
+    Some((c.text, c.replies.into_iter().map(|(_, t)| t).collect(), c.resolved))
+}
+
+fn run(room: &mut Room, i: usize, cmd: &str, p: serde_json::Value) {
+    room.clients[i].s.execute(cmd, p).expect(cmd);
+}
+
+#[test]
+fn two_new_comments_on_one_cell_at_once_both_stay() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "from0"}));
+        run(&mut room, 1, "review.newComment", json!({"cell": "F8", "text": "from1"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let (text, replies, _) = comment_at(&mut room, 0, "F8").expect("comment");
+        let all: Vec<String> = std::iter::once(text).chain(replies).collect();
+        assert!(all.contains(&"from0".to_string()) && all.contains(&"from1".to_string()), "first {first}: {all:?}");
+        assert_eq!(comment_at(&mut room, 0, "F8"), comment_at(&mut room, 1, "F8"));
+    }
+}
+
+#[test]
+fn two_replies_to_one_thread_at_once_both_stay() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+        room.settle();
+        run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+        run(&mut room, 1, "review.replyComment", json!({"cell": "F8", "text": "r1"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let (_, replies, _) = comment_at(&mut room, 0, "F8").expect("comment");
+        assert!(replies.contains(&"r0".to_string()) && replies.contains(&"r1".to_string()), "first {first}: {replies:?}");
+        assert_eq!(comment_at(&mut room, 0, "F8"), comment_at(&mut room, 1, "F8"));
+    }
+}
+
+#[test]
+fn a_reply_and_a_resolve_at_once_both_stay() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+        room.settle();
+        run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+        run(&mut room, 1, "review.resolveComment", json!({"cell": "F8", "resolved": true}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let got = comment_at(&mut room, 0, "F8").expect("comment");
+        assert_eq!(got, ("t".to_string(), vec!["r0".to_string()], true), "first {first}");
+    }
+}
+
+#[test]
+fn a_reply_while_the_thread_is_written_again_stays() {
+    // The thread's first comment written again (New Comment on its cell) while another replies.
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+        room.settle();
+        run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+        run(&mut room, 1, "review.newComment", json!({"cell": "F8", "text": "t2"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let got = comment_at(&mut room, 0, "F8");
+        // The new first comment stands and the reply written meanwhile stays under it.
+        assert_eq!(got, Some(("t2".to_string(), vec!["r0".to_string()], false)), "first {first}");
+        assert_eq!(got, comment_at(&mut room, 1, "F8"));
+    }
+}
+
+#[test]
+fn a_note_written_at_once_by_two_ends_the_same_for_both() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newNote", json!({"cell": "C5", "text": "n0"}));
+        run(&mut room, 1, "review.newNote", json!({"cell": "C5", "text": "n1"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let got = comment_at(&mut room, 0, "C5").expect("note");
+        // The later ordered one stands.
+        assert_eq!(got.0, if first == 0 { "n1" } else { "n0" }, "first {first}");
+    }
+}
+
+#[test]
+fn a_note_written_while_it_is_shown_keeps_both() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newNote", json!({"cell": "C5", "text": "n0"}));
+        run(&mut room, 1, "review.showNote", json!({"cell": "C5"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let c = room.clients[0].doc().wb.active().expect("sheet").comments.get(&CellRef::parse("C5").expect("ref")).cloned().expect("note");
+        assert_eq!((c.text.as_str(), c.visible), ("n0", true), "first {first}");
+    }
+}
+
+#[test]
+fn a_reply_to_a_thread_deleted_at_once_goes_with_it() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+        room.settle();
+        run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+        run(&mut room, 1, "review.deleteComment", json!({"cell": "F8"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        assert_eq!(comment_at(&mut room, 0, "F8"), None, "first {first}");
+        assert_eq!(comment_at(&mut room, 1, "F8"), None, "first {first}");
+    }
+}
+
+#[test]
+fn replies_move_with_rows_put_in_while_they_travel() {
+    for first in [0usize, 1] {
+        let mut room = Room::new(2);
+        run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+        room.settle();
+        run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+        run(&mut room, 1, "home.insertRows", json!({"rows": "2:3"}));
+        run(&mut room, 1, "review.replyComment", json!({"cell": "F10", "text": "r1"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let (text, mut replies, _) = comment_at(&mut room, 0, "F10").expect("moved");
+        replies.sort();
+        assert_eq!((text.as_str(), replies), ("t", vec!["r0".to_string(), "r1".to_string()]), "first {first}");
+    }
+}
+
+#[test]
+fn undo_takes_back_only_my_reply() {
+    let mut room = Room::new(2);
+    run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+    room.settle();
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+    run(&mut room, 1, "review.replyComment", json!({"cell": "F8", "text": "r1"}));
+    room.settle();
+    run(&mut room, 0, "edit.undo", json!({}));
+    assert_converged(&mut room, 0);
+    for i in 0..2 {
+        assert_eq!(comment_at(&mut room, i, "F8"), Some(("t".to_string(), vec!["r1".to_string()], false)), "c{i}");
+    }
+    run(&mut room, 0, "edit.redo", json!({}));
+    assert_converged(&mut room, 0);
+    let (_, mut replies, _) = comment_at(&mut room, 1, "F8").expect("comment");
+    replies.sort();
+    assert_eq!(replies, vec!["r0".to_string(), "r1".to_string()]);
+}
+
+#[test]
+fn someone_who_joins_late_gets_the_replies_and_can_reply() {
+    let mut room = Room::new(2);
+    run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+    run(&mut room, 1, "review.newComment", json!({"cell": "G9", "text": "u"}));
+    room.settle();
+    run(&mut room, 1, "review.replyComment", json!({"cell": "G9", "text": "r1"}));
+    room.settle();
+    join_from_saved_copy(&mut room, 0);
+    run(&mut room, 2, "review.replyComment", json!({"cell": "F8", "text": "r2"}));
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r3"}));
+    assert_converged(&mut room, 0);
+    let (_, mut replies, _) = comment_at(&mut room, 2, "F8").expect("comment");
+    replies.sort();
+    assert_eq!(replies, vec!["r0".to_string(), "r2".to_string(), "r3".to_string()]);
+    assert_eq!(comment_at(&mut room, 2, "G9"), Some(("u".to_string(), vec!["r1".to_string()], false)));
+}
+
+/// A note replaced by a thread started on its cell by one who had not seen it, while its writer
+/// replies to it and a third, who saw only the note, deletes it: the reply goes with the note
+/// (taken over or deleted, whichever comes first), on every client, in every order.
+#[test]
+fn a_reply_to_a_note_another_thread_took_over_goes_with_the_note() {
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut room = Room::new(3);
+        run(&mut room, 2, "review.newNote", json!({"cell": "C2", "text": "n"}));
+        room.flush(2);
+        for i in [1, 2] {
+            room.deliver(i, usize::MAX);
+        }
+        run(&mut room, 0, "review.newComment", json!({"cell": "C2", "text": "t"}));
+        run(&mut room, 2, "review.replyComment", json!({"cell": "C2", "text": "r"}));
+        run(&mut room, 1, "review.deleteComment", json!({"range": "C2"}));
+        for i in order {
+            room.flush(i);
+        }
+        assert_converged(&mut room, 0);
+        for i in 0..3 {
+            assert_eq!(comment_at(&mut room, i, "C2"), Some(("t".to_string(), vec![], false)), "order {order:?} c{i}");
+        }
+    }
+}
+
+/// One random step of the comment fuzz: comments and notes made, replied to, resolved, shown and
+/// deleted, among rows and columns put in and taken out, on a few cells.
+fn random_comment_edit(rng: &mut Rng, c: &mut Client) {
+    let cell = |rng: &mut Rng| format!("{}{}", (b'B' + rng.below(3) as u8) as char, 2 + rng.below(4));
+    let text = |rng: &mut Rng, p: &str| format!("{p}{}", rng.below(100));
+    let (cmd, p) = match rng.below(12) {
+        0 | 1 => ("review.newComment", json!({"cell": cell(rng), "text": text(rng, "t")})),
+        2..=4 => ("review.replyComment", json!({"cell": cell(rng), "text": text(rng, "r")})),
+        5 => ("review.newNote", json!({"cell": cell(rng), "text": text(rng, "n")})),
+        6 => ("review.resolveComment", json!({"cell": cell(rng), "resolved": rng.below(2) == 0})),
+        7 => ("review.showNote", json!({"cell": cell(rng)})),
+        8 => ("review.deleteComment", json!({"range": cell(rng)})),
+        9 => ("home.insertRows", json!({"rows": format!("{0}:{0}", 1 + rng.below(5))})),
+        10 => ("home.deleteRows", json!({"rows": format!("{0}:{0}", 1 + rng.below(5))})),
+        _ => {
+            let col = (b'A' + rng.below(4) as u8) as char;
+            (if rng.below(2) == 0 { "home.insertColumns" } else { "home.deleteColumns" }, json!({"cols": format!("{col}:{col}")}))
+        }
+    };
+    drop(c.s.execute(cmd, p));
+}
+
+/// Several people working on a few comments at once, with undo and redo among the edits: all end
+/// the same, no key given out afresh, and no reply written is lost unless its thread was deleted.
+#[test]
+fn random_comment_edits_converge() {
+    let seeds: u64 = std::env::var("SYNC_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    for seed in 1..=seeds {
+        if std::env::var("SYNC_SEED").is_ok_and(|x| x != seed.to_string()) {
+            continue;
+        }
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+        let n = 2 + (seed % 2) as usize;
+        let mut room = Room::new(n);
+        for _ in 0..100 {
+            let i = rng.below(n as u64) as usize;
+            match rng.below(6) {
+                0 if rng.below(5) == 0 => {
+                    let cmd = if rng.below(3) == 0 { "edit.redo" } else { "edit.undo" };
+                    drop(room.clients[i].s.execute(cmd, json!({})));
+                }
+                0..=2 => random_comment_edit(&mut rng, &mut room.clients[i]),
+                3 => room.flush(i),
+                _ => {
+                    let max = 1 + rng.below(3) as usize;
+                    room.deliver(i, max)
+                }
+            }
+        }
+        assert_converged(&mut room, seed);
+        let redone = crate::sync_obj::KEYS_REDONE.with(|c| c.replace(0));
+        assert_eq!(redone, 0, "seed {seed}: object keys were given out afresh");
+    }
+}

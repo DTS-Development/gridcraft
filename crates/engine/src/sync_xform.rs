@@ -96,6 +96,16 @@ impl Transform for Op {
     }
 }
 
+/// On a thread put on a cell, transformed past a later thread put on it at once: the key of that
+/// later thread, which steps down under this one (its replies come along).
+pub const JOINS: &str = "joins";
+
+/// Two new threaded comments (not notes).
+fn both_threads(kind: ObjKind, a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let threaded = |x: &serde_json::Value| x.get("threaded").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    kind == ObjKind::Comment && threaded(a) && threaded(b)
+}
+
 /// `x` after `by`. `x_later`: `x` is ordered after `by` (decides a tie of two inserts at one index).
 fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
     if let (
@@ -108,6 +118,23 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             .map(|(item, props, ends)| Op::Obj { s: *s, kind: ObjKind::Table, key: *key, edit: ObjEdit::Put { item, props: Some(props), ends, sizes: Vec::new() } })
             .into_iter()
             .collect();
+    }
+    // Two threads started on one cell at once: the later joins the earlier as a reply (a cell has
+    // one thread, as in Excel). Made here, so that what comes after (the earlier one turned into a
+    // note, or deleted) meets a reply on every client (see [`sync_obj::apply`] for the client whose
+    // thread it was).
+    if x_later
+        && let (Op::Obj { s, kind: ObjKind::Comment, key, edit: ObjEdit::Put { item, props: None, .. } }, Op::Obj { s: s2, kind: ObjKind::Comment, key: key2, edit: ObjEdit::Put { item: other, props: None, .. } }) = (x, by)
+        && s == s2
+        && key != key2
+        && item.get("at") == other.get("at")
+        && both_threads(ObjKind::Comment, item, other)
+    {
+        let mut reply = serde_json::json!({"at": item["at"].clone(), "author": item["author"].clone(), "text": item["text"].clone(), "t": *key2});
+        if let Some(d) = item.get("date") {
+            reply["date"] = d.clone();
+        }
+        return vec![Op::Obj { s: *s, kind: ObjKind::Reply, key: *key, edit: ObjEdit::Put { item: reply, props: None, ends: Vec::new(), sizes: Vec::new() } }];
     }
     // Two writes of one register: the one ordered last wins, the other is not applied at all.
     if !x_later {
@@ -135,11 +162,23 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                     }
                 };
             }
-            // A note or link put on one cell twice: the later one stays.
+            // Two threads put on one cell: the earlier stays, and the later steps down under it
+            // as its first reply (the later turns into a reply op, see `over`'s first rule): what
+            // comes on to the later one's replies follows it ([`JOINS`]).
+            (
+                Op::Obj { s, kind: ObjKind::Comment, key, edit: ObjEdit::Put { item, props: None, ends, sizes } },
+                Op::Obj { s: s2, kind: ObjKind::Comment, key: key2, edit: ObjEdit::Put { item: other, props: None, .. } },
+            ) if s == s2 && key != key2 && item.get("at") == other.get("at") && both_threads(ObjKind::Comment, item, other) => {
+                let mut item = item.clone();
+                item[JOINS] = serde_json::Value::from(*key2);
+                return vec![Op::Obj { s: *s, kind: ObjKind::Comment, key: *key, edit: ObjEdit::Put { item, props: None, ends: ends.clone(), sizes: sizes.clone() } }];
+            }
+            // A note or link put on one cell twice: the later one stays. (Two threads put on one
+            // cell both stay: see above.)
             (
                 Op::Obj { s, kind, edit: ObjEdit::Put { item, props: None, .. }, .. },
                 Op::Obj { s: s2, kind: k2, edit: ObjEdit::Put { item: other, props: None, .. }, .. },
-            ) if s == s2 && kind == k2 && kind.at_keyed() && item.get("at") == other.get("at") => return vec![],
+            ) if s == s2 && kind == k2 && kind.at_keyed() && item.get("at") == other.get("at") && !both_threads(*kind, item, other) => return vec![],
             (Op::Cells { s, items }, Op::Cells { s: s2, items: other }) if s == s2 => {
                 let taken: HashSet<(u32, u32)> = other.iter().map(|(r, c, _)| (*r, *c)).collect();
                 let keep: Vec<_> = items.iter().filter(|(r, c, _)| !taken.contains(&(*r, *c))).cloned().collect();
@@ -189,6 +228,29 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
         && matches!(x, Op::Cells { .. } | Op::Name { .. })
     {
         return vec![rename_table_in(x, old, new)];
+    }
+    // A new comment put on a reply's cell: one the reply's thread steps down under (see
+    // [`JOINS`]) takes the reply on; one that takes the cell from the reply's thread or note drops
+    // it, as a delete of that one would.
+    if let (Op::Obj { s, kind: ObjKind::Reply, key, edit: ObjEdit::Put { item, props: None, ends, sizes } }, Op::Obj { s: s2, kind: ObjKind::Comment, key: head, edit: ObjEdit::Put { item: other, props: None, .. } }) = (x, by)
+        && s == s2
+        && item.get("at") == other.get("at")
+        && let Some(t) = sync_obj::reply_thread(item)
+        && t != *head
+    {
+        if other.get(JOINS).and_then(serde_json::Value::as_u64) != Some(t) {
+            return vec![];
+        }
+        let mut item = item.clone();
+        item["t"] = serde_json::Value::from(*head);
+        return vec![Op::Obj { s: *s, kind: ObjKind::Reply, key: *key, edit: ObjEdit::Put { item, props: None, ends: ends.clone(), sizes: sizes.clone() } }];
+    }
+    // A reply to a thread another op has deleted goes with the thread (the delete wins).
+    if let (Op::Obj { s, kind: ObjKind::Reply, edit: ObjEdit::Put { item, props: None, .. }, .. }, Op::Obj { s: s2, kind: ObjKind::Comment, key, edit: ObjEdit::Del }) = (x, by)
+        && s == s2
+        && sync_obj::reply_thread(item) == Some(*key)
+    {
+        return vec![];
     }
     // A change to an object another op has removed is gone with it.
     if let (Op::Obj { s, kind, key, edit: ObjEdit::Put { props: Some(_), .. } }, Op::Obj { s: s2, kind: k2, key: key2, edit: ObjEdit::Del }) = (x, by)
@@ -488,7 +550,7 @@ fn over_lines(x: &Op, s: SheetId, rows: bool, at: u32, count: u32, insert: bool,
             let mut item = item.clone();
             let keep = Edit::DeleteKeep { axis: if rows { Axis::Rows } else { Axis::Cols }, at, count, keep: holes.to_vec() };
             sync_obj::adjust_texts_by(*kind, &mut item, *xs, s, &keep);
-            if *xs == s && kind.at_keyed() {
+            if *xs == s && kind.cell_bound() {
                 // A cell's own object stays with its cell when its line is one that stands.
                 match sync_obj::keep_at_item(&item, rows, at, count, holes) {
                     Some(moved) => item = moved,
