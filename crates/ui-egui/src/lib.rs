@@ -1143,7 +1143,10 @@ impl SheetApp {
         }
         let place = d.map(|d| match &self.editor {
             Some(ed) => {
-                let range = d.wb.sheet(ed.sheet).and_then(|sh| sh.merge_at(ed.cell)).unwrap_or(RangeRef::cell(ed.cell));
+                let range = match d.wb.sheets.get(ed.sheet) {
+                    Some(sh) => self.remote.edited_range((d.uid, d.revision, ed.sheet, std::sync::Arc::as_ptr(sh) as usize), sh, ed.cell),
+                    None => RangeRef::cell(ed.cell),
+                };
                 (ed.sheet, range, Some(ed.text.as_str()))
             }
             None => (d.wb.active_sheet, d.selection.current(), None),

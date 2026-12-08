@@ -182,7 +182,14 @@ pub struct Remote {
     pub line_rev: u64,
     /// The others' ranges grown to the merges, for drawing (see [`Remote::grown`]).
     grown: std::cell::RefCell<Grown>,
+    /// The cell being edited grown to its merge, and what it was worked out for (see
+    /// [`Remote::edited_range`]).
+    edited: Option<(EditedKey, CellRef, RangeRef)>,
 }
+
+/// What the edited cell's merge is worked out for: the document (`uid`), its `revision`, the
+/// sheet's index and the sheet itself (its `Arc`'s address), as the page cache keys it.
+pub type EditedKey = (u64, u64, usize, usize);
 
 /// The others' ranges on sheet `si` (in list order) grown to the merged cells they touch, and
 /// what they were grown from: kept while the list and the sheet's merges stay as they are, so a
@@ -197,7 +204,7 @@ struct Grown {
 
 impl Default for Remote {
     fn default() -> Self {
-        Self { enabled: false, list: vec![], last: Some(None), line_rev: 0, grown: Default::default() }
+        Self { enabled: false, list: vec![], last: Some(None), line_rev: 0, grown: Default::default(), edited: None }
     }
 }
 
@@ -288,6 +295,19 @@ impl Remote {
             *self.grown.borrow_mut() = Grown { si, merges: sh.merges.clone(), from, to };
         }
         std::cell::Ref::map(self.grown.borrow(), |g| &g.to[..])
+    }
+
+    /// The cell being edited on `sh`, a merged cell whole: worked out again only when the cell or
+    /// `key` changed (an edit or a move of the workbook changes the revision), not every frame.
+    pub fn edited_range(&mut self, key: EditedKey, sh: &Sheet, cell: CellRef) -> RangeRef {
+        match self.edited {
+            Some((k, c, r)) if k == key && c == cell => r,
+            _ => {
+                let r = sh.merge_at(cell).unwrap_or(RangeRef::cell(cell));
+                self.edited = Some((key, cell, r));
+                r
+            }
+        }
     }
 
     /// The people who have sheet `i` open (for its tab).
@@ -699,6 +719,21 @@ mod tests {
         r.list[0].range = rng(5, 5, 5, 5);
         assert_eq!(&*r.grown(&sh, 0), [rng(5, 5, 5, 5), rng(5, 5, 5, 5)], "a place moved");
         assert_eq!(&*r.grown(&sh, 1), [rng(0, 0, 1, 1)], "another sheet");
+    }
+
+    #[test]
+    fn the_edited_cells_merge_is_worked_out_again_only_for_another_cell_or_key() {
+        let mut sh = Sheet::new("S");
+        sh.merges = vec![rng(1, 1, 2, 3)];
+        let mut r = Remote::default();
+        let c = CellRef::new(2, 2);
+        assert_eq!(r.edited_range((1, 1, 0, 9), &sh, c), rng(1, 1, 2, 3));
+        // The same key: what was worked out is kept (the merges are not gone through again).
+        sh.merges.clear();
+        assert_eq!(r.edited_range((1, 1, 0, 9), &sh, c), rng(1, 1, 2, 3), "kept");
+        assert_eq!(r.edited_range((1, 2, 0, 9), &sh, c), RangeRef::cell(c), "a new revision");
+        sh.merges = vec![rng(0, 0, 0, 1)];
+        assert_eq!(r.edited_range((1, 2, 0, 9), &sh, CellRef::new(0, 1)), rng(0, 0, 0, 1), "another cell");
     }
 
     #[test]
