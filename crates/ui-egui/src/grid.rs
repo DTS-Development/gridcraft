@@ -810,7 +810,7 @@ fn paint_panes(
         let p = painter.with_clip_rect(*clip);
         paint_quadrant(&p, geo, wb, si, sh, *rows, *cols, cf, t);
         paint_selection(&p, geo, sh, sel, outline, t, app, *rows, *cols);
-        crate::remote_cursors::paint(&p, geo, wb, sh, si, &app.remote.list, *rows, *cols, app.ui.language.tr("typing"));
+        crate::remote_cursors::paint(&p, geo, wb, sh, si, &app.remote, *rows, *cols, app.ui.language.tr("typing"));
     }
     // Freeze lines.
     if geo.fr > 0 {

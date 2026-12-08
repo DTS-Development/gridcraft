@@ -168,11 +168,24 @@ pub struct Remote {
     pub list: Vec<RemoteCursor>,
     /// What the parent last heard: `Some(None)` = nothing (cleared), `None` = not known (a new open).
     last: Option<Option<Place>>,
+    /// The others' ranges grown to the merges, for drawing (see [`Remote::grown`]).
+    grown: std::cell::RefCell<Grown>,
+}
+
+/// The others' ranges on sheet `si` (in list order) grown to the merged cells they touch, and
+/// what they were grown from: kept while the list and the sheet's merges stay as they are, so a
+/// sheet of thousands of merges is not gone through for every person in every pane every frame.
+#[derive(Clone, Debug, Default)]
+struct Grown {
+    si: usize,
+    merges: Vec<RangeRef>,
+    from: Vec<RangeRef>,
+    to: Vec<RangeRef>,
 }
 
 impl Default for Remote {
     fn default() -> Self {
-        Self { enabled: false, list: vec![], last: Some(None) }
+        Self { enabled: false, list: vec![], last: Some(None), grown: Default::default() }
     }
 }
 
@@ -227,6 +240,21 @@ impl Remote {
         if self.enabled {
             self.last = None;
         }
+    }
+
+    /// The ranges of the people on sheet `si` (in list order) grown to the merged cells they touch,
+    /// made again only when the list or the sheet's merges changed.
+    fn grown(&self, sh: &Sheet, si: usize) -> std::cell::Ref<'_, [RangeRef]> {
+        let fresh = {
+            let g = self.grown.borrow();
+            g.si == si && g.merges == sh.merges && g.from.iter().copied().eq(self.on_sheet(si).map(|c| c.range))
+        };
+        if !fresh {
+            let from: Vec<RangeRef> = self.on_sheet(si).map(|c| c.range).collect();
+            let to = from.iter().map(|r| with_merges(sh, *r)).collect();
+            *self.grown.borrow_mut() = Grown { si, merges: sh.merges.clone(), from, to };
+        }
+        std::cell::Ref::map(self.grown.borrow(), |g| &g.to[..])
     }
 
     /// The people who have sheet `i` open (for its tab).
@@ -290,21 +318,11 @@ fn preview(p: &Painter, geo: &Geo, wb: &Workbook, sh: &Sheet, cell: CellRef, rec
 /// a name tag. A range is grown to the merged cells it touches. While someone types, what they
 /// type is drawn over the cell and the tag says `typing`. Ranges that are off screen are skipped.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint(
-    p: &Painter,
-    geo: &Geo,
-    wb: &Workbook,
-    sh: &Sheet,
-    si: usize,
-    all: &[RemoteCursor],
-    rows: (u32, u32),
-    cols: (u32, u32),
-    typing: &str,
-) {
+pub(crate) fn paint(p: &Painter, geo: &Geo, wb: &Workbook, sh: &Sheet, si: usize, remote: &Remote, rows: (u32, u32), cols: (u32, u32), typing: &str) {
+    let grown = remote.grown(sh, si);
     // Tags on the same first cell stack; how many each spot has so far.
     let mut stacked: Vec<(CellRef, usize)> = vec![];
-    for c in all.iter().filter(|c| c.sheet == si) {
-        let range = with_merges(sh, c.range);
+    for (c, &range) in remote.on_sheet(si).zip(grown.iter()) {
         if !range_in_pane(range, rows, cols) {
             continue;
         }
@@ -339,7 +357,7 @@ pub(crate) fn paint(
         if n < MAX_TAGS {
             tag(p, at, c, n, typing);
         } else if n == MAX_TAGS {
-            let extra = all.iter().filter(|o| o.sheet == si && with_merges(sh, o.range).start == range.start).count().saturating_sub(MAX_TAGS);
+            let extra = grown.iter().filter(|g| g.start == range.start).count().saturating_sub(MAX_TAGS);
             p.text(pos2(at.x, at.y - 18.0 * MAX_TAGS as f32), Align2::LEFT_BOTTOM, format!("+{extra}"), theme::ui_font(11.0), Color32::GRAY);
         }
     }
@@ -588,6 +606,26 @@ mod tests {
         assert_eq!((got[0].name.as_str(), got[0].typing.as_deref()), ("evilnimda", Some("abcd\n")));
         // Letters, Hangul and emoji stay.
         assert_eq!(typing_text("가a😀"), "가a😀");
+    }
+
+    #[test]
+    fn the_ranges_grown_to_merges_are_made_again_only_when_something_changed() {
+        let mut sh = Sheet::new("S");
+        sh.merges = vec![rng(0, 0, 1, 1), rng(1, 1, 3, 1)];
+        let mut r = Remote::default();
+        r.opened(true);
+        r.receive(
+            &json!({"cursors": [entry(1, "sheet:0", at(0, 0, 0, 0)), entry(2, "sheet:1", at(0, 0, 0, 0)), entry(3, "sheet:0", at(5, 5, 5, 5))]}),
+        );
+        // A1 grows to A1:B2, which touches B2:B4: A1:B4. Only sheet 0's people, in list order.
+        assert_eq!(&*r.grown(&sh, 0), [rng(0, 0, 3, 1), rng(5, 5, 5, 5)]);
+        let made = r.grown.borrow().to.as_ptr();
+        assert_eq!(r.grown(&sh, 0).as_ptr(), made, "kept while nothing changed");
+        sh.merges.pop();
+        assert_eq!(&*r.grown(&sh, 0), [rng(0, 0, 1, 1), rng(5, 5, 5, 5)], "a merge went");
+        r.list[0].range = rng(5, 5, 5, 5);
+        assert_eq!(&*r.grown(&sh, 0), [rng(5, 5, 5, 5), rng(5, 5, 5, 5)], "a place moved");
+        assert_eq!(&*r.grown(&sh, 1), [rng(0, 0, 1, 1)], "another sheet");
     }
 
     #[test]
