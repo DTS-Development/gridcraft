@@ -361,3 +361,43 @@ fn a_late_joiner_from_the_saved_copy_has_the_same_ids() {
         assert_eq!(names, [("Alpha", "3")], "c{i}");
     }
 }
+
+/// Comment ops in 0.15's shape (`{"at", "v": {author, text, replies, ...}}`: a new comment, a
+/// change of its whole `v`, one of a comment the document started with) ordered among 0.16 edits:
+/// every 0.16 editor takes them the same way, so the room stays in step (what they become is
+/// pinned below; 0.15 and 0.16 editors in one room are kept apart by the server).
+#[test]
+fn comment_ops_in_0_15_shape_are_taken_alike_everywhere() {
+    use crate::sync_obj::{ObjEdit, ObjKind, initial_key};
+    let mut room = Room::new(3);
+    run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+    room.settle();
+    let s = room.clients[0].doc().wb.sheets[0].sync_id;
+    let v = |text: &str, replies: serde_json::Value| json!({"author": "old", "text": text, "replies": replies, "threaded": true, "resolved": false, "visible": false});
+    let put = |key: u64, at: (u32, u32), v: serde_json::Value, props: Option<Vec<String>>| Op::Obj {
+        s,
+        kind: ObjKind::Comment,
+        key,
+        edit: ObjEdit::Put { item: json!({"at": {"row": at.0, "col": at.1}, "v": v}), props, ends: Vec::new(), sizes: Vec::new() },
+    };
+    let note = initial_key(s, ObjKind::Comment, 0);
+    let ops = vec![
+        put(9_000_001, (1, 6), v("x", json!([["a", "r"]])), None),
+        put(9_000_001, (1, 6), v("y", json!([["a", "r"], ["b", "s"]])), Some(vec!["v".into()])),
+        put(note, (4, 2), v("n2", json!([])), Some(vec!["v".into()])),
+    ];
+    let base = room.server.log.len() as u64;
+    room.server.log.push((usize::MAX, 0, base, ops));
+    // Edits of the 0.16 editors at the same time.
+    run(&mut room, 1, "review.replyComment", json!({"cell": "F8", "text": "r1"}));
+    run(&mut room, 2, "review.replyComment", json!({"cell": "C5", "text": "r2"}));
+    run(&mut room, 0, "home.insertRows", json!({"rows": "1:1"}));
+    assert_converged(&mut room, 0);
+    // Read as 0.16 items they carry no text or replies: the new one is an empty comment and the
+    // changes of `v` change nothing a 0.16 comment has. The others' edits stay.
+    for i in 0..3 {
+        let got: Vec<_> = ["G3", "C6", "F9"].iter().map(|c| comment_at(&mut room, i, c)).collect();
+        let want = [Some((String::new(), vec![], false)), Some(("n".into(), vec!["r2".into()], false)), Some(("t".into(), vec!["r1".into()], false))];
+        assert_eq!(got, want, "c{i}");
+    }
+}
