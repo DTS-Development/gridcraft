@@ -13,6 +13,7 @@
 //! cell with a "typing" tag. It is never an edit (no value, no recalculation, no undo); Enter sends
 //! the edit as usual and the place without the text, Esc only the place. The host sends the latest
 //! place at most every 100 ms and the server every 50 ms, so each keystroke needs no spacing here.
+//! A viewer (role `view`) cannot edit: text it sends is never drawn.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use gridcraft_engine::Selection;
@@ -54,12 +55,51 @@ pub struct RemoteCursor {
 /// This editor's place: the sheet's index, the range, and what is typed while a cell is edited.
 pub type Place = (usize, RangeRef, Option<String>);
 
-/// Typed text as it is sent: control characters other than line breaks and tabs left out, cut
-/// (at a character) so its JSON string is at most [`MAX_TYPING_UNITS`] UTF-16 units.
+/// A format character (Unicode `Cf`: direction marks and overrides, zero-width ones, and the
+/// like): drawn as nothing or as reordering the text around it, so names and typed text drop them.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// What of a name is drawn: no control or format characters.
+fn in_name(c: char) -> bool {
+    !c.is_control() && !is_format(c)
+}
+
+/// What of typed text is drawn: as a name, and line breaks and tabs.
+fn in_typing(c: char) -> bool {
+    in_name(c) || matches!(c, '\n' | '\t')
+}
+
+/// Typed text as it is sent: control and format characters other than line breaks and tabs left
+/// out, cut (at a character) so its JSON string is at most [`MAX_TYPING_UNITS`] UTF-16 units.
 pub fn typing_text(s: &str) -> String {
     let mut units = 2; // The quotes.
     s.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| in_typing(*c))
         .take_while(|c| {
             units += match c {
                 '"' | '\\' | '\n' | '\t' => 2,
@@ -106,14 +146,16 @@ pub fn parse(m: &Value) -> Vec<RemoteCursor> {
 fn parse_one(c: &Value) -> Option<RemoteCursor> {
     let (sheet, range) = parse_place(c.get("region")?.as_str()?, c.get("pos")?)?;
     let conn = c.get("conn")?.as_u64()?;
-    let name: String = c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| !ch.is_control()).take(MAX_NAME_CHARS).collect();
+    let name: String = c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| in_name(*ch)).take(MAX_NAME_CHARS).collect();
     let color = c.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or(FALLBACK);
     let view = c.get("role").and_then(Value::as_str) == Some("view");
+    // A viewer cannot edit, so text it sends is not drawn (it could look like a cell's value).
     let typing = c
         .get("pos")
         .and_then(|p| p.get("text"))
         .and_then(Value::as_str)
-        .map(|t| t.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).take(MAX_TYPING_UNITS).collect());
+        .filter(|_| !view)
+        .map(|t| t.chars().filter(|ch| in_typing(*ch)).take(MAX_TYPING_UNITS).collect());
     Some(RemoteCursor { conn, name, color, view, sheet, range, typing })
 }
 
@@ -527,6 +569,25 @@ mod tests {
         big["text"] = json!(format!("a\u{1}{}", "가".repeat(5000)));
         let t = parse(&json!({"cursors": [entry(1, "sheet:0", big)]}))[0].typing.clone().unwrap();
         assert!(t.starts_with("a가") && t.chars().count() <= MAX_TYPING_UNITS);
+    }
+
+    #[test]
+    fn a_viewer_draws_no_text_and_format_characters_are_left_out() {
+        let mut pos = at(5, 2, 5, 2);
+        pos["text"] = json!("₩0");
+        let mut v = entry(1, "sheet:0", pos.clone());
+        v["role"] = json!("view");
+        let got = parse(&json!({"cursors": [v, entry(2, "sheet:0", pos)]}));
+        assert_eq!((got[0].typing.as_deref(), got[1].typing.as_deref()), (None, Some("₩0")));
+        assert_eq!(got.len(), 2, "the viewer's place is still drawn");
+        let mut pos = at(0, 0, 0, 0);
+        pos["text"] = json!("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}\n");
+        let mut e = entry(1, "sheet:0", pos);
+        e["name"] = json!("\u{202E}evil\u{200F}nimda");
+        let got = parse(&json!({"cursors": [e]}));
+        assert_eq!((got[0].name.as_str(), got[0].typing.as_deref()), ("evilnimda", Some("abcd\n")));
+        // Letters, Hangul and emoji stay.
+        assert_eq!(typing_text("가a😀"), "가a😀");
     }
 
     #[test]
