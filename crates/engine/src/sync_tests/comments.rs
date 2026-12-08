@@ -447,6 +447,14 @@ fn a_copy_saved_by_0_15_without_reply_keys_opens_and_edits_along() {
         assert_eq!(comment_at(&mut room, i, "B10"), None, "c{i}");
     }
     join_from_saved_copy(&mut room, 1);
+    // The reply keys worked out from the 0.15 copy went into the meta saved since: a later joiner
+    // has everyone's.
+    let meta = |room: &mut Room, i: usize| room.clients[i].doc().sync_snapshot().expect("snapshot").1;
+    let first = meta(&mut room, 0);
+    assert!(first.contains("\"Reply\""), "{first}");
+    for i in 1..4 {
+        assert_eq!(meta(&mut room, i), first, "c{i}");
+    }
     run(&mut room, 3, "review.replyComment", json!({"cell": "F9", "text": "late"}));
     run(&mut room, 0, "home.deleteRows", json!({"rows": "1:1"}));
     assert_converged(&mut room, 0);
