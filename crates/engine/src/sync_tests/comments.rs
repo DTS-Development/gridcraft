@@ -310,3 +310,54 @@ fn comments_that_come_in_turn_no_list_into_json() {
     assert_converged(&mut room, 0);
     assert_eq!(comment_at(&mut room, 1, "H21"), Some(("t19".to_string(), vec!["r19".to_string()], false)));
 }
+
+/// Someone who opens the copy saved midway (the xlsx written, read back, and the meta) has the
+/// same ids as the others for what was made before: sheets, notes and threads, their replies
+/// (a note's too), merges and names. Its snapshot meta is the others', and the edits each makes to
+/// those objects afterwards land on the same ones everywhere.
+#[test]
+fn a_late_joiner_from_the_saved_copy_has_the_same_ids() {
+    let mut room = Room::new(2);
+    run(&mut room, 1, "home.insertSheet", json!({"before": 1}));
+    room.settle();
+    Arc::make_mut(&mut room.clients[1].doc().wb).active_sheet = 0;
+    run(&mut room, 0, "review.newComment", json!({"cell": "F8", "text": "t"}));
+    run(&mut room, 0, "review.replyComment", json!({"cell": "F8", "text": "r0"}));
+    run(&mut room, 1, "review.newNote", json!({"cell": "C2", "text": "n"}));
+    // A thread put on the note at once: it joins the note as a reply.
+    run(&mut room, 0, "review.newComment", json!({"cell": "C2", "text": "t2"}));
+    run(&mut room, 0, "home.mergeCells", json!({"range": "H2:I3"}));
+    run(&mut room, 1, "home.mergeCells", json!({"range": "A20:B21"}));
+    run(&mut room, 0, "formulas.defineName", json!({"name": "Zed", "refersTo": "=1"}));
+    run(&mut room, 1, "formulas.defineName", json!({"name": "Alpha", "refersTo": "=2"}));
+    room.settle();
+    run(&mut room, 1, "review.replyComment", json!({"cell": "F8", "text": "r1"}));
+    run(&mut room, 1, "review.replyComment", json!({"cell": "C2", "text": "nr"}));
+    room.settle();
+    assert_eq!(comment_at(&mut room, 0, "C2").map(|c| c.1.len()), Some(2), "a note with replies");
+    join_from_saved_copy(&mut room, 0);
+    let meta = |room: &mut Room, i: usize| room.clients[i].doc().sync_snapshot().expect("snapshot").1;
+    let (late, first) = (meta(&mut room, 2), meta(&mut room, 0));
+    assert_eq!(late, first, "the same ids for everything");
+    let shape = |room: &mut Room, i: usize| normalized(&room.clients[i].doc().sync_confirmed().expect("confirmed"));
+    let (late, first) = (shape(&mut room, 2), shape(&mut room, 0));
+    assert_eq!(late, first, "the saved copy is the confirmed workbook, the note's replies too");
+    assert_eq!(comment_at(&mut room, 2, "C2").map(|c| c.1.len()), Some(2));
+    // Each edits what was there before the third came.
+    run(&mut room, 2, "review.replyComment", json!({"cell": "F8", "text": "r2"}));
+    run(&mut room, 2, "home.unmergeCells", json!({"range": "H2:I3"}));
+    run(&mut room, 2, "formulas.defineName", json!({"name": "Alpha", "refersTo": "=3"}));
+    run(&mut room, 0, "review.deleteComment", json!({"range": "C2"}));
+    run(&mut room, 1, "review.resolveComment", json!({"cell": "F8", "resolved": true}));
+    run(&mut room, 1, "formulas.deleteName", json!({"name": "Zed"}));
+    run(&mut room, 0, "home.insertRows", json!({"rows": "1:1"}));
+    assert_converged(&mut room, 0);
+    for i in 0..3 {
+        assert_eq!(comment_at(&mut room, i, "F9"), Some(("t".into(), vec!["r0".into(), "r1".into(), "r2".into()], true)), "c{i}");
+        assert_eq!(comment_at(&mut room, i, "C3"), None);
+        let wb = &room.clients[i].doc().wb;
+        assert!(!wb.sheets[0].merges.iter().any(|m| m.a1() == "H3:I4") && wb.sheets[0].merges.iter().any(|m| m.a1() == "A21:B22"));
+        let names: Vec<_> = wb.names.iter().map(|n| (n.name.as_str(), n.formula.as_str())).collect();
+        assert_eq!(names, [("Alpha", "3")], "c{i}");
+    }
+}
