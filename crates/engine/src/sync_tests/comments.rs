@@ -292,3 +292,21 @@ fn random_comment_edits_converge() {
         assert_eq!(redone, 0, "seed {seed}: object keys were given out afresh");
     }
 }
+
+/// Comments and replies that come in are put on the model one by one: none turns the sheet's
+/// comments into JSON (a paste of many comments made that cost grow with their square).
+#[test]
+fn comments_that_come_in_turn_no_list_into_json() {
+    let mut room = Room::new(2);
+    for r in 0..20 {
+        run(&mut room, 0, "review.newComment", json!({"cell": format!("H{}", r + 2), "text": format!("t{r}")}));
+        run(&mut room, 0, "review.replyComment", json!({"cell": format!("H{}", r + 2), "text": format!("r{r}")}));
+    }
+    room.flush(0);
+    let made = || crate::sync_obj::ITEMS_MADE.with(|c| c.get());
+    let before = made();
+    room.deliver(1, usize::MAX);
+    assert_eq!(made() - before, 0, "the comments came in");
+    assert_converged(&mut room, 0);
+    assert_eq!(comment_at(&mut room, 1, "H21"), Some(("t19".to_string(), vec!["r19".to_string()], false)));
+}

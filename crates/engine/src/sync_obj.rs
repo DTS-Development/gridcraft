@@ -45,6 +45,11 @@ pub enum ObjKind {
     /// thread order): two people replying at once both keep their reply. Last in the
     /// list, so that the comment it hangs on is in place first and the tags of the kinds before
     /// it (see [`initial_key`]) stay as they were.
+    ///
+    /// A reply is only added or deleted: no command changes one in place. [`diff`] knows a reply
+    /// only by what it is, so a change would go as a delete and a new reply, which the others put
+    /// after the cell's replies, not where it was. A command that edits a reply needs a key match
+    /// for replies first.
     Reply,
 }
 
@@ -370,14 +375,62 @@ fn set_replies(sh: &mut Sheet, items: &[Json]) {
     }
 }
 
-/// Where a new reply on `cell` goes in the list of replies: after the ones on the cell, but before
-/// the ones of mine the server has not ordered yet (`own`): it was ordered before them.
-fn reply_place(items: &[Json], ks: &[u64], cell: gridcraft_core::CellRef, own: &std::collections::HashSet<u64>) -> usize {
-    let on = |i: usize| at_cell(&items[i]);
-    if let Some(i) = (0..items.len()).find(|i| on(*i) == Some(cell) && own.contains(&ks[*i])) {
-        return i;
+// Comments and replies are applied on the model itself, not on the lists of all of them as JSON:
+// an op costs one comment, not the whole sheet's (a paste of many comments came to many lists).
+// What one op does is what [`ObjKind::items`] / [`ObjKind::set_items`] would do with the lists.
+
+/// The place of the first reply on `cell` in the list of the sheet's replies (by cell, then in
+/// thread order).
+fn replies_before(sh: &Sheet, cell: gridcraft_core::CellRef) -> usize {
+    sh.comments.range(..cell).map(|(_, c)| c.replies.len()).sum()
+}
+
+/// The cell and the place in its thread of the reply at `p` in the list of the sheet's replies.
+fn reply_at(sh: &Sheet, p: usize) -> Option<(gridcraft_core::CellRef, usize)> {
+    let mut base = 0;
+    for (at, c) in &sh.comments {
+        if p < base + c.replies.len() {
+            return Some((*at, p - base));
+        }
+        base += c.replies.len();
     }
-    (0..items.len()).find(|i| on(*i).is_some_and(|c| (c.row, c.col) > (cell.row, cell.col))).unwrap_or(items.len())
+    None
+}
+
+/// A comment's dates split as its items carry them: its first comment's, then each reply's.
+fn split_dates(c: &gridcraft_model::Comment) -> (Option<String>, Vec<Option<String>>) {
+    (c.dates.first().cloned(), (0..c.replies.len()).map(|i| c.dates.get(i + 1).cloned()).collect())
+}
+
+/// The comment an item makes, keeping `replies` (with their dates) on it.
+fn comment_of(it: &Json, replies: Vec<(String, String)>, dates: &[Option<String>]) -> gridcraft_model::Comment {
+    let flag = |k: &str| it.get(k).and_then(Json::as_bool).unwrap_or(false);
+    let head = it.get("date").and_then(Json::as_str).map(String::from);
+    gridcraft_model::Comment {
+        author: text_of(it, "author"),
+        text: text_of(it, "text"),
+        dates: join_dates(head, dates),
+        replies,
+        threaded: flag("threaded"),
+        resolved: flag("resolved"),
+        visible: flag("visible"),
+    }
+}
+
+/// The item of one comment (as [`comment_items`] makes it).
+fn comment_item(at: gridcraft_core::CellRef, c: &gridcraft_model::Comment) -> Json {
+    let mut it = serde_json::json!({
+        "at": {"row": at.row, "col": at.col},
+        "author": c.author,
+        "text": c.text,
+        "threaded": c.threaded,
+        "resolved": c.resolved,
+        "visible": c.visible,
+    });
+    if let Some(d) = c.dates.first() {
+        it["date"] = Json::from(d.as_str());
+    }
+    it
 }
 
 /// The cell of an item, ordered as the model's maps order them (row, then column).
@@ -385,41 +438,43 @@ fn cell_order(x: &Json) -> (u64, u64) {
     (x["at"]["row"].as_u64().unwrap_or(0), x["at"]["col"].as_u64().unwrap_or(0))
 }
 
+/// Takes the comment on `cell` away with its replies and their keys (`rks`).
+fn drop_comment(sh: &mut Sheet, rks: &mut Vec<u64>, cell: gridcraft_core::CellRef) {
+    let base = replies_before(sh, cell);
+    if let Some(c) = sh.comments.remove(&cell) {
+        rks.drain(base..(base + c.replies.len()).min(rks.len()));
+    }
+}
+
 /// Puts a reply (`key`) on the thread of its cell; none there: nothing (the thread was deleted).
+/// A new one goes after the replies on the cell, but before the ones of mine the server has not
+/// ordered yet (`own`): it was ordered before them.
 fn put_reply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, key: u64, item: &Json, own: &std::collections::HashSet<u64>) -> bool {
     let Some(si) = wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
     let Some(cell) = at_cell(item) else { return false };
     if !wb.sheets[si].comments.contains_key(&cell) {
         return false;
     }
-    let mut items = ObjKind::Reply.items(&wb.sheets[si]);
-    let ks = keys_for(keys, s, ObjKind::Reply, items.len());
-    let mut item = item.clone();
-    if let Some(o) = item.as_object_mut() {
-        o.remove("t");
-    }
-    match ks.iter().position(|k| *k == key) {
-        Some(p) => items[p] = item,
-        None => {
-            let p = reply_place(&items, ks, cell, own);
-            items.insert(p, item);
-            ks.insert(p, key);
+    let n = ObjKind::Reply.count(&wb.sheets[si]);
+    if let Some(p) = keys_for(keys, s, ObjKind::Reply, n).iter().position(|k| *k == key) {
+        // Put again: the same reply. (One on another cell than it was moves there.)
+        if reply_at(&wb.sheets[si], p).is_some_and(|(at, _)| at == cell) {
+            return edit_reply(wb, keys, si, key, &ObjEdit::Put { item: item.clone(), props: None, ends: Vec::new(), sizes: Vec::new() });
         }
+        edit_reply(wb, keys, si, key, &ObjEdit::Del);
     }
-    if let Some(sh) = wb.sheet_mut(si) {
-        ObjKind::Reply.set_items(sh, items);
-    }
+    let Some(sh) = wb.sheet_mut(si) else { return false };
+    let base = replies_before(sh, cell);
+    let n = ObjKind::Reply.count(sh);
+    let ks = keys_for(keys, s, ObjKind::Reply, n);
+    let Some(c) = sh.comments.get_mut(&cell) else { return false };
+    let j = (0..c.replies.len()).find(|j| ks.get(base + j).is_some_and(|k| own.contains(k))).unwrap_or(c.replies.len());
+    let (head, mut dates) = split_dates(c);
+    c.replies.insert(j, (text_of(item, "author"), text_of(item, "text")));
+    dates.insert(j, item.get("date").and_then(Json::as_str).map(String::from));
+    c.dates = join_dates(head, &dates);
+    ks.insert(base + j, key);
     true
-}
-
-/// After the comments of sheet `si` changed: the keys of the replies whose thread is gone go too
-/// (the model dropped those replies).
-fn prune_replies(wb: &Workbook, keys: &mut Keys, s: SheetId, before: Vec<(u64, Json)>) {
-    let Some(sh) = wb.sheets.iter().find(|x| x.sync_id == s) else { return };
-    let kept: Vec<u64> = before.into_iter().filter(|(_, it)| at_cell(it).is_some_and(|c| sh.comments.contains_key(&c))).map(|x| x.0).collect();
-    if kept.len() == ObjKind::Reply.count(sh) {
-        keys.insert((s, ObjKind::Reply), kept);
-    }
 }
 
 /// The key an object a document starts with has: the same on every client.
@@ -716,10 +771,11 @@ pub fn merge_gate(wb: &mut Workbook, keys: &mut Keys, s: SheetId, key: u64, gate
 /// object another person added goes before them, where the server puts it.
 pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key: u64, edit: &ObjEdit, own: &std::collections::HashSet<u64>) -> bool {
     let Some(si) = wb.sheets.iter().position(|x| x.sync_id == s) else { return false };
-    if kind == ObjKind::Reply
-        && let ObjEdit::Put { item, props: None, .. } = edit
-    {
-        return put_reply(wb, keys, s, key, item, own);
+    if kind == ObjKind::Reply {
+        return match edit {
+            ObjEdit::Put { item, props: None, .. } => put_reply(wb, keys, s, key, item, own),
+            _ => edit_reply(wb, keys, si, key, edit),
+        };
     }
     if kind == ObjKind::Comment {
         return apply_comment(wb, keys, si, key, edit, own);
@@ -805,138 +861,133 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
 /// it (a delete wins over a reply made at once).
 fn apply_comment(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: &ObjEdit, own: &std::collections::HashSet<u64>) -> bool {
     let s = wb.sheets[si].sync_id;
-    let n = ObjKind::Comment.count(&wb.sheets[si]);
-    if !keys_for(keys, s, ObjKind::Comment, n).contains(&key) {
-        let n = ObjKind::Reply.count(&wb.sheets[si]);
-        if keys_for(keys, s, ObjKind::Reply, n).contains(&key) {
-            return comment_as_reply(wb, keys, si, key, edit);
-        }
+    let (n, r) = (ObjKind::Comment.count(&wb.sheets[si]), ObjKind::Reply.count(&wb.sheets[si]));
+    let at = keys_for(keys, s, ObjKind::Comment, n).iter().position(|k| *k == key);
+    if at.is_none() && keys_for(keys, s, ObjKind::Reply, r).contains(&key) {
+        return edit_reply(wb, keys, si, key, edit);
     }
-    let replies: Vec<(u64, Json)> = {
-        let items = ObjKind::Reply.items(&wb.sheets[si]);
-        keys_for(keys, s, ObjKind::Reply, items.len()).iter().copied().zip(items).collect()
+    let Some(sh) = wb.sheet_mut(si) else { return false };
+    // The two key lists, apart (the map holds them under other keys).
+    let mut cks = keys.remove(&(s, ObjKind::Comment)).unwrap_or_default();
+    let mut rks = keys.remove(&(s, ObjKind::Reply)).unwrap_or_default();
+    let cell_of = |sh: &Sheet, p: usize| sh.comments.keys().nth(p).copied();
+    let mut stepped_down = None;
+    let done = match edit {
+        ObjEdit::Del => match at.and_then(|p| Some((p, cell_of(sh, p)?))) {
+            Some((p, cell)) => {
+                drop_comment(sh, &mut rks, cell);
+                cks.remove(p);
+                true
+            }
+            None => false,
+        },
+        ObjEdit::Put { item, props: None, .. } => match at_cell(item) {
+            Some(cell) => {
+                // Put again on another cell than it was on (not made here): it leaves that one.
+                if let Some(p) = at
+                    && let Some(was) = cell_of(sh, p)
+                    && was != cell
+                {
+                    drop_comment(sh, &mut rks, was);
+                    cks.remove(p);
+                }
+                let p = sh.comments.range(..cell).count();
+                match sh.comments.get(&cell).map(|c| (cks[p], c)) {
+                    // (Decided by whose the comment there is, not by what it is now: a change of
+                    // mine to it not ordered yet is not what the transform saw.)
+                    Some((mine, c)) if mine != key && own.contains(&mine) => {
+                        let mut reply = serde_json::json!({"at": {"row": cell.row, "col": cell.col}, "author": c.author, "text": c.text});
+                        if let Some(d) = c.dates.first() {
+                            reply["date"] = Json::from(d.as_str());
+                        }
+                        stepped_down = Some((mine, reply));
+                        let (_, dates) = split_dates(c);
+                        let replies = c.replies.clone();
+                        sh.comments.insert(cell, comment_of(item, replies, &dates));
+                        cks[p] = key;
+                    }
+                    // A comment that takes a cell from another: the other's replies go with it.
+                    Some((other, _)) if other != key => {
+                        drop_comment(sh, &mut rks, cell);
+                        sh.comments.insert(cell, comment_of(item, Vec::new(), &[]));
+                        cks[p] = key;
+                    }
+                    Some(_) => {
+                        let c = &sh.comments[&cell];
+                        let (_, dates) = split_dates(c);
+                        let replies = c.replies.clone();
+                        sh.comments.insert(cell, comment_of(item, replies, &dates));
+                    }
+                    None => {
+                        sh.comments.insert(cell, comment_of(item, Vec::new(), &[]));
+                        cks.insert(p, key);
+                    }
+                }
+                true
+            }
+            None => false,
+        },
+        ObjEdit::Put { item, props: Some(props), .. } => match at.and_then(|p| cell_of(sh, p)).and_then(|at| Some((at, sh.comments.remove(&at)?))) {
+            Some((cell, c)) => {
+                let mut it = comment_item(cell, &c);
+                if let (Some(dst), Some(src)) = (it.as_object_mut(), item.as_object()) {
+                    for name in props {
+                        match src.get(name) {
+                            Some(v) => {
+                                dst.insert(name.clone(), v.clone());
+                            }
+                            None => {
+                                dst.remove(name);
+                            }
+                        }
+                    }
+                }
+                let (_, dates) = split_dates(&c);
+                sh.comments.insert(cell, comment_of(&it, c.replies, &dates));
+                true
+            }
+            None => false,
+        },
     };
-    if let ObjEdit::Put { item, props: None, .. } = edit {
-        let items = ObjKind::Comment.items(&wb.sheets[si]);
-        let ks = keys_for(keys, s, ObjKind::Comment, items.len());
-        // (Decided by whose the comment there is, not by what it is now: a change of mine to it
-        // not ordered yet is not what the transform saw.)
-        if !ks.contains(&key)
-            && let Some(p) = items.iter().position(|x| x.get("at") == item.get("at"))
-            && own.contains(&ks[p])
-        {
-            let old = items[p].clone();
-            let mine = ks[p];
-            ks[p] = key;
-            let mut items = items;
-            let mut item = without_joins(item);
-            from_wire(ObjKind::Comment, &mut item, wb);
-            items[p] = item;
-            if let Some(sh) = wb.sheet_mut(si) {
-                ObjKind::Comment.set_items(sh, items);
-            }
-            let mut reply = serde_json::json!({"at": old["at"].clone(), "author": old["author"].clone(), "text": old["text"].clone()});
-            if let Some(d) = old.get("date") {
-                reply["date"] = d.clone();
-            }
-            return put_reply(wb, keys, s, mine, &reply, own);
-        }
+    keys.insert((s, ObjKind::Comment), cks);
+    keys.insert((s, ObjKind::Reply), rks);
+    if let Some((mine, reply)) = stepped_down {
+        return put_reply(wb, keys, s, mine, &reply, own);
     }
-    let Some(sh) = wb.sheets.get(si) else { return false };
-    let mut items = ObjKind::Comment.items(sh);
-    let ks = keys_for(keys, s, ObjKind::Comment, items.len());
-    let at = ks.iter().position(|k| *k == key);
-    // A comment that takes a cell from another: the other's replies go with it.
-    let mut taken = None;
-    match edit {
-        ObjEdit::Del => {
-            let Some(p) = at else { return false };
-            items.remove(p);
-            ks.remove(p);
-        }
-        ObjEdit::Put { item, props: None, .. } => {
-            let item = without_joins(item);
-            let same_cell = items.iter().position(|x| x.get("at") == item.get("at"));
-            match at.or(same_cell) {
-                Some(p) => {
-                    if ks[p] != key {
-                        taken = at_cell(&item);
-                    }
-                    items[p] = item;
-                    ks[p] = key;
-                }
-                None => {
-                    let p = items.iter().position(|x| cell_order(x) > cell_order(&item)).unwrap_or(items.len());
-                    items.insert(p, item);
-                    ks.insert(p, key);
-                }
-            }
-        }
-        ObjEdit::Put { item, props: Some(props), .. } => {
-            let Some(p) = at else { return false };
-            if let (Some(dst), Some(src)) = (items[p].as_object_mut(), item.as_object()) {
-                for name in props {
-                    match src.get(name) {
-                        Some(v) => {
-                            dst.insert(name.clone(), v.clone());
-                        }
-                        None => {
-                            dst.remove(name);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(sh) = wb.sheet_mut(si) {
-        ObjKind::Comment.set_items(sh, items);
-    }
-    let replies: Vec<(u64, Json)> = replies.into_iter().filter(|(_, it)| taken.is_none() || at_cell(it) != taken).collect();
-    if let Some(sh) = wb.sheet_mut(si) {
-        ObjKind::Reply.set_items(sh, replies.iter().map(|x| x.1.clone()).collect());
-    }
-    prune_replies(wb, keys, s, replies);
-    true
+    done
 }
 
-/// A comment item without the transform's note on it (see [`crate::sync_xform::JOINS`]).
-fn without_joins(item: &Json) -> Json {
-    let mut item = item.clone();
-    if let Some(o) = item.as_object_mut() {
-        o.remove(crate::sync_xform::JOINS);
-    }
-    item
-}
-
-/// A change to a thread that joined another as a reply (see [`apply_comment`]), made by one who
-/// had it as a thread: it changes or deletes that reply (what a reply has: its author, text, date).
-fn comment_as_reply(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: &ObjEdit) -> bool {
+/// A change to a reply, or to a thread that joined another as a reply (see [`apply_comment`]) made
+/// by one who had it as a thread: it changes or deletes that reply (what a reply has: its author,
+/// text, date).
+fn edit_reply(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: &ObjEdit) -> bool {
     let s = wb.sheets[si].sync_id;
-    let mut items = ObjKind::Reply.items(&wb.sheets[si]);
-    let ks = keys_for(keys, s, ObjKind::Reply, items.len());
+    let n = ObjKind::Reply.count(&wb.sheets[si]);
+    let ks = keys_for(keys, s, ObjKind::Reply, n);
     let Some(p) = ks.iter().position(|k| *k == key) else { return false };
+    let Some((cell, j)) = reply_at(&wb.sheets[si], p) else { return false };
+    let Some(c) = wb.sheet_mut(si).and_then(|sh| sh.comments.get_mut(&cell)) else { return false };
+    let (head, mut dates) = split_dates(c);
     match edit {
         ObjEdit::Del => {
-            items.remove(p);
+            c.replies.remove(j);
+            dates.remove(j);
             ks.remove(p);
         }
         ObjEdit::Put { item, props, .. } => {
-            let names = ["author", "text", "date"];
-            for name in names.into_iter().filter(|n| props.as_ref().is_none_or(|ps| ps.iter().any(|x| x == n))) {
-                match item.get(name) {
-                    Some(v) => items[p][name] = v.clone(),
-                    None => {
-                        if let Some(o) = items[p].as_object_mut() {
-                            o.remove(name);
-                        }
-                    }
-                }
+            let given = |name: &str| props.as_ref().is_none_or(|ps| ps.iter().any(|x| x == name));
+            if given("author") {
+                c.replies[j].0 = text_of(item, "author");
+            }
+            if given("text") {
+                c.replies[j].1 = text_of(item, "text");
+            }
+            if given("date") {
+                dates[j] = item.get("date").and_then(Json::as_str).map(String::from);
             }
         }
     }
-    if let Some(sh) = wb.sheet_mut(si) {
-        ObjKind::Reply.set_items(sh, items);
-    }
+    c.dates = join_dates(head, &dates);
     true
 }
 
