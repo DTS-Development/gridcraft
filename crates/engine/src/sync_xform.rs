@@ -100,10 +100,11 @@ impl Transform for Op {
 /// later thread, which steps down under this one (its replies come along).
 pub const JOINS: &str = "joins";
 
-/// Two new threaded comments (not notes).
+/// Two new comments that join on one cell: two threads, or a thread and a note (neither one's text
+/// is lost). Two notes do not: the later note stands, as a note written twice does.
 fn both_threads(kind: ObjKind, a: &serde_json::Value, b: &serde_json::Value) -> bool {
     let threaded = |x: &serde_json::Value| x.get("threaded").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    kind == ObjKind::Comment && threaded(a) && threaded(b)
+    kind == ObjKind::Comment && (threaded(a) || threaded(b))
 }
 
 /// `x` after `by`. `x_later`: `x` is ordered after `by` (decides a tie of two inserts at one index).
@@ -119,10 +120,10 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
             .into_iter()
             .collect();
     }
-    // Two threads started on one cell at once: the later joins the earlier as a reply (a cell has
-    // one thread, as in Excel). Made here, so that what comes after (the earlier one turned into a
-    // note, or deleted) meets a reply on every client (see [`sync_obj::apply`] for the client whose
-    // thread it was).
+    // Two threads (or a thread and a note) started on one cell at once: the later joins the earlier
+    // as a reply (a cell has one thread, as in Excel). Made here, so that what comes after (the
+    // earlier one turned into a note, or deleted) meets a reply on every client (see
+    // [`sync_obj::apply`] for the client whose thread it was).
     if x_later
         && let (Op::Obj { s, kind: ObjKind::Comment, key, edit: ObjEdit::Put { item, props: None, .. } }, Op::Obj { s: s2, kind: ObjKind::Comment, key: key2, edit: ObjEdit::Put { item: other, props: None, .. } }) = (x, by)
         && s == s2
@@ -162,9 +163,9 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                     }
                 };
             }
-            // Two threads put on one cell: the earlier stays, and the later steps down under it
-            // as its first reply (the later turns into a reply op, see `over`'s first rule): what
-            // comes on to the later one's replies follows it ([`JOINS`]).
+            // Two threads (or a thread and a note) put on one cell: the earlier stays, and the later
+            // steps down under it as its first reply (the later turns into a reply op, see `over`'s
+            // first rule): what comes on to the later one's replies follows it ([`JOINS`]).
             (
                 Op::Obj { s, kind: ObjKind::Comment, key, edit: ObjEdit::Put { item, props: None, ends, sizes } },
                 Op::Obj { s: s2, kind: ObjKind::Comment, key: key2, edit: ObjEdit::Put { item: other, props: None, .. } },
@@ -173,8 +174,8 @@ fn over(x: &Op, by: &Op, x_later: bool) -> Vec<Op> {
                 item[JOINS] = serde_json::Value::from(*key2);
                 return vec![Op::Obj { s: *s, kind: ObjKind::Comment, key: *key, edit: ObjEdit::Put { item, props: None, ends: ends.clone(), sizes: sizes.clone() } }];
             }
-            // A note or link put on one cell twice: the later one stays. (Two threads put on one
-            // cell both stay: see above.)
+            // A note or link put on one cell twice: the later one stays. (Two threads, or a thread
+            // and a note, put on one cell both stay: see above.)
             (
                 Op::Obj { s, kind, edit: ObjEdit::Put { item, props: None, .. }, .. },
                 Op::Obj { s: s2, kind: k2, edit: ObjEdit::Put { item: other, props: None, .. }, .. },

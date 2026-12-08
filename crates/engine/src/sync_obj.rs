@@ -797,7 +797,8 @@ pub fn apply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, kind: ObjKind, key:
 }
 
 /// [`apply`] for a thread's first comment or a note. A cell has one thread (as in Excel): of two
-/// threads started on one cell at once the later joins the earlier as a reply. The transform turns
+/// threads (or a thread and a note) started on one cell at once the later joins the earlier as a
+/// reply. The transform turns
 /// the later into a [`ObjKind::Reply`] op; here, on the client whose thread (not ordered yet) is
 /// the later, that thread steps down to be the first of its replies there. Otherwise a new comment
 /// on a cell takes it (a note written twice: the later stays). Replies whose thread goes, go with

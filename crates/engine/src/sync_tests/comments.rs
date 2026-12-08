@@ -96,6 +96,25 @@ fn a_note_written_at_once_by_two_ends_the_same_for_both() {
     }
 }
 
+/// A note and a thread put on one cell at once: as two threads do, the later steps down under the
+/// earlier as its first reply; neither one's text is lost (decided 2026-12-08).
+#[test]
+fn a_note_and_a_thread_on_one_cell_at_once_both_stay() {
+    for (note_by, first) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+        let mut room = Room::new(2);
+        run(&mut room, note_by, "review.newNote", json!({"cell": "G9", "text": "n0"}));
+        run(&mut room, 1 - note_by, "review.newComment", json!({"cell": "G9", "text": "t"}));
+        room.flush(first);
+        room.flush(1 - first);
+        assert_converged(&mut room, 0);
+        let (text, replies, _) = comment_at(&mut room, 0, "G9").expect("comment");
+        // The one ordered first stands; the other is its reply.
+        let (head, reply) = if first == note_by { ("n0", "t") } else { ("t", "n0") };
+        assert_eq!((text.as_str(), replies), (head, vec![reply.to_string()]), "note by {note_by}, first {first}");
+        assert_eq!(comment_at(&mut room, 0, "G9"), comment_at(&mut room, 1, "G9"));
+    }
+}
+
 #[test]
 fn a_note_written_while_it_is_shown_keeps_both() {
     for first in [0usize, 1] {
@@ -183,27 +202,38 @@ fn someone_who_joins_late_gets_the_replies_and_can_reply() {
     assert_eq!(comment_at(&mut room, 2, "G9"), Some(("u".to_string(), vec!["r1".to_string()], false)));
 }
 
-/// A note replaced by a thread started on its cell by one who had not seen it, while its writer
-/// replies to it and a third, who saw only the note, deletes it: the reply goes with the note
-/// (taken over or deleted, whichever comes first), on every client, in every order.
+/// A thread started on a note's cell by one who had not seen the note, while the note's writer
+/// replies to it and (with `delete`) a third, who saw only the note, deletes it. The thread joins
+/// the note as a reply (decided 2026-12-08: a note's text is not lost to a thread made at once), so
+/// the note stands with both replies; deleted, it goes with them, the joined thread too (the
+/// delete wins, also decided then). The same on every client, in every order.
 #[test]
-fn a_reply_to_a_note_another_thread_took_over_goes_with_the_note() {
-    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-        let mut room = Room::new(3);
-        run(&mut room, 2, "review.newNote", json!({"cell": "C2", "text": "n"}));
-        room.flush(2);
-        for i in [1, 2] {
-            room.deliver(i, usize::MAX);
-        }
-        run(&mut room, 0, "review.newComment", json!({"cell": "C2", "text": "t"}));
-        run(&mut room, 2, "review.replyComment", json!({"cell": "C2", "text": "r"}));
-        run(&mut room, 1, "review.deleteComment", json!({"range": "C2"}));
-        for i in order {
-            room.flush(i);
-        }
-        assert_converged(&mut room, 0);
-        for i in 0..3 {
-            assert_eq!(comment_at(&mut room, i, "C2"), Some(("t".to_string(), vec![], false)), "order {order:?} c{i}");
+fn a_thread_started_on_a_note_not_seen_yet_joins_it() {
+    for delete in [false, true] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut room = Room::new(3);
+            run(&mut room, 2, "review.newNote", json!({"cell": "C2", "text": "n"}));
+            room.flush(2);
+            for i in [1, 2] {
+                room.deliver(i, usize::MAX);
+            }
+            run(&mut room, 0, "review.newComment", json!({"cell": "C2", "text": "t"}));
+            run(&mut room, 2, "review.replyComment", json!({"cell": "C2", "text": "r"}));
+            if delete {
+                run(&mut room, 1, "review.deleteComment", json!({"range": "C2"}));
+            }
+            for i in order {
+                room.flush(i);
+            }
+            assert_converged(&mut room, 0);
+            for i in 0..3 {
+                let got = comment_at(&mut room, i, "C2").map(|(text, mut replies, resolved)| {
+                    replies.sort();
+                    (text, replies, resolved)
+                });
+                let want = (!delete).then(|| ("n".to_string(), vec!["r".to_string(), "t".to_string()], false));
+                assert_eq!(got, want, "delete {delete} order {order:?} c{i}");
+            }
         }
     }
 }
