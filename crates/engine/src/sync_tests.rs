@@ -1,6 +1,8 @@
 //! Simultaneous editing, cell level: two or more headless sessions joined by a fake server that
 //! only orders the batches.
 
+mod comments;
+
 use gridcraft_core::{CellRef, Value};
 use gridcraft_model::Workbook;
 use serde_json::json;
@@ -251,8 +253,8 @@ fn normalized(wb: &Workbook) -> String {
             let series: Vec<_> = ch.series.iter().map(|x| (x.name.clone(), x.categories.clone(), x.values.clone())).collect();
             out.push(format!("  chart {} at {:?} {series:?}", ch.id, ch.anchor.cell));
         }
-        for at in sh.comments.keys() {
-            out.push(format!("  comment {at:?}"));
+        for (at, c) in &sh.comments {
+            out.push(format!("  comment {at:?} {:?} {:?} {:?} {:?} {} {} {}", c.author, c.text, c.replies, c.dates, c.threaded, c.resolved, c.visible));
         }
         for at in sh.hyperlinks.keys() {
             out.push(format!("  link {at:?}"));

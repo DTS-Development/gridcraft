@@ -166,7 +166,7 @@ pub(crate) fn obj_item(kind: ObjKind, item: &Json) -> Result<(), String> {
             numbers(f, &["dx", "dy"])?;
         }
     }
-    if kind.at_keyed()
+    if kind.cell_bound()
         && let Some(at) = item.get("at")
     {
         wire_cell(at)?;
