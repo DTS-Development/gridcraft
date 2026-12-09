@@ -397,19 +397,74 @@ fn reply_at(sh: &Sheet, p: usize) -> Option<(gridcraft_core::CellRef, usize)> {
     None
 }
 
-/// A comment's dates split as its items carry them: its first comment's, then each reply's.
+/// A comment's dates split as its items carry them: its first comment's, then each reply's (how
+/// [`reply_date`] is checked).
+#[cfg(test)]
 fn split_dates(c: &gridcraft_model::Comment) -> (Option<String>, Vec<Option<String>>) {
     (c.dates.first().cloned(), (0..c.replies.len()).map(|i| c.dates.get(i + 1).cloned()).collect())
 }
 
-/// The comment an item makes, keeping `replies` (with their dates) on it.
-fn comment_of(it: &Json, replies: Vec<(String, String)>, dates: &[Option<String>]) -> gridcraft_model::Comment {
+/// How a reply's date changes (see [`reply_date`]).
+enum DateEdit {
+    Insert(Option<String>),
+    Remove,
+    Set(Option<String>),
+}
+
+/// Changes the date of reply `j` of `c` in place, as splitting the dates, changing that one and
+/// joining them again would ([`join_dates`]): the dates there count as given, even empty ones.
+/// `c.replies` is as it was before the change.
+fn reply_date(c: &mut gridcraft_model::Comment, j: usize, edit: DateEdit) {
+    let d = &mut c.dates;
+    d.truncate(c.replies.len() + 1);
+    let at = j + 1;
+    // Empty dates up to `at` (the first comment's too), so one there can go at `at`.
+    let pad = |d: &mut Vec<String>| {
+        if d.len() < at {
+            d.resize(at, String::new());
+        }
+    };
+    match edit {
+        DateEdit::Insert(Some(v)) => {
+            pad(d);
+            d.insert(at, v);
+        }
+        DateEdit::Insert(None) if at < d.len() => d.insert(at, String::new()),
+        DateEdit::Remove if at < d.len() => {
+            d.remove(at);
+        }
+        DateEdit::Set(Some(v)) => {
+            pad(d);
+            if at < d.len() {
+                d[at] = v;
+            } else {
+                d.push(v);
+            }
+        }
+        // The last one taken away is not left empty; one before others is.
+        DateEdit::Set(None) if at + 1 == d.len() => {
+            d.pop();
+        }
+        DateEdit::Set(None) if at < d.len() => d[at] = String::new(),
+        DateEdit::Insert(None) | DateEdit::Remove | DateEdit::Set(None) => {}
+    }
+}
+
+/// The comment an item makes, keeping `replies` and their dates (`dates`: the comment's that had
+/// them, the first one's replaced with the item's).
+fn comment_of(it: &Json, replies: Vec<(String, String)>, mut dates: Vec<String>) -> gridcraft_model::Comment {
     let flag = |k: &str| it.get(k).and_then(Json::as_bool).unwrap_or(false);
     let head = it.get("date").and_then(Json::as_str).map(String::from);
+    dates.truncate(replies.len() + 1);
+    if dates.len() <= 1 {
+        dates = head.into_iter().collect();
+    } else {
+        dates[0] = head.unwrap_or_default();
+    }
     gridcraft_model::Comment {
         author: text_of(it, "author"),
         text: text_of(it, "text"),
-        dates: join_dates(head, dates),
+        dates,
         replies,
         threaded: flag("threaded"),
         resolved: flag("resolved"),
@@ -469,10 +524,8 @@ fn put_reply(wb: &mut Workbook, keys: &mut Keys, s: SheetId, key: u64, item: &Js
     let ks = keys_for(keys, s, ObjKind::Reply, n);
     let Some(c) = sh.comments.get_mut(&cell) else { return false };
     let j = (0..c.replies.len()).find(|j| ks.get(base + j).is_some_and(|k| own.contains(k))).unwrap_or(c.replies.len());
-    let (head, mut dates) = split_dates(c);
+    reply_date(c, j, DateEdit::Insert(item.get("date").and_then(Json::as_str).map(String::from)));
     c.replies.insert(j, (text_of(item, "author"), text_of(item, "text")));
-    dates.insert(j, item.get("date").and_then(Json::as_str).map(String::from));
-    c.dates = join_dates(head, &dates);
     ks.insert(base + j, key);
     true
 }
@@ -895,31 +948,28 @@ fn apply_comment(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: 
                 match sh.comments.get(&cell).map(|c| (cks[p], c)) {
                     // (Decided by whose the comment there is, not by what it is now: a change of
                     // mine to it not ordered yet is not what the transform saw.)
-                    Some((mine, c)) if mine != key && own.contains(&mine) => {
+                    Some((mine, _)) if mine != key && own.contains(&mine) => {
+                        let Some(c) = sh.comments.remove(&cell) else { return false };
                         let mut reply = serde_json::json!({"at": {"row": cell.row, "col": cell.col}, "author": c.author, "text": c.text});
                         if let Some(d) = c.dates.first() {
                             reply["date"] = Json::from(d.as_str());
                         }
                         stepped_down = Some((mine, reply));
-                        let (_, dates) = split_dates(c);
-                        let replies = c.replies.clone();
-                        sh.comments.insert(cell, comment_of(item, replies, &dates));
+                        sh.comments.insert(cell, comment_of(item, c.replies, c.dates));
                         cks[p] = key;
                     }
                     // A comment that takes a cell from another: the other's replies go with it.
                     Some((other, _)) if other != key => {
                         drop_comment(sh, &mut rks, cell);
-                        sh.comments.insert(cell, comment_of(item, Vec::new(), &[]));
+                        sh.comments.insert(cell, comment_of(item, Vec::new(), Vec::new()));
                         cks[p] = key;
                     }
                     Some(_) => {
-                        let c = &sh.comments[&cell];
-                        let (_, dates) = split_dates(c);
-                        let replies = c.replies.clone();
-                        sh.comments.insert(cell, comment_of(item, replies, &dates));
+                        let Some(c) = sh.comments.remove(&cell) else { return false };
+                        sh.comments.insert(cell, comment_of(item, c.replies, c.dates));
                     }
                     None => {
-                        sh.comments.insert(cell, comment_of(item, Vec::new(), &[]));
+                        sh.comments.insert(cell, comment_of(item, Vec::new(), Vec::new()));
                         cks.insert(p, key);
                     }
                 }
@@ -942,8 +992,7 @@ fn apply_comment(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: 
                         }
                     }
                 }
-                let (_, dates) = split_dates(&c);
-                sh.comments.insert(cell, comment_of(&it, c.replies, &dates));
+                sh.comments.insert(cell, comment_of(&it, c.replies, c.dates));
                 true
             }
             None => false,
@@ -967,14 +1016,15 @@ fn edit_reply(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: &Ob
     let Some(p) = ks.iter().position(|k| *k == key) else { return false };
     let Some((cell, j)) = reply_at(&wb.sheets[si], p) else { return false };
     let Some(c) = wb.sheet_mut(si).and_then(|sh| sh.comments.get_mut(&cell)) else { return false };
-    let (head, mut dates) = split_dates(c);
     match edit {
         ObjEdit::Del => {
+            reply_date(c, j, DateEdit::Remove);
             c.replies.remove(j);
-            dates.remove(j);
             ks.remove(p);
         }
         ObjEdit::Put { item, props, .. } => {
+            // (Dates past the replies go, as when the date is changed.)
+            c.dates.truncate(c.replies.len() + 1);
             let given = |name: &str| props.as_ref().is_none_or(|ps| ps.iter().any(|x| x == name));
             if given("author") {
                 c.replies[j].0 = text_of(item, "author");
@@ -983,11 +1033,10 @@ fn edit_reply(wb: &mut Workbook, keys: &mut Keys, si: usize, key: u64, edit: &Ob
                 c.replies[j].1 = text_of(item, "text");
             }
             if given("date") {
-                dates[j] = item.get("date").and_then(Json::as_str).map(String::from);
+                reply_date(c, j, DateEdit::Set(item.get("date").and_then(Json::as_str).map(String::from)));
             }
         }
     }
-    c.dates = join_dates(head, &dates);
     true
 }
 
@@ -1282,5 +1331,75 @@ pub fn sheet_deleted(wb: &mut Workbook, name: &str, order: &[String]) {
         for sp in sh.sparklines.iter_mut() {
             sp.source = fix(&sp.source);
         }
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    /// Every short list of dates (empty ones too, and more than the replies have) for 0 to 3
+    /// replies: a reply's date changed in place is what splitting, changing and joining made.
+    #[test]
+    fn a_reply_date_changed_in_place_is_what_splitting_and_joining_made() {
+        let vals = [None, Some(String::new()), Some("d".to_string())];
+        // Every list of up to 5 dates, each empty or not ("1", "2"…: where it stood).
+        let mut lists: Vec<Vec<String>> = vec![vec![]];
+        for len in 1..=5 {
+            for bits in 0..1u32 << len {
+                lists.push((0..len).map(|i| if bits >> i & 1 == 1 { (i + 1).to_string() } else { String::new() }).collect());
+            }
+        }
+        let mut checked = 0;
+        for dates in &lists {
+            for n in 0..=3usize {
+                let c0 = gridcraft_model::Comment {
+                    author: String::new(),
+                    text: String::new(),
+                    dates: dates.clone(),
+                    replies: vec![(String::new(), String::new()); n],
+                    threaded: true,
+                    resolved: false,
+                    visible: false,
+                };
+                for v in &vals {
+                    // Insert (j up to n), remove and set (j below n).
+                    for j in 0..=n {
+                        let mut want = c0.clone();
+                        let (head, mut ds) = split_dates(&want);
+                        ds.insert(j, v.clone());
+                        want.dates = join_dates(head, &ds);
+                        let mut got = c0.clone();
+                        reply_date(&mut got, j, DateEdit::Insert(v.clone()));
+                        assert_eq!(got.dates, want.dates, "insert {v:?} at {j} into {dates:?} ({n})");
+                        checked += 1;
+                        if j == n {
+                            continue;
+                        }
+                        let (head, mut ds) = split_dates(&c0);
+                        ds.remove(j);
+                        let mut got = c0.clone();
+                        reply_date(&mut got, j, DateEdit::Remove);
+                        assert_eq!(got.dates, join_dates(head, &ds), "remove {j} from {dates:?} ({n})");
+                        let (head, mut ds) = split_dates(&c0);
+                        ds[j] = v.clone();
+                        let mut got = c0.clone();
+                        reply_date(&mut got, j, DateEdit::Set(v.clone()));
+                        assert_eq!(got.dates, join_dates(head, &ds), "set {v:?} at {j} in {dates:?} ({n})");
+                    }
+                }
+                // A comment made again keeps the replies' dates, the first one's from the item.
+                for head in [None, Some("h")] {
+                    let mut it = serde_json::json!({"author": "a", "text": "t"});
+                    if let Some(h) = head {
+                        it["date"] = Json::from(h);
+                    }
+                    let (_, ds) = split_dates(&c0);
+                    let want = join_dates(head.map(String::from), &ds);
+                    assert_eq!(comment_of(&it, c0.replies.clone(), c0.dates.clone()).dates, want, "{head:?} on {dates:?} ({n})");
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 }
