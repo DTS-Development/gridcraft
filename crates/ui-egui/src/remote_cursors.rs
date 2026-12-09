@@ -310,6 +310,11 @@ impl Remote {
         }
     }
 
+    /// Whether anyone is drawn on sheet `si`.
+    fn draws_on(&self, si: usize) -> bool {
+        self.enabled && self.on_sheet(si).next().is_some()
+    }
+
     /// The people who have sheet `i` open (for its tab).
     fn on_sheet(&self, i: usize) -> impl Iterator<Item = &RemoteCursor> {
         self.list.iter().filter(move |c| c.sheet == i)
@@ -372,6 +377,11 @@ fn preview(p: &Painter, geo: &Geo, wb: &Workbook, sh: &Sheet, cell: CellRef, rec
 /// type is drawn over the cell and the tag says `typing`. Ranges that are off screen are skipped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(p: &Painter, geo: &Geo, wb: &Workbook, sh: &Sheet, si: usize, remote: &Remote, rows: (u32, u32), cols: (u32, u32), typing: &str) {
+    // Nobody to draw (or the workbook wasn't opened with `cursors`): not even the merges are
+    // looked at, so a sheet edited alone costs nothing here.
+    if !remote.draws_on(si) {
+        return;
+    }
     let grown = remote.grown(sh, si);
     // Tags on the same first cell stack; how many each spot has so far.
     let mut stacked: Vec<(CellRef, usize)> = vec![];
@@ -719,6 +729,18 @@ mod tests {
         r.list[0].range = rng(5, 5, 5, 5);
         assert_eq!(&*r.grown(&sh, 0), [rng(5, 5, 5, 5), rng(5, 5, 5, 5)], "a place moved");
         assert_eq!(&*r.grown(&sh, 1), [rng(0, 0, 1, 1)], "another sheet");
+    }
+
+    #[test]
+    fn nothing_is_drawn_on_a_sheet_nobody_has_or_with_cursors_off() {
+        let mut r = Remote::default();
+        assert!(!r.draws_on(0), "off");
+        r.opened(true);
+        assert!(!r.draws_on(0), "nobody");
+        r.receive(&json!({"cursors": [entry(1, "sheet:1", at(0, 0, 0, 0))]}));
+        assert!(!r.draws_on(0) && r.draws_on(1));
+        r.opened(false);
+        assert!(!r.draws_on(1), "turned off by an open without cursors");
     }
 
     #[test]
