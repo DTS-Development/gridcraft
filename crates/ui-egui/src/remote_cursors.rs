@@ -175,8 +175,8 @@ pub struct Remote {
     /// The others (the parent sends the whole list each time).
     pub list: Vec<RemoteCursor>,
     /// What the parent last heard: `Some(None)` = nothing (cleared), `None` = not known (a new open).
-    /// The text is as it was in the editor, and with it the `lr` sent.
-    last: Option<Option<(usize, RangeRef, Option<(String, u64)>)>>,
+    /// The text as it was in the editor, what was sent of it, and with it the `lr` sent.
+    last: Option<Option<(usize, RangeRef, Option<(String, String, u64)>)>>,
     /// The server order of the last line edit this side has (`DocState::sync_line_rev`): sent
     /// with typed text, and what the others' `lr` is checked against when their list comes in.
     pub line_rev: u64,
@@ -245,7 +245,7 @@ impl Remote {
                 (*s, *r) == (ws, wr)
                     && match (t, wt) {
                         (None, None) => true,
-                        (Some((t, l)), Some(w)) => t == w && *l == lr,
+                        (Some((t, _, l)), Some(w)) => t == w && *l == lr,
                         _ => false,
                     }
             }
@@ -254,18 +254,27 @@ impl Remote {
         if same {
             return None;
         }
+        let text = want.and_then(|(_, _, t)| t).map(typing_text);
+        // Only the text changed, past what is sent of it (a long one is cut): nothing new to send.
+        if let (Some(Some((s, r, Some((raw, sent, l))))), Some((ws, wr, Some(w))), Some(t)) = (&mut self.last, want, &text)
+            && (*s, *r, *l) == (ws, wr, lr)
+            && sent == t
+        {
+            *raw = w.to_string();
+            return None;
+        }
         let body = match want {
-            Some((sheet, r, typing)) => {
+            Some((sheet, r, _)) => {
                 let mut pos = json!({"r1": r.start.row, "c1": r.start.col, "r2": r.end.row, "c2": r.end.col});
-                if let Some(t) = typing {
-                    pos["text"] = Value::String(typing_text(t));
+                if let Some(t) = &text {
+                    pos["text"] = Value::String(t.clone());
                     pos["lr"] = json!(lr);
                 }
                 json!({"region": format!("sheet:{sheet}"), "pos": pos})
             }
             None => json!({"region": null}),
         };
-        self.last = Some(want.map(|(s, r, t)| (s, r, t.map(|t| (t.to_string(), lr)))));
+        self.last = Some(want.map(|(s, r, t)| (s, r, t.zip(text).map(|(t, sent)| (t.to_string(), sent, lr)))));
         Some(body)
     }
 
@@ -632,6 +641,28 @@ mod tests {
         // Control characters other than line breaks and tabs are left out; short text is kept whole.
         assert_eq!(typing_text("a\u{0}b\nc\td\u{7f}"), "ab\nc\td");
         assert_eq!(typing_text("=SUM(A1:A3)"), "=SUM(A1:A3)");
+    }
+
+    #[test]
+    fn typing_past_the_cut_sends_nothing_new() {
+        let mut r = Remote::default();
+        r.opened(true);
+        let long = "a".repeat(2 * MAX_TYPING_UNITS);
+        fn at(t: &str) -> Option<Place<'_>> {
+            Some((0, rng(1, 1, 1, 1), Some(t)))
+        }
+        let first = r.outgoing(at(&long)).expect("sent");
+        // More typed after the cut, or a format character: what is sent is the same.
+        assert_eq!(r.outgoing(at(&format!("{long}b"))), None);
+        assert_eq!(r.outgoing(at(&format!("{long}b\u{200b}"))), None);
+        assert_eq!(r.outgoing(at(&format!("{long}b\u{200b}"))), None, "and nothing made again for it");
+        // The front changed, or a line edit came in: sent again.
+        let changed = r.outgoing(at(&format!("b{long}"))).expect("sent");
+        assert_ne!(changed["pos"]["text"], first["pos"]["text"]);
+        r.line_rev = 3;
+        assert_eq!(r.outgoing(at(&format!("b{long}"))).expect("sent")["pos"]["lr"], 3);
+        // Short text: every change goes.
+        assert!(r.outgoing(at("x")).is_some() && r.outgoing(at("xy")).is_some());
     }
 
     #[test]
