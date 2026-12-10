@@ -3846,6 +3846,21 @@ impl DocState {
         self.sync.as_ref().map_or(0, |st| st.line_rev)
     }
 
+    /// The key of the comment thread at `cell` on sheet `si` while syncing: the thread keeps it when its row or
+    /// column moves, and a new thread on the same cell gets another. `None` when not syncing.
+    pub fn sync_comment_key(&self, si: usize, cell: CellRef) -> Option<(SheetId, u64)> {
+        let st = self.sync.as_ref()?;
+        let sh = self.wb.sheets.get(si)?;
+        let i = sh.comments.keys().position(|c| *c == cell)?;
+        let keys = st.keys.get(&(sh.sync_id, ObjKind::Comment)).filter(|k| k.len() == sh.comments.len())?;
+        Some((sh.sync_id, keys[i]))
+    }
+
+    /// Whether the comment thread `key` is still on the sheet with sync id `sheet` (see [`Self::sync_comment_key`]).
+    pub fn sync_has_comment(&self, sheet: SheetId, key: u64) -> bool {
+        self.sync.as_ref().is_some_and(|st| st.keys.get(&(sheet, ObjKind::Comment)).is_some_and(|k| k.contains(&key)))
+    }
+
     /// What the person should be told since the last call (the status bar shows it).
     pub fn sync_take_notices(&mut self) -> Vec<String> {
         self.sync.as_mut().map(|st| std::mem::take(&mut st.notices)).unwrap_or_default()

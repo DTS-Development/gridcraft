@@ -732,6 +732,8 @@ impl SheetApp {
             entries.push(Entry { rev, base, own: c.get("own").and_then(Json::as_bool) == Some(true), ops });
         }
         let own = entries.iter().any(|e| e.own);
+        // A draft whose thread this page deleted itself goes quietly; only the ones these changes orphan are told.
+        crate::panes::drop_orphan_replies(self);
         // My selection, the cell I am editing and the others' places move with the edits (as
         // word's carets do): held by line ids. Mine first: the active cell, the anchor, the areas,
         // then the cell being edited.
@@ -800,6 +802,11 @@ impl SheetApp {
             });
         }
         self.remote.line_rev = line_rev;
+        // A reply being written to a thread someone else deleted can't be posted: it goes, and the person is told.
+        if crate::panes::drop_orphan_replies(self) {
+            let lang = self.ui.language;
+            self.toast = Some((lang.tr("Someone else deleted the comment, so the reply you were writing could not be saved.").to_string(), crate::now_ms()));
+        }
         let Some(d) = self.sync_doc_mut() else { return true };
         match applied {
             Ok(next) => {
@@ -1200,6 +1207,57 @@ mod tests {
         b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "forbidden" }));
         b.pump_sync();
         assert_eq!(sent(&mut b, "collab-resync").len(), 1);
+    }
+
+    /// A reply being written to a thread someone else deletes goes with a notice, and a new thread on the same cell
+    /// starts with an empty reply field: drafts belong to the thread, not the cell.
+    #[test]
+    fn a_reply_draft_goes_with_its_deleted_thread() {
+        let (mut a, mut b) = (joined(1000), joined(100_000));
+        let mut rev = 0;
+        let mut relay = |a: &mut SheetApp, b: &mut SheetApp| {
+            a.pump_sync();
+            for m in sent(a, "collab-changed") {
+                rev += 1;
+                a.host_sync.inbox.push_back(apply(rev, &m, true));
+                b.host_sync.inbox.push_back(apply(rev, &m, false));
+                a.pump_sync();
+                b.pump_sync();
+            }
+        };
+        let a1 = CellRef::parse("A1").unwrap();
+        let thread = |x: &SheetApp| crate::panes::ReplyThread::of(x.session.active().unwrap(), 0, a1);
+        a.run("review.newComment", json!({"cell": "A1", "text": "first"})).unwrap();
+        relay(&mut a, &mut b);
+        let first = thread(&b);
+        assert!(matches!(first, crate::panes::ReplyThread::Synced { .. }), "{first:?}");
+        b.reply_drafts.insert(first, "half a reply".into());
+        a.run("review.deleteComment", json!({"cell": "A1"})).unwrap();
+        relay(&mut a, &mut b);
+        assert!(b.reply_drafts.is_empty(), "the draft goes with its thread");
+        let told = b.toast.take().map(|t| t.0).unwrap_or_default();
+        assert_eq!(told, "Someone else deleted the comment, so the reply you were writing could not be saved.");
+        // A new thread on the same cell is another thread.
+        b.reply_drafts.insert(first, "typed again".into());
+        a.run("review.newComment", json!({"cell": "A1", "text": "second"})).unwrap();
+        relay(&mut a, &mut b);
+        assert_ne!(thread(&b), first);
+        assert!(!b.reply_drafts.contains_key(&thread(&b)), "the new thread's field starts empty");
+        // An empty draft goes without a word.
+        let second = thread(&b);
+        b.reply_drafts.insert(second, " ".into());
+        b.toast = None;
+        a.run("review.deleteComment", json!({"cell": "A1"})).unwrap();
+        relay(&mut a, &mut b);
+        assert!(b.reply_drafts.is_empty() && b.toast.is_none());
+        // A thread b deletes itself takes b's draft quietly, also when b's deletion comes back confirmed.
+        a.run("review.newComment", json!({"cell": "A1", "text": "third"})).unwrap();
+        relay(&mut a, &mut b);
+        b.reply_drafts.insert(thread(&b), "never mind".into());
+        b.run("review.deleteComment", json!({"cell": "A1"})).unwrap();
+        relay(&mut b, &mut a);
+        assert!(b.reply_drafts.is_empty() && b.toast.is_none());
+        assert!(a.session.active().unwrap().wb.sheets[0].comments.is_empty());
     }
 
     /// The host's order on joining (collab-client.ts): the sync state, then at once a `collab-apply`

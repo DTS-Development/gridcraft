@@ -50,14 +50,57 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     });
 }
 
+/// The comment thread a reply draft belongs to: its key while syncing (a thread deleted and a new one made on the
+/// same cell are different threads), else its cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReplyThread {
+    Synced { sheet: u64, key: u64 },
+    Local { sheet: usize, cell: gridcraft_engine::core::CellRef },
+}
+
+impl ReplyThread {
+    pub(crate) fn of(d: &gridcraft_engine::DocState, sheet: usize, cell: gridcraft_engine::core::CellRef) -> Self {
+        match d.sync_comment_key(sheet, cell) {
+            Some((sheet, key)) => ReplyThread::Synced { sheet, key },
+            None => ReplyThread::Local { sheet, cell },
+        }
+    }
+
+    fn alive(self, d: &gridcraft_engine::DocState) -> bool {
+        match self {
+            ReplyThread::Synced { sheet, key } => d.sync_has_comment(sheet, key),
+            ReplyThread::Local { sheet, cell } => d.wb.sheets.get(sheet).is_some_and(|s| s.comments.contains_key(&cell)),
+        }
+    }
+}
+
+/// Drop the reply drafts whose thread is gone. True when one of them had text in it (the person should be told).
+pub(crate) fn drop_orphan_replies(app: &mut SheetApp) -> bool {
+    if app.reply_drafts.is_empty() {
+        return false;
+    }
+    let Some(d) = app.session.active() else { return false };
+    let mut lost = false;
+    app.reply_drafts.retain(|t, text| {
+        let keep = t.alive(d);
+        lost |= !keep && !text.trim().is_empty();
+        keep
+    });
+    lost
+}
+
 fn comments(app: &mut SheetApp, ui: &mut Ui) {
+    // A thread deleted here takes its draft with it (so a new one on the same cell starts empty).
+    drop_orphan_replies(app);
     let Some(d) = app.session.active() else { return };
     let Some(sh) = d.wb.active() else { return };
-    let list: Vec<(String, gridcraft_engine::model::Comment)> = sh.comments.iter().map(|(c, m)| (c.a1(), m.clone())).collect();
+    let si = d.wb.active_sheet;
+    let list: Vec<(String, ReplyThread, gridcraft_engine::model::Comment)> =
+        sh.comments.iter().map(|(c, m)| (c.a1(), ReplyThread::of(d, si, *c), m.clone())).collect();
     if list.is_empty() {
         ui.label(egui::RichText::new(crate::i18n::t(ui, "No comments on this sheet yet. Select a cell and choose New Comment.")).italics());
     }
-    for (cell, c) in list {
+    for (cell, thread, c) in list {
         egui::Frame::NONE
             .fill(if c.resolved { Color32::from_gray(240) } else { Color32::WHITE })
             .corner_radius(6.0)
@@ -79,8 +122,7 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                 for (a, txt) in &c.replies {
                     ui.label(egui::RichText::new(format!("↳ {a}: {txt}")).color(Color32::from_gray(60)));
                 }
-                let key = egui::Id::new(("reply", &cell));
-                let mut draft: String = ui.ctx().data_mut(|m| m.get_temp(key)).unwrap_or_default();
+                let mut draft = app.reply_drafts.get(&thread).cloned().unwrap_or_default();
                 // Buttons first, right to left, so the reply field gets exactly the width they leave:
                 // a field sized by a guess wider than the row pushes the resizable pane wider every frame.
                 ui.horizontal(|ui| {
@@ -100,7 +142,11 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                         }
                     });
                 });
-                ui.ctx().data_mut(|m| m.insert_temp(key, draft));
+                if draft.is_empty() {
+                    app.reply_drafts.remove(&thread);
+                } else {
+                    app.reply_drafts.insert(thread, draft);
+                }
             });
         ui.add_space(6.0);
     }

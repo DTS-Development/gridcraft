@@ -1434,6 +1434,9 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
         "Editing is paused: {why}." => "편집을 멈췄습니다: {why}.",
         "A picture could not be fetched from the server." => "서버에서 그림을 받아 오지 못했습니다.",
         "typing" => "입력 중",
+        "Someone else deleted the comment, so the reply you were writing could not be saved." => {
+            "다른 사람이 메모를 지워서 쓰던 답글을 저장하지 못했습니다."
+        }
         "Someone else deleted the cell you were editing; what you typed was not entered." => {
             "편집 중이던 셀을 다른 사람이 지워서 입력한 내용을 넣지 못했습니다."
         }

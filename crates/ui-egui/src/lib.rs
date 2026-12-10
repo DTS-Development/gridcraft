@@ -374,6 +374,8 @@ pub struct SheetApp {
     pub backstage: Option<backstage::Backstage>,
     pub message: Option<(String, String)>,
     pub toast: Option<(String, f64)>,
+    /// What has been typed in the reply fields of the Comments pane, by thread (see [`panes::ReplyThread`]).
+    pub(crate) reply_drafts: std::collections::HashMap<panes::ReplyThread, String>,
     /// Dismissible info bar under the ribbon (open-time notices).
     pub notice: Option<Notice>,
     pub services: Services,
@@ -461,6 +463,7 @@ impl SheetApp {
             backstage: None,
             message: None,
             toast: None,
+            reply_drafts: Default::default(),
             notice: None,
             services,
             printing: Default::default(),
