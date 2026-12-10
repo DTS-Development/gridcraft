@@ -1258,6 +1258,24 @@ mod tests {
         relay(&mut b, &mut a);
         assert!(b.reply_drafts.is_empty() && b.toast.is_none());
         assert!(a.session.active().unwrap().wb.sheets[0].comments.is_empty());
+        // b's own new threads around one with a draft, before and after they are confirmed, leave it alone.
+        let b2 = CellRef::parse("B2").unwrap();
+        let at_b2 = |x: &SheetApp| crate::panes::ReplyThread::of(x.session.active().unwrap(), 0, b2);
+        a.run("review.newComment", json!({"cell": "B2", "text": "fourth"})).unwrap();
+        relay(&mut a, &mut b);
+        let fourth = at_b2(&b);
+        assert!(matches!(fourth, crate::panes::ReplyThread::Synced { .. }), "{fourth:?}");
+        b.reply_drafts.insert(fourth, "still typing".into());
+        b.run("review.newComment", json!({"cell": "A1", "text": "before"})).unwrap();
+        b.run("review.newComment", json!({"cell": "C3", "text": "after"})).unwrap();
+        b.pump_sync();
+        crate::panes::drop_orphan_replies(&mut b);
+        assert_eq!(at_b2(&b), fourth, "unconfirmed");
+        assert_eq!(b.reply_drafts.get(&fourth).map(String::as_str), Some("still typing"));
+        relay(&mut b, &mut a);
+        assert_eq!(at_b2(&b), fourth, "confirmed");
+        assert_eq!(b.reply_drafts.get(&fourth).map(String::as_str), Some("still typing"));
+        assert!(b.toast.is_none());
     }
 
     /// The host's order on joining (collab-client.ts): the sync state, then at once a `collab-apply`
