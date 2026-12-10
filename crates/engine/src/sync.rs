@@ -3857,8 +3857,9 @@ impl DocState {
     }
 
     /// Whether the comment thread `key` is still on the sheet with sync id `sheet` (see [`Self::sync_comment_key`]).
-    pub fn sync_has_comment(&self, sheet: SheetId, key: u64) -> bool {
-        self.sync.as_ref().is_some_and(|st| st.keys.get(&(sheet, ObjKind::Comment)).is_some_and(|k| k.contains(&key)))
+    /// `None` when not syncing (a reloaded copy waiting to join): it can't be told yet.
+    pub fn sync_has_comment(&self, sheet: SheetId, key: u64) -> Option<bool> {
+        self.sync.as_ref().map(|st| st.keys.get(&(sheet, ObjKind::Comment)).is_some_and(|k| k.contains(&key)))
     }
 
     /// What the person should be told since the last call (the status bar shows it).

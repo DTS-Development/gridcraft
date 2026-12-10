@@ -66,32 +66,47 @@ impl ReplyThread {
         }
     }
 
+    /// Whether the thread is still there; a synced one whose workbook is not syncing (a reloaded copy waiting
+    /// to join) counts as there until it can be told.
     fn alive(self, d: &gridcraft_engine::DocState) -> bool {
         match self {
-            ReplyThread::Synced { sheet, key } => d.sync_has_comment(sheet, key),
+            ReplyThread::Synced { sheet, key } => d.sync_has_comment(sheet, key) != Some(false),
             ReplyThread::Local { sheet, cell } => d.wb.sheets.get(sheet).is_some_and(|s| s.comments.contains_key(&cell)),
         }
     }
 }
 
-/// Drop the reply drafts whose thread is gone. True when one of them had text in it (the person should be told).
-pub(crate) fn drop_orphan_replies(app: &mut SheetApp) -> bool {
+/// Drop the reply drafts whose thread is gone (only those on a cell with `local_only`). True when one of them had
+/// text in it (the person should be told).
+fn drop_replies(app: &mut SheetApp, local_only: bool) -> bool {
     if app.reply_drafts.is_empty() {
         return false;
     }
     let Some(d) = app.session.active() else { return false };
     let mut lost = false;
     app.reply_drafts.retain(|t, text| {
-        let keep = t.alive(d);
+        let keep = (local_only && matches!(t, ReplyThread::Synced { .. })) || t.alive(d);
         lost |= !keep && !text.trim().is_empty();
         keep
     });
     lost
 }
 
+/// Drop the reply drafts whose thread is gone. True when one of them had text in it (the person should be told).
+/// Synced threads are judged here only around the changes taken in (see `apply_changes`): after a reset the
+/// reloaded copy may miss a thread until the changes since it come.
+pub(crate) fn drop_orphan_replies(app: &mut SheetApp) -> bool {
+    drop_replies(app, false)
+}
+
+/// The drafts the Comments pane drops on its own: those of deleted threads on a cell (not syncing), so a new one
+/// on the same cell starts empty.
+pub(crate) fn drop_local_orphan_replies(app: &mut SheetApp) {
+    drop_replies(app, true);
+}
+
 fn comments(app: &mut SheetApp, ui: &mut Ui) {
-    // A thread deleted here takes its draft with it (so a new one on the same cell starts empty).
-    drop_orphan_replies(app);
+    drop_local_orphan_replies(app);
     let Some(d) = app.session.active() else { return };
     let Some(sh) = d.wb.active() else { return };
     let si = d.wb.active_sheet;

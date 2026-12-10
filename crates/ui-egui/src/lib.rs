@@ -376,6 +376,8 @@ pub struct SheetApp {
     pub toast: Option<(String, f64)>,
     /// What has been typed in the reply fields of the Comments pane, by thread (see [`panes::ReplyThread`]).
     pub(crate) reply_drafts: std::collections::HashMap<panes::ReplyThread, String>,
+    /// A reset reloaded the workbook: the reply drafts are judged after the changes since the saved copy.
+    pub(crate) replies_after_reset: bool,
     /// Dismissible info bar under the ribbon (open-time notices).
     pub notice: Option<Notice>,
     pub services: Services,
@@ -464,6 +466,7 @@ impl SheetApp {
             message: None,
             toast: None,
             reply_drafts: Default::default(),
+            replies_after_reset: false,
             notice: None,
             services,
             printing: Default::default(),

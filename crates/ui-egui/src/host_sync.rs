@@ -255,6 +255,10 @@ impl SheetApp {
                 let start = Start { rev, floor: num("floor"), meta };
                 let syncing = self.sync_doc().is_some_and(|d| d.sync.is_some());
                 if is_reset {
+                    // Drafts of threads this page deleted itself go quietly now, while the old workbook still syncs;
+                    // the rest are judged once the reloaded copy has caught up (see `apply_changes`).
+                    crate::panes::drop_orphan_replies(self);
+                    self.replies_after_reset = true;
                     // The host always reopens the saved copy after a reset (collab-client.ts: the
                     // sync state, then `reload`, in one queue), and its open comes after this
                     // message: the reset is for that workbook. Also on a first welcome that resets,
@@ -328,6 +332,11 @@ impl SheetApp {
     /// without it nothing is synced.
     fn sync_opened(&mut self, sync: bool, uid: Option<u64>) {
         let reset = self.host_sync.reset_pending.take();
+        // Another workbook: its threads are numbered afresh, so no draft carries over.
+        if reset.is_none() {
+            self.reply_drafts.clear();
+            self.replies_after_reset = false;
+        }
         let mut hs = std::mem::take(&mut self.host_sync);
         // The messages, the open results and the picture bytes outlive the open. Only the bytes the
         // waiting messages name are kept: the opened workbook has the others' pictures in it, and
@@ -733,7 +742,10 @@ impl SheetApp {
         }
         let own = entries.iter().any(|e| e.own);
         // A draft whose thread this page deleted itself goes quietly; only the ones these changes orphan are told.
-        crate::panes::drop_orphan_replies(self);
+        // (Not on the first changes after a reset: the reloaded copy may miss threads they bring back.)
+        if !self.replies_after_reset {
+            crate::panes::drop_orphan_replies(self);
+        }
         // My selection, the cell I am editing and the others' places move with the edits (as
         // word's carets do): held by line ids. Mine first: the active cell, the anchor, the areas,
         // then the cell being edited.
@@ -803,6 +815,7 @@ impl SheetApp {
         }
         self.remote.line_rev = line_rev;
         // A reply being written to a thread someone else deleted can't be posted: it goes, and the person is told.
+        self.replies_after_reset = false;
         if crate::panes::drop_orphan_replies(self) {
             let lang = self.ui.language;
             self.toast = Some((lang.tr("Someone else deleted the comment, so the reply you were writing could not be saved.").to_string(), crate::now_ms()));
@@ -1207,6 +1220,67 @@ mod tests {
         b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-reject", "seq": 1, "region": "doc", "reason": "forbidden" }));
         b.pump_sync();
         assert_eq!(sent(&mut b, "collab-resync").len(), 1);
+    }
+
+    /// A reset reloads an older saved copy and catches up from it: the drafts of threads that are still there (one
+    /// made after the copy comes back with the changes since) survive the reload and the wait for the lease, and a
+    /// thread someone else deleted meanwhile takes its draft with the notice, once.
+    #[test]
+    fn reply_drafts_outlive_a_reset_and_go_with_the_threads_it_deletes() {
+        let (mut a, mut b) = (joined(1000), joined(100_000));
+        let mut rev = 0;
+        let mut send = |a: &mut SheetApp, b: Option<&mut SheetApp>| {
+            a.pump_sync();
+            let m = sent(a, "collab-changed").remove(0);
+            rev += 1;
+            a.host_sync.inbox.push_back(apply(rev, &m, true));
+            a.pump_sync();
+            if let Some(b) = b {
+                b.host_sync.inbox.push_back(apply(rev, &m, false));
+                b.pump_sync();
+            }
+            (rev, m)
+        };
+        let at = |x: &SheetApp, cell: &str| crate::panes::ReplyThread::of(x.session.active().unwrap(), 0, CellRef::parse(cell).unwrap());
+        a.run("review.newComment", json!({"cell": "A1", "text": "one"})).unwrap();
+        send(&mut a, Some(&mut b));
+        let (_, bytes, meta, saved) = a.sync_save().unwrap().unwrap();
+        a.run("review.newComment", json!({"cell": "C3", "text": "two"})).unwrap();
+        let two = send(&mut a, Some(&mut b));
+        let (t1, t2) = (at(&b, "A1"), at(&b, "C3"));
+        b.reply_drafts.insert(t1, "to one".into());
+        b.reply_drafts.insert(t2, "to two".into());
+        // a deletes the first thread; b falls out of step before it hears of it.
+        a.run("review.deleteComment", json!({"cell": "A1"})).unwrap();
+        let three = send(&mut a, None);
+        b.host_sync.inbox.push_back(json!({ "type": "gridcraft:collab-apply", "changes": [{ "rev": 9, "baseRev": 8, "data": { "v": 1, "ops": [] } }] }));
+        b.pump_sync();
+        assert_eq!(sent(&mut b, "collab-resync").len(), 1);
+        b.toast = None;
+        // The host's order: the reset state, the reopened saved copy, the changes since it, then (later) the lease.
+        // The Comments pane prunes on every frame in between.
+        let frame = |b: &mut SheetApp| crate::panes::drop_local_orphan_replies(b);
+        b.host_sync.inbox.push_back(state(saved, true, Some(&meta)));
+        b.pump_sync();
+        frame(&mut b);
+        host_open(&mut b, &bytes, true, false);
+        frame(&mut b);
+        b.host_sync.inbox.push_back(apply(two.0, &two.1, false));
+        b.host_sync.inbox.push_back(apply(three.0, &three.1, false));
+        b.pump_sync();
+        frame(&mut b);
+        assert_eq!(b.reply_drafts.len(), 2, "kept while the reloaded copy waits: {:?}", b.reply_drafts);
+        assert!(b.toast.is_none());
+        b.host_sync.inbox.push_back(ids(300_000));
+        b.pump_sync();
+        frame(&mut b);
+        assert_eq!(at(&b, "C3"), t2, "the thread keeps its key through the reload");
+        assert_eq!(b.reply_drafts.get(&t2).map(String::as_str), Some("to two"));
+        assert!(!b.reply_drafts.contains_key(&t1), "the deleted thread's draft went");
+        assert_eq!(b.toast.take().map(|t| t.0).as_deref(), Some("Someone else deleted the comment, so the reply you were writing could not be saved."));
+        b.pump_sync();
+        frame(&mut b);
+        assert!(b.toast.is_none(), "told once");
     }
 
     /// A reply being written to a thread someone else deletes goes with a notice, and a new thread on the same cell
