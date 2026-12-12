@@ -565,7 +565,8 @@ fn bind_office(fonts: &mut FontDefinitions, base: &[String], base_mono: &[String
 
 /// NanumGothic's four roles. The Regular face is already in `fonts` (the Korean fallback), so it is
 /// bound by key, not embedded twice; `bold` (the embedded Bold face) serves the bold roles, which
-/// otherwise use the Regular too.
+/// otherwise use the Regular too. The other fallback faces (the Japanese one) close the chain like
+/// every other office family's, so kana and the symbols NanumGothic lacks (℃) do not draw as boxes.
 fn bind_nanum_gothic(fonts: &mut FontDefinitions, base: &[String], fallback: &[String], bold: Option<&'static [u8]>) -> Vec<String> {
     let mut bound = Vec::new();
     let Some(korean) = fallback.iter().find(|k| *k == "web-korean") else { return bound };
@@ -577,7 +578,8 @@ fn bind_nanum_gothic(fonts: &mut FontDefinitions, base: &[String], fallback: &[S
     for (is_bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
         let role = crate::fonts::office_role_key("NanumGothic", is_bold, italic);
         let face = if is_bold { bold_key.as_ref().unwrap_or(korean) } else { korean };
-        let chain: Vec<String> = std::iter::once(face.clone()).chain(base.iter().cloned()).collect();
+        let rest = fallback.iter().filter(|k| *k != face).cloned();
+        let chain: Vec<String> = std::iter::once(face.clone()).chain(base.iter().cloned()).chain(rest).collect();
         fonts.families.insert(FontFamily::Name(role.clone().into()), chain);
         bound.push(role);
     }
@@ -1186,6 +1188,19 @@ mod font_binding_tests {
         // Inter is not embedded: it is drawn with Carlito, and with Carlito unbound too it keeps a built-in role.
         assert!(matches!(cell_family("Inter", false, false), FontFamily::Name(f) if &*f == CELL));
         crate::fonts::set_bound(always_bound());
+        // With the Japanese fallback loaded too, it closes every NanumGothic chain (kana and ℃ in a
+        // Korean-font cell), and the Korean face is not listed twice.
+        fonts
+            .font_data
+            .insert("web-japanese".into(), Arc::new(FontData::from_static(include_bytes!("../../../ppm/fonts-ko/fonts/caladea/Caladea-Bold.ttf"))));
+        let roles = bind_office(&mut fonts, &base, &base_mono, &["web-korean".to_string(), "web-japanese".to_string()]);
+        let nanum: Vec<&String> = roles.iter().filter(|r| r.contains("NanumGothic")).collect();
+        assert_eq!(nanum.len(), 4, "{roles:?}");
+        for role in &nanum {
+            let chain = &fonts.families[&FontFamily::Name(role.as_str().into())];
+            assert_eq!(chain.last().map(String::as_str), Some("web-japanese"), "{role}: {chain:?}");
+            assert_eq!(chain.iter().filter(|k| *k == "web-korean").count(), 1, "{role}: {chain:?}");
+        }
     }
 
     /// The memoized answer follows the bound set: it is recomputed when `set_bound` replaces it.
